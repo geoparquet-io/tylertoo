@@ -20,9 +20,9 @@
 //! are for.
 //!
 //! `/proc/self/smaps_rollup` would add a shared/private split, but it walks
-//! every page table of the process under the mmap lock — about 55 ms for 4 GiB
-//! resident on the machine this was measured on, so seconds at the hundred-GiB
-//! scale #627 is about — and its "file-backed" figure has to be derived as
+//! every page table of the process under the mmap lock, which is slow at the
+//! hundred-GiB scale #627 is about, and its "file-backed" figure has to be
+//! derived as
 //! `Rss - Anonymous`, which silently counts shared memory as file. The status
 //! counters split file and shmem exactly, and nothing in #627 needs the
 //! shared/private split.
@@ -44,7 +44,7 @@
 //! report says `null`, never a misleading `0`. The parsers themselves are
 //! portable so they are tested everywhere.
 
-use super::pipeline::{proc_self_cgroup_path, CgroupSelector};
+use super::memory_limit::{proc_self_cgroup_path, CgroupSelector};
 
 /// The per-process memory counters from `/proc/self/status`, in KiB exactly
 /// as the kernel prints them.

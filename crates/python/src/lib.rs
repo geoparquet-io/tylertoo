@@ -41,8 +41,8 @@ use tylertoo_core::internal::overview::export::{
     export_pmtiles as export_pmtiles_core, ExportError, ExportOptions,
 };
 use tylertoo_core::internal::overview::tiles::{
-    convert_to_pmtiles, intermediate_space_preflight, SpaceRemedies, TilesError, TilesInput,
-    TilesOptions, TilesOutcome,
+    convert_to_pmtiles, intermediate_space_preflight, sharded, SpaceRemedies, TilesError,
+    TilesInput, TilesOptions, TilesOutcome,
 };
 use tylertoo_core::internal::pyramid::{build_pyramid, parse_bands, PyramidError};
 use tylertoo_core::internal::stats::compute_stats;
@@ -340,6 +340,7 @@ fn check_keywords(
     command: &str,
     values: &serde_json::Map<String, serde_json::Value>,
 ) -> PyResult<()> {
+    config_keywords::refuse_removed(values).map_err(config_err)?;
     let defaults = config_keywords::command_defaults(command);
     for key in values.keys() {
         if !defaults.contains_key(key) {
@@ -403,13 +404,35 @@ fn convert(
     }
 
     values.extend(keywords(Some(&positional))?);
+    let shards = config_keywords::sharded(&mut values).map_err(config_err)?;
     let options = tiles_config(values)?;
-    let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.convert.profile);
+    let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.convert.profile, options.convert.memory_limit);
     enter(py);
     // #709/#779: core's whole preflight, before anything is read; the
     // facade runs it again, then resolves `max_zoom="auto"` over the source
     // it converts (#444, #788).
     options.validate().map_err(tiles_error_to_py)?;
+
+    if let Some((shards, prepare_only)) = shards {
+        let program = shard_program(py)?;
+        let input = TilesInput::Path(input_path);
+        if prepare_only {
+            let prepared = detached(py, || {
+                sharded::prepare(&input, &output_path, &options, &shards)
+            })?
+            .map_err(tiles_error_to_py)?;
+            let dict = PyDict::new(py);
+            dict.set_item("dir", prepared.dir().as_os_str())?;
+            dict.set_item("jobs", prepared.job_names())?;
+            return Ok(dict.into());
+        }
+        let report = detached(py, || {
+            let prepared = sharded::prepare(&input, &output_path, &options, &shards)?;
+            sharded::build(prepared, &program, &mut ())
+        })?
+        .map_err(tiles_error_to_py)?;
+        return report_dict(py, &report);
+    }
 
     // #314/#709: core's free-space preflight, raised before the run starts
     // (so it is heard on the failure it predicts) and naming the kwargs.
@@ -488,7 +511,7 @@ fn overview(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyDict>> {
     let options = overview_config(keywords(kwargs)?)?;
-    let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.profile);
+    let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.profile, options.memory_limit);
     enter(py);
     // #779: every rule that needs no input, before anything is read.
     options.validate().map_err(convert_error_to_py)?;
@@ -540,7 +563,7 @@ fn export_pmtiles(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyDict>> {
     let options = export_config(keywords(kwargs)?)?;
-    let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.profile);
+    let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.profile, options.memory_limit);
     enter(py);
     let input_path = PathBuf::from(input);
     let output_path = PathBuf::from(output);
@@ -630,6 +653,36 @@ fn strip(py: Python<'_>, baked: &str, output: &str) -> PyResult<Py<PyDict>> {
 }
 }
 
+signature_shard_job! {
+fn shard_job(
+    py: Python<'_>,
+    dir: PathBuf,
+    job: &str,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyDict>> {
+    let mut values = keywords(kwargs)?;
+    check_keywords("shard_job", &values)?;
+    let mut size = |key| -> PyResult<Option<usize>> {
+        values.remove(key).map_or(Ok(None), serde_json::from_value).map_err(|e| config_err(format!("{key}: {e}")))
+    };
+    let resources = sharded::JobResources {
+        workers: size("workers")?,
+        memory_limit: size("memory_limit")?,
+        supervised: false,
+    };
+    let job: sharded::Job = job.parse().map_err(config_err)?;
+    let build = sharded::Prepared::open(&dir).map_err(tiles_error_to_py)?;
+    let (profile, limit) = build.memory();
+    let _allocator = tylertoo_cli::apply_memory_profile_allocator(profile, resources.memory_limit.or(limit));
+    enter(py);
+    let outcome = detached(py, || build.run_job(job, resources))?.map_err(tiles_error_to_py)?;
+    match outcome {
+        sharded::JobOutcome::Tiled(report) => report_dict(py, &report),
+        sharded::JobOutcome::Merged(report, _) => report_dict(py, &report),
+    }
+}
+}
+
 signature_stats! {
 fn stats(
     py: Python<'_>,
@@ -668,7 +721,7 @@ fn pyramid(
     // Spec grammar, band-set rules and the input-exists check are core's,
     // shared with the CLI's `--band` (#445).
     let options = pyramid_config(keywords(kwargs)?)?;
-    let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.export.profile);
+    let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.export.profile, options.export.memory_limit);
     enter(py);
     options.validate().map_err(pyramid_error_to_py)?;
     let bands = parse_bands(&bands).map_err(config_err)?;
@@ -758,15 +811,31 @@ fn _defaults(py: Python<'_>) -> PyResult<Py<PyDict>> {
 /// for `python -m tylertoo` (#819). The binary's own code: its stderr
 /// logger, `--quiet`, and exit codes, a panic included (101).
 #[pyfunction]
-fn _run_cli(py: Python<'_>, argv: Vec<std::ffi::OsString>) -> u8 {
-    let code = py.detach(|| tylertoo_cli::run(argv));
+fn _run_cli(py: Python<'_>, argv: Vec<std::ffi::OsString>) -> PyResult<u8> {
+    let program = shard_program(py)?;
+    let code = py.detach(|| {
+        tylertoo_cli::PROGRAM.get_or_init(|| program);
+        tylertoo_cli::run(argv)
+    });
     // After a binding installed the bridge, the CLI's user warnings land in
     // the buffer (and `RUST_LOG` is not read); print them, as `--quiet`
     // keeps warnings too.
     for message in take_user_warnings() {
         eprintln!("{message}");
     }
-    code
+    Ok(code)
+}
+
+/// What runs `tylertoo` for a data shard, which is a process of its own.
+fn shard_program(py: Python<'_>) -> PyResult<Vec<std::ffi::OsString>> {
+    let python: Option<std::ffi::OsString> = py.import("sys")?.getattr("executable")?.extract()?;
+    // `-P`: a `tylertoo.py` in the current directory is not this package.
+    Ok(vec![
+        python.unwrap_or_default(),
+        "-P".into(),
+        "-m".into(),
+        "tylertoo".into(),
+    ])
 }
 
 /// The compiled extension, imported as `tylertoo._tylertoo`.
@@ -791,6 +860,7 @@ fn _tylertoo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(strip, m)?)?;
     m.add_function(wrap_pyfunction!(pyramid, m)?)?;
     m.add_function(wrap_pyfunction!(stats, m)?)?;
+    m.add_function(wrap_pyfunction!(shard_job, m)?)?;
     m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add_function(wrap_pyfunction!(_defaults, m)?)?;
     m.add_function(wrap_pyfunction!(_run_cli, m)?)?;
@@ -892,6 +962,10 @@ mod config_parity {
         let defaults = cli::TilesArgs::parse_from(["tiles", "in", "out"]);
         let cli_defaults = cli::tiles_options(&defaults).unwrap();
         let python = tiles_config(native_keywords(json!({}))).unwrap();
+        // Serialization skips the flag (#964).
+        for options in [&cli_defaults, &python, &TilesOptions::default()] {
+            assert!(options.convert.auto_max_zoom);
+        }
         let core = {
             let mut options = TilesOptions::default();
             options.convert = options
@@ -1106,8 +1180,12 @@ mod config_parity {
         ))
         .unwrap();
         let mut core = TilesOptions::default();
+        core.convert.levels = LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 14,
+        };
         core.convert = Preset::convert(tippecanoe, core.convert);
-        core.convert.simplify.factor = 0.5;
+        core.convert.simplify.factor = Some(0.5);
         core.export = Preset::export(tippecanoe, core.export);
         core.export.tile_buffer = 3;
         same(
@@ -1183,7 +1261,10 @@ mod config_parity {
             ]
             .concat(),
         );
-        assert_eq!(cli::pyramid_options(&args).export.valve_max_step, 1.25);
+        assert_eq!(
+            cli::pyramid_options(&args).unwrap().export.valve_max_step,
+            1.25
+        );
         assert_eq!(
             pyramid_config(keywords(1.25))
                 .unwrap()
@@ -1261,7 +1342,7 @@ mod config_parity {
         let mut core = tylertoo_core::internal::pyramid::PyramidOptions::default();
         core.export = mlt(core.export);
         let expected = serde_json::to_value(core.validate().unwrap().options()).unwrap();
-        let cli = cli::pyramid_options(&args);
+        let cli = cli::pyramid_options(&args).unwrap();
         assert_eq!(
             serde_json::to_value(cli.validate().unwrap().options()).unwrap(),
             expected
@@ -1277,7 +1358,7 @@ mod config_parity {
     fn pyramid_cli_python_core_configs_are_equal() {
         let defaults =
             cli::PyramidArgs::parse_from(["pyramid", "out", "--band", "0-3:never-read.parquet"]);
-        let cli_defaults = cli::pyramid_options(&defaults);
+        let cli_defaults = cli::pyramid_options(&defaults).unwrap();
         let python = pyramid_config(native_keywords(json!({}))).unwrap();
         let core = tylertoo_core::internal::pyramid::PyramidOptions::default();
         let expected = serde_json::to_value(core.validate().unwrap().options()).unwrap();
@@ -1308,9 +1389,13 @@ mod config_parity {
             "pop:sum",
             "--cluster-categories",
             "kind",
+            "--cell-column",
+            "h3_cell",
+            "--weight-column",
+            "count",
         ]);
-        let cli = cli::pyramid_options(&args);
-        let python = pyramid_config(native_keywords(json!({"generalize": true, "tile_size_limit": 1048576, "extent": 8192, "name": "Bands", "allow_missing_zooms": true, "profile": "bounded", "accumulate_attributes": ["pop:sum"], "cluster_categories": "kind"}))).unwrap();
+        let cli = cli::pyramid_options(&args).unwrap();
+        let python = pyramid_config(native_keywords(json!({"generalize": true, "tile_size_limit": 1048576, "extent": 8192, "name": "Bands", "allow_missing_zooms": true, "profile": "bounded", "accumulate_attributes": ["pop:sum"], "cluster_categories": "kind", "cell_column": "h3_cell", "weight_column": "count"}))).unwrap();
         let mut core = tylertoo_core::internal::pyramid::PyramidOptions::new(true);
         core.export.profile = tylertoo_core::MemoryProfile::Bounded;
         core.export.tile_size_limit = Some(1048576);
@@ -1322,6 +1407,8 @@ mod config_parity {
             tylertoo_core::AccumulateOp::Sum,
         )];
         core.cluster_categories = Some("kind".into());
+        core.cell_column = Some("h3_cell".into());
+        core.weight_column = Some("count".into());
         let core = serde_json::to_value(core.validate().unwrap().options()).unwrap();
         assert_eq!(
             serde_json::to_value(cli.validate().unwrap().options()).unwrap(),
@@ -1368,7 +1455,7 @@ mod error_classes {
         Python::attach(|py| {
             let err = pyramid_error_to_py(PyramidError::band_convert(
                 "a",
-                ConvertError::VerbatimPartitioningUnsupported,
+                ConvertError::AccumulateWithoutCluster,
             ));
             assert!(err.get_type(py).is(py.get_type::<ConfigError>()), "{err}");
         });

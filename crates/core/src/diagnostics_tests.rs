@@ -2,6 +2,7 @@
 //! `#[non_exhaustive]` outside the crate.
 
 use crate::diagnostics::{Diagnostic, Diagnostics};
+use crate::overview::export::SizeValve;
 
 #[test]
 fn schema_resolution_defers_warning_logs_until_an_operation() {
@@ -385,6 +386,16 @@ fn metadata_and_property_counters_preserve_the_query_key() {
                 data_type: "List(Utf8)".into(),
             },
         ),
+        (
+            Diagnostic::WideIntegerProperty {
+                count: 2,
+                name: "geoid".into(),
+            },
+            Diagnostic::WideIntegerProperty {
+                count: 3,
+                name: "h3".into(),
+            },
+        ),
     ] {
         let sink = Diagnostics::default();
         sink.extend([first.clone(), second.clone()]);
@@ -583,9 +594,126 @@ fn valve_losses_and_reduced_extents_aggregate_by_zoom() {
         zoom: 9,
         min_extent: 1024
     }));
+    // The grid they are drawn on: the extent a tile states may be larger.
+    let said: Vec<_> = events.iter().map(ToString::to_string).collect();
+    assert!(
+        said.contains(&"5 tile(s) at z8 drawn on a coarser grid; coarsest 512 units a side".into()),
+        "{said:?}"
+    );
     let json = serde_json::to_string(&events).unwrap();
     assert_eq!(
         serde_json::from_str::<Vec<Diagnostic>>(&json).unwrap(),
         events
     );
+}
+
+/// #942: a 64-bit property past 2^53 is advice the caller is owed, so
+/// Python raises it as a `UserWarning`. The message names the property and
+/// the flag that fixes it.
+#[test]
+fn wide_integer_property_names_the_flag_and_is_a_user_warning() {
+    let event = Diagnostic::WideIntegerProperty {
+        count: 1,
+        name: "geoid".into(),
+    };
+    assert!(event.is_user_warning());
+    let message = event.to_string();
+    assert!(message.contains("\"geoid\""), "{message}");
+    assert!(message.contains("2^53"), "{message}");
+    assert!(message.contains("--string-property geoid"), "{message}");
+}
+
+/// #953: an MVT id cannot be text, so the way out is a text property and
+/// MapLibre's `promoteId`.
+#[test]
+fn wide_feature_id_names_the_promote_id_route_and_is_a_user_warning() {
+    let event = Diagnostic::WideFeatureId {
+        count: 1,
+        name: "geoid".into(),
+    };
+    assert!(event.is_user_warning());
+    let message = event.to_string();
+    for part in [
+        "2^53",
+        "--feature-id",
+        "--string-property geoid",
+        "promoteId",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
+/// #953: sinks that share a log write a line they have in common once; the
+/// other user warnings, and every event of each report, stay.
+#[test]
+fn child_sinks_log_the_same_user_warning_once() {
+    let wide = |name: &str| Diagnostic::WideIntegerProperty {
+        count: 1,
+        name: name.into(),
+    };
+    let run = Diagnostics::default();
+    let (a, b) = (
+        Diagnostics::default().logging_with(&run),
+        Diagnostics::default().logging_with(&run),
+    );
+    assert!(a.first_to_warn(&wide("id")));
+    assert!(!b.first_to_warn(&wide("id")));
+    assert!(b.first_to_warn(&wide("quadbin")));
+    assert!(Diagnostics::default().first_to_warn(&wide("id")));
+    a.once(wide("id"));
+    b.once(wide("id"));
+    assert_eq!(a.snapshot(), b.snapshot());
+}
+
+/// #949: a `--feature-order` column a layer lacks is advice the caller is
+/// owed, naming the layer and what it could sort by.
+#[test]
+fn absent_feature_order_column_is_a_user_warning() {
+    let event = Diagnostic::FeatureOrderColumnAbsent {
+        count: 1,
+        name: "rnak".into(),
+        layer: "roads".into(),
+        available: vec!["id".into(), "rank".into()],
+    };
+    assert!(event.is_user_warning());
+    let message = event.to_string();
+    for part in ["--feature-order", "\"rnak\"", "\"roads\"", "id, rank"] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
+/// #939: one line says how many features a build joined or left out, and
+/// which options change it. A report has the counts, so a frontend need not
+/// print what the log said.
+#[test]
+fn reduced_features_name_the_options_that_change_them() {
+    let line = |valve, merged, dropped| {
+        let sink = Diagnostics::default();
+        for times in [3_usize, 0, 4] {
+            sink.record(Diagnostic::FeaturesReduced {
+                count: (merged + dropped) * times,
+                valve,
+                merged: merged * times,
+            });
+        }
+        let events = sink.snapshot();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].is_detail());
+        let line = events[0].to_string();
+        assert!(line.starts_with("To hold the tile size limit, "), "{line}");
+        assert!(line.contains(" (each counted once in every tile that has it). "));
+        assert!(line.contains("raise --max-compressed-tile-size"));
+        assert!(line.contains("--property-min-zoom") && !line.contains('\n'));
+        line
+    };
+    let both = line(SizeValve::Merge, 10, 1);
+    assert!(both.contains("70 feature(s) were joined"), "{both}");
+    assert!(both.contains(", and 7 feature(s) were left out"), "{both}");
+    assert!(both.contains("--size-valve drop leaves"), "{both}");
+    let drop = line(SizeValve::Drop, 0, 2);
+    assert!(drop.contains("limit, 14 feature(s) were left"), "{drop}");
+    assert!(drop.contains("--size-valve merge joins"), "{drop}");
+    // A tile of points drops under either.
+    let points = line(SizeValve::Merge, 0, 2);
+    assert!(!points.contains("--size-valve"), "{points}");
 }

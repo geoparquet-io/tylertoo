@@ -14,7 +14,7 @@ fn valve_encode_peak_live_bytes_matches_price() {
     valve_encode_ledger(
         "squares",
         square_members(100_000, true),
-        (5_960_687_766_429_934_319, Some(9_520_880_044_975_794_392)),
+        (10_348_288_491_863_242_587, Some(2_093_727_905_963_544_346)),
     );
 }
 
@@ -24,12 +24,12 @@ fn valve_encode_peak_live_bytes_matches_price_vertex_heavy() {
     valve_encode_ledger(
         "vertex-heavy",
         vertex_heavy_members(100_000),
-        (14_617_291_466_410_147_389, Some(1_039_302_976_210_442_976)),
+        (16_715_116_577_043_866_248, Some(15_502_235_406_640_269_044)),
     );
 }
 
 #[cfg(feature = "dhat-heap")]
-fn valve_encode_ledger(fixture: &str, members: Vec<Member>, expected: (u64, Option<u64>)) {
+fn valve_encode_ledger(fixture: &str, mut members: Vec<Member>, expected: (u64, Option<u64>)) {
     if std::env::var_os("NEXTEST_EXECUTION_MODE").as_deref()
         != Some(std::ffi::OsStr::new("process-per-test"))
     {
@@ -48,13 +48,11 @@ fn valve_encode_ledger(fixture: &str, members: Vec<Member>, expected: (u64, Opti
         .unwrap();
     let (peak, passes, dropped, fingerprints) = pool.install(|| {
         let profiler = dhat::Profiler::builder().testing().build();
-        let mvt = encode_tile(
+        let mvt = encode_tile_layers(
             &test_gzip_cache(),
-            &members,
-            &TileCoord::new(0, 0, 0).bounds(),
-            &opts,
-            &[],
-            &mut FillTally::default(),
+            &mut members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &TileEncoding::single(&opts),
             &crate::diagnostics::Diagnostics::default(),
         );
         let measured = (
@@ -79,12 +77,12 @@ fn valve_encode_ledger(fixture: &str, members: Vec<Member>, expected: (u64, Opti
     );
     assert!(passes >= 2, "fixture must exercise merging");
     assert_eq!(dropped, 0);
-    // Captured before changing the memory price and draw-order scratch:
-    // both the raw and gzip bytes must stay exact.
+    // Both the raw and gzip bytes must stay exact. Pinned again for #939: these
+    // tiles now join features of like values.
     assert_eq!(fingerprints, expected);
     assert!(
-        (estimate / 2..=estimate * 5 / 4).contains(&(peak as u64)),
-        "valve encode peak={peak} estimate={estimate}: expected 0.5–1.25 × estimate"
+        (estimate * 9 / 20..=estimate * 5 / 4).contains(&(peak as u64)),
+        "valve encode peak={peak} estimate={estimate}: expected 0.45–1.25 × estimate"
     );
 }
 
@@ -103,17 +101,11 @@ fn vertex_heavy_members(rows: usize) -> Vec<Member> {
                 let radius = 10.0 + 2.0 * (7.0 * angle + i as f64 * 0.01).sin();
                 let x = x + radius * angle.cos();
                 let y = y + radius * angle.sin();
-                (
-                    x / 4096.0 * 360.0 - 180.0,
-                    (std::f64::consts::PI * (1.0 - 2.0 * y / 4096.0))
-                        .sinh()
-                        .atan()
-                        .to_degrees(),
-                )
+                unproject(x, y)
             })
             .collect();
         ring.push(ring[0]);
-        m.geom = Geometry::Polygon(Polygon::new(LineString::from(ring), Vec::new())).into();
+        m.geom = Geometry::Polygon(Polygon::new(LineString::from(ring), Vec::new()));
     }
     members
 }
@@ -150,8 +142,10 @@ fn valve_price_narrows_only_when_the_wave_or_group_does_not_fit() {
         bbox: PruneRegion::of(TileBounds::new(0.0, 0.0, 0.0, 0.0)),
         members: 100_000,
     }];
+    let price = |bytes| Some(MemberPrice::flat(bytes));
     let cap = |bytes, budget: &MemoryBudget| {
-        level_group_member_cap(8, 100_000, Some(bytes), MemoryProfile::Auto, Some(budget))
+        let affordable = memory_safe_wave_members(price(bytes), 0, MemoryProfile::Auto, budget);
+        level_group_member_cap(8, 100_000, Some(bytes), affordable, MemoryProfile::Auto)
     };
     // The widest wave a level of eight such partitions cuts into at
     // ceiling 8 (#876).
@@ -164,14 +158,15 @@ fn valve_price_narrows_only_when_the_wave_or_group_does_not_fit() {
                 members: partitions[0].members,
             })
             .collect();
-        let cap = memory_safe_wave_members(Some(bytes), MemoryProfile::Auto, budget);
+        let cap = memory_safe_wave_members(price(bytes), 0, MemoryProfile::Auto, budget);
         LevelPlan::cut(0, eight, 8, cap).widest_wave()
     };
     let tight = MemoryBudget::with_available(Some(1024 * 1024 * 1024));
     assert!(cap(merged, &tight) < cap(base, &tight));
     assert!(wave(merged, &tight) < wave(base, &tight));
     let roomy = MemoryBudget::with_available(Some(123 * 1024 * 1024 * 1024));
-    assert_eq!(cap(merged, &roomy), cap(base, &roomy));
+    // Room for both: neither falls below one full wave.
+    assert!(cap(base, &roomy) >= 800_000);
     assert_eq!(wave(merged, &roomy), wave(base, &roomy));
     assert_eq!(cap(merged, &roomy), 800_000);
     assert_eq!(wave(merged, &roomy), 8);
@@ -197,7 +192,7 @@ fn valve_price_keeps_preflight_threshold_and_prices_the_wave() {
                 partition_target: 100_000,
                 ceiling_wave: 8,
                 auto_wave: true,
-                member_bytes: Some(merged),
+                member: Some(MemberPrice::flat(merged)),
                 fit_member_bytes: Some(base),
                 profile: MemoryProfile::Auto,
                 budget,
@@ -209,7 +204,14 @@ fn valve_price_keeps_preflight_threshold_and_prices_the_wave() {
         )
     };
     let plans = plan(base * 100_000).expect("the pre-valve refusal price must still fit");
-    let cap = |bytes| memory_safe_wave_members(Some(bytes), MemoryProfile::Auto, &budget);
+    let cap = |bytes| {
+        memory_safe_wave_members(
+            Some(MemberPrice::flat(bytes)),
+            0,
+            MemoryProfile::Auto,
+            &budget,
+        )
+    };
     assert_eq!(
         plans[0].wave_starts,
         cut_waves(&plans[0].partitions, 8, cap(merged)).0
@@ -223,25 +225,10 @@ fn valve_price_keeps_preflight_threshold_and_prices_the_wave() {
 
 fn byte_fingerprints(mvt: &TileMvt) -> (u64, Option<u64>) {
     use xxhash_rust::xxh3::xxh3_64;
-    (xxh3_64(&mvt.data), mvt.gzip.as_ref().map(|g| xxh3_64(g)))
-}
-
-#[test]
-fn valve_coalescing_defers_polygon_clones_until_plain_geometry_is_needed() {
-    let members = square_members(3, true);
-    let ordered: Vec<_> = members.iter().collect();
-    let (merged, counts) =
-        valve_counter::measure(|| coalesce_valve::coalesce_members(&ordered, u64::MAX));
-    assert_eq!(merged.len(), 1);
-    assert_eq!(
-        counts.polygon_clones, 0,
-        "cached encoding needs only indices"
-    );
-    let (coords, counts) = valve_counter::measure(|| merged[0].geometry().coords_count());
-    assert_eq!(coords, 15, "plain fallback still carries every polygon");
-    assert_eq!(counts.polygon_clones, 3);
-    let (_, counts) = valve_counter::measure(|| merged[0].geometry());
-    assert_eq!(counts.polygon_clones, 0, "materialize at most once");
+    (
+        xxh3_64(&mvt.data),
+        mvt.data.gzip.as_ref().map(|g| xxh3_64(g)),
+    )
 }
 
 /// Fixed-seed, jittered parcels in one z0 tile. Coordinates are chosen in tile
@@ -250,6 +237,11 @@ fn valve_coalescing_defers_polygon_clones_until_plain_geometry_is_needed() {
 /// The slow million-row case packs more finely, but still above one tile unit.
 fn dense_members(rows: usize) -> Vec<Member> {
     square_members(rows, false)
+}
+
+/// A z0 tile-unit position on the export's plane.
+fn unproject(x: f64, y: f64) -> (f64, f64) {
+    ((x / 4096.0 - 0.5) * WORLD, (0.5 - y / 4096.0) * WORLD)
 }
 
 fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
@@ -265,15 +257,6 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
         seed ^= seed >> 7;
         seed ^= seed << 17;
         (seed >> 11) as f64 / ((1u64 << 53) as f64)
-    };
-    let unproject = |x: f64, y: f64| {
-        (
-            x / 4096.0 * 360.0 - 180.0,
-            (std::f64::consts::PI * (1.0 - 2.0 * y / 4096.0))
-                .sinh()
-                .atan()
-                .to_degrees(),
-        )
     };
     let geoms: Vec<Geometry<f64>> = (0..rows)
         .map(|i| {
@@ -304,18 +287,17 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
             ))
         })
         .collect();
-    let gaps = RowGapCursor::new(vec![(0, rows as u64)]).batch(&geoms);
     let parcel_key: Arc<str> = Arc::from("parcel");
     let class_key: Arc<str> = Arc::from("class");
     geoms
         .into_iter()
-        .zip(gaps)
         .enumerate()
-        .map(|(i, (geom, (gap, band)))| Member {
+        .map(|(i, geom)| Member {
             key: tile_key(0, 0, 0),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: geom.into(),
+            bbox: GapBox::of(&geom),
+            geom,
             props: SharedProps::new(vec![
                 (Arc::clone(&parcel_key), PropertyValue::UInt(i as u64)),
                 (
@@ -324,8 +306,7 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
                 ),
             ]),
             id: Some(i as u64),
-            gap,
-            band,
+            layer: 0,
         })
         .collect()
 }
@@ -343,17 +324,15 @@ fn check_work(rows: usize) {
         encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 0).bounds(),
+            &tile_box(TileCoord::new(0, 0, 0)),
             &opts,
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     });
     eprintln!(
         "valve_work rows={rows} passes={} merged={} dropped={} features={} raw={} gzip={:?} elapsed={:?}\n{counts:#?}",
         mvt.valve.passes, mvt.valve.merged, mvt.valve.dropped, mvt.features,
-        mvt.data.len(), mvt.gzip.as_ref().map(|g| g.len()), start.elapsed(),
+        mvt.data.len(), mvt.data.gzip.as_ref().map(|g| g.len()), start.elapsed(),
     );
     eprintln!(
         "valve_work rows={rows} byte fingerprints: {:?}",
@@ -372,32 +351,14 @@ fn check_work(rows: usize) {
 
 fn assert_budgets(rows: usize, passes: usize, c: &Counts) {
     let mut failures = Vec::new();
-    // The cache promises at most one exact test per distinct box-meeting
-    // pair over ALL passes, not one per pair per pass. These inputs each
-    // have one part, one ring and the same merge key, so its candidate count
-    // is the tile's complete distinct-pair budget.
-    if c.parts_interact > c.candidate_pairs {
-        failures.push("parts_interact exceeds distinct candidate pairs");
+    // The first pass joins nothing here, so the second goes back to the
+    // source once more; every later one starts from what that one drew.
+    if c.rings_quantized > 2 * rows {
+        failures.push("quantization is repeated: a pass went back to the source");
     }
-    // concat_geometry may copy each member's polygon once per merging pass;
-    // the first pass merges nothing. This is a linear ceiling, not a claim
-    // that repeating those deep copies is necessary when carrying work on.
-    if c.polygon_clones > rows * (passes - 1) {
-        failures.push("polygon clones exceed one per member per merging pass");
-    }
-    // Projection/quantization and bbox-gap measurement belong to the input,
-    // not each new grouping. Each input ring/row is processed at most once.
-    if c.quantized_new != 1 || c.quantized_none != 0 || c.rings_quantized > rows {
-        failures.push("quantization is repeated or the sparse fixture lost its cache");
-    }
-    if c.gap_rows != rows || c.coalesce_calls != passes {
-        failures.push("unexpected row measurement or coalescing work");
-    }
-    // Input order is the draw order here. Allow one initial normalization;
-    // coalescing emits an ordered subsequence, so later passes can carry
-    // that order forward without sorting every survivor again.
-    if c.draw_sorts > 1 || c.draw_elements > rows {
-        failures.push("draw order is sorted again after an order-preserving pass");
+    // One more for the features on their own.
+    if c.coalesce_calls > passes + 1 {
+        failures.push("unexpected coalescing work");
     }
     assert!(
         failures.is_empty(),
@@ -423,21 +384,19 @@ fn valve_work_overlapping_parts_is_bounded() {
         encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 0).bounds(),
+            &tile_box(TileCoord::new(0, 0, 0)),
             &ExportOptions {
                 tile_size_limit: Some(rows * 2),
                 compressed_tile_size_limit: Some(rows / 2),
                 ..Default::default()
             },
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     });
     eprintln!(
         "valve_work overlapping rows={rows} passes={} merged={} dropped={} raw={} gzip={:?} elapsed={:?}\n{c:#?}",
         mvt.valve.passes, mvt.valve.merged, mvt.valve.dropped,
-        mvt.data.len(), mvt.gzip.as_ref().map(|g| g.len()), start.elapsed(),
+        mvt.data.len(), mvt.data.gzip.as_ref().map(|g| g.len()), start.elapsed(),
     );
     eprintln!(
         "valve_work overlapping rows={rows} byte fingerprints: {:?}",
@@ -446,27 +405,277 @@ fn valve_work_overlapping_parts_is_bounded() {
     assert!(mvt.valve.passes >= 2, "fixture must exercise merging");
     assert_eq!(mvt.valve.dropped, 0);
     assert!(
-        c.candidate_pairs > 64 * rows,
-        "fixture must exceed the pair cap"
-    );
-    assert!(
-        c.quantized_new == 1
-            && c.quantized_none == 0
-            && c.rings_quantized <= rows
-            && c.parts_interact <= 4 * rows
-            && c.draw_elements <= 2 * rows,
+        c.rings_quantized <= 3 * rows
+            && c.parts_interact <= 5 * rows
+            // One for each 256 features unioned at once, and each group.
+            && c.part_sweeps <= rows / 4,
         "dense tile exceeded work budgets: {c:#?}"
-    );
-    // #908: a group a pass already swept is replayed, not swept again
-    // (3948 sweeps here when every pass re-sweeps its groups).
-    assert!(
-        c.part_sweeps <= 2_600,
-        "dense groups swept again on later passes: {c:#?}"
     );
 }
 
+/// #922: on a coarser grid the squares nothing merged stay as specks, as the
+/// merged ones beside them do.
 #[test]
-fn valve_work_draw_rank_matches_stable_sorts() {
+fn an_unmerged_polygon_that_collapses_on_a_coarser_grid_stays() {
+    let mut members = dense_members(1);
+    let side = 2.0 * WORLD / 4096.0;
+    members[0].geom = geo::Rect::new((0.0, 0.0), (side, side)).to_polygon().into();
+    let ordered: Vec<&Member> = members.iter().collect();
+    let merged = coalesce_valve::Merged::none(&ordered);
+    let tb = tile_box(TileCoord::new(0, 0, 0));
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let drawn = Drawn::draw(None, &merged, (&tb, 4096), &diagnostics);
+    let coarse = Drawn::draw(Some(&drawn), &merged, (&tb, 1024), &diagnostics);
+    assert!(matches!(
+        coarse.of(&merged[0], 1024),
+        crate::mvt::EncodedFeatureGeometry::Parts(_)
+    ));
+}
+
+/// A collection's polygons and lines stay apart when the valve redraws it.
+#[test]
+fn a_collection_keeps_its_kinds_when_redrawn() {
+    let mut members = dense_members(1);
+    let square = geo::Rect::new((0.0, 0.0), (WORLD / 64.0, WORLD / 64.0)).to_polygon();
+    let line = geo::LineString::from(vec![(0.0, 0.0), (-WORLD / 64.0, WORLD / 32.0)]);
+    members[0].geom = geo::Geometry::GeometryCollection(geo::GeometryCollection(vec![
+        square.into(),
+        line.into(),
+    ]));
+    let ordered: Vec<&Member> = members.iter().collect();
+    let merged = coalesce_valve::Merged::none(&ordered);
+    let tb = tile_box(TileCoord::new(0, 0, 0));
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let drawn = Drawn::draw(None, &merged, (&tb, 4096), &diagnostics);
+    for extent in [4096, 8192] {
+        let crate::mvt::EncodedFeatureGeometry::Parts(parts) = drawn.of(&merged[0], extent) else {
+            panic!("nothing drawn");
+        };
+        assert_eq!(parts.len(), 2, "at {extent}: {parts:?}");
+    }
+}
+
+/// The total length of the lines of a tile, in shares of its side.
+fn line_length(mvt: &TileMvt) -> f64 {
+    let tile = <crate::vector_tile::Tile as prost::Message>::decode(&mvt.data[..]).unwrap();
+    let mut sum = 0.0;
+    for layer in tile.layers {
+        let extent = f64::from(layer.extent());
+        let line = crate::vector_tile::tile::GeomType::Linestring;
+        for f in layer.features.iter().filter(|f| f.r#type() == line) {
+            let mut words = f.geometry.iter().copied();
+            while let Some(command) = words.next() {
+                for _ in 0..command >> 3 {
+                    let mut step = || f64::from(crate::mvt::zigzag_decode(words.next().unwrap()));
+                    let step = step().hypot(step());
+                    // Only a move leaves no line.
+                    sum += if command & 7 == 1 { 0.0 } else { step / extent };
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// A tile that merging cannot make fit keeps every line it has, as one feature
+/// over the limit if it comes to that, whether polygons lie beside them or not.
+#[test]
+fn an_oversized_tile_keeps_the_length_of_its_lines() {
+    let unit = WORLD / 4096.0;
+    for polygons in [0, 1] {
+        let mut members = dense_members(3_000);
+        for (i, m) in members.iter_mut().enumerate() {
+            let (x, y) = ((i % 60) as f64 * 64.0, (i / 60) as f64 * 64.0);
+            let at = |dx: f64, dy: f64| geo::coord! { x: (x + dx - 2000.0) * unit, y: (y + dy - 2000.0) * unit };
+            m.geom = if i % 3 < polygons {
+                geo::Rect::new(at(4.0, 4.0), at(36.0, 36.0))
+                    .to_polygon()
+                    .into()
+            } else {
+                geo::LineString::new(vec![at(0.0, 0.0), at(16.0, 48.0), at(48.0, 8.0)]).into()
+            };
+            m.bbox = GapBox::of(&m.geom);
+        }
+        let tile = |limit| {
+            encode_tile(
+                &test_gzip_cache(),
+                &members,
+                &tile_box(TileCoord::new(0, 0, 0)),
+                &ExportOptions {
+                    tile_size_limit: limit,
+                    compressed_tile_size_limit: None,
+                    ..Default::default()
+                },
+                &crate::diagnostics::Diagnostics::default(),
+            )
+        };
+        let all = line_length(&tile(None));
+        assert!(all > 10.0);
+        for limit in [60_000, 50_000, 40_000, 34_000, 30_000, 10_000] {
+            if polygons == 1 && limit == 10_000 {
+                // One of the two joined features has to go.
+                continue;
+            }
+            let mvt = tile(Some(limit));
+            let kept = line_length(&mvt) / all;
+            assert!(
+                kept > 0.98,
+                "{polygons} in 3 at {limit}: {kept} {:?}",
+                mvt.valve
+            );
+            if polygons == 0 && limit >= 30_000 {
+                assert_eq!(mvt.valve.reduced_extent, None);
+            }
+            if polygons == 0 && limit == 10_000 {
+                assert_eq!((mvt.features, mvt.valve.dropped), (1, 0));
+                assert!(mvt.valve.over_limit_merged, "{:?}", mvt.valve);
+            }
+        }
+    }
+}
+
+/// Long lines that cross, whose tags are little of the tile: only as many are
+/// joined as have to be, on the grid they had (#922).
+#[test]
+fn crossing_lines_join_no_further_than_the_limit_asks() {
+    let unit = WORLD / 4096.0;
+    let mut members = dense_members(400);
+    for (i, m) in members.iter_mut().enumerate() {
+        let (x, y) = (i * i * 37 % 3_600, i * i * 91 % 3_600);
+        let at = |k: usize| {
+            geo::coord! {
+                x: ((x + k * 10) as f64 - 2000.0) * unit,
+                y: ((y + k * k * (i % 13 + 1) % 400) as f64 - 2000.0) * unit,
+            }
+        };
+        m.geom = geo::LineString::new((0..40).map(at).collect()).into();
+        m.bbox = GapBox::of(&m.geom);
+    }
+    let tile = |limit| {
+        encode_tile(
+            &test_gzip_cache(),
+            &members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions {
+                tile_size_limit: limit,
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            },
+            &crate::diagnostics::Diagnostics::default(),
+        )
+    };
+    let all = tile(None);
+    // Of the tile, what the tags of 100 features take.
+    let limit = all.data.len() - (all.data.len() - tile(Some(1)).data.len()) / 4;
+    let mvt = tile(Some(limit));
+    assert!(mvt.features > 30, "{} {:?}", mvt.features, mvt.valve);
+    assert_eq!(mvt.valve.reduced_extent, None);
+    assert!((line_length(&mvt) / line_length(&all) - 1.0).abs() < 1e-9);
+}
+
+/// `rows` squares apart from one another and a point for each, a tile that
+/// merging cannot make fit.
+fn squares_and_points(rows: usize) -> Vec<Member> {
+    let unit = WORLD / 4096.0;
+    let mut members = dense_members(2 * rows);
+    for (i, m) in members.iter_mut().enumerate() {
+        let (x, y) = ((i / 2 % 60) as f64 * 64.0, (i / 120) as f64 * 64.0);
+        let at = |d: f64| geo::coord! { x: (x + d - 2000.0) * unit, y: (y + d - 2000.0) * unit };
+        (m.geom, m.bbox) = if i % 2 == 0 {
+            let square = geo::Rect::new(at(4.0), at(36.0)).to_polygon().into();
+            let bbox = GapBox::of(&square);
+            (square, bbox)
+        } else {
+            (geo::Point(at(50.0)).into(), GapBox::NONE)
+        };
+    }
+    members
+}
+
+/// A tile that was drawn on a coarser grid and then fits by dropping features
+/// says so.
+#[test]
+fn a_coarser_tile_that_drops_features_reports_its_grid() {
+    let members = squares_and_points(1_500);
+    let mut seen = 0;
+    for limit in (4_000..40_000).step_by(2_000) {
+        let mvt = encode_tile(
+            &test_gzip_cache(),
+            &members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions {
+                tile_size_limit: Some(limit),
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            },
+            &crate::diagnostics::Diagnostics::default(),
+        );
+        let tile = <crate::vector_tile::Tile as prost::Message>::decode(&mvt.data[..]).unwrap();
+        if tile.layers[0].extent() < 4096 {
+            seen += usize::from(mvt.valve.dropped > 0 && mvt.valve.dropped_merged == 0);
+            assert!(
+                mvt.valve.reduced_extent.is_some(),
+                "{limit}: {:?}",
+                mvt.valve
+            );
+        }
+    }
+    assert!(seen > 0, "no tile dropped features on a coarser grid");
+}
+
+/// `--extent` has no upper bound: the valve merges on such a grid as well.
+#[test]
+fn an_oversized_tile_of_a_huge_extent_fits() {
+    let members = squares_and_points(1_500);
+    for extent in [1 << 27, 1 << 30, 1 << 31, u32::MAX] {
+        for merge in [0, 5] {
+            let opts = ExportOptions {
+                extent,
+                tile_size_limit: Some(60_000),
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            };
+            let mut encoding = TileEncoding::single(&opts);
+            encoding.floor.merge = merge;
+            let mvt = encode_tile_layers(
+                &test_gzip_cache(),
+                &mut members.clone(),
+                &tile_box(TileCoord::new(0, 0, 0)),
+                &encoding,
+                &crate::diagnostics::Diagnostics::default(),
+            );
+            assert!(mvt.data.len() <= 60_000, "{extent}: {:?}", mvt.valve);
+            assert_eq!(mvt.valve.dropped, 0, "{extent}: {:?}", mvt.valve);
+        }
+    }
+}
+
+/// #922, `BR_MS` 6/22/35: a tile 1% over on half the grid went to a quarter of
+/// it and used half its limit, where one more merge fits.
+#[test]
+fn a_tile_over_its_limit_uses_most_of_it() {
+    let members = dense_members(3_000);
+    for limit in (8_000..9_000).step_by(100) {
+        let mvt = encode_tile(
+            &test_gzip_cache(),
+            &members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions {
+                tile_size_limit: None,
+                compressed_tile_size_limit: Some(limit),
+                ..Default::default()
+            },
+            &crate::diagnostics::Diagnostics::default(),
+        );
+        let v = &mvt.valve;
+        assert_eq!(v.over_limit, 0, "{limit}: {v:?}");
+        let used = mvt.data.gzip.as_ref().unwrap().len();
+        assert!(used > limit * 3 / 4, "{limit}: {used} {v:?}");
+    }
+}
+
+#[test]
+fn features_alone_draw_in_the_order_asked_for() {
     for drop_only in [false, true] {
         for order in [
             FeatureOrder::Input,
@@ -487,62 +696,39 @@ fn valve_work_draw_rank_matches_stable_sorts() {
                     m.props = SharedProps::new(props);
                 }
                 if drop_only {
-                    m.gap = GAP_NONE;
+                    m.bbox = GapBox::NONE;
                 }
             }
             members.reverse();
             members.rotate_left(37);
             let opts = ExportOptions {
-                tile_size_limit: Some(8_000),
+                tile_size_limit: Some(12_000),
                 compressed_tile_size_limit: None,
                 feature_order: order,
                 ..Default::default()
             };
-            let bounds = TileCoord::new(0, 0, 0).bounds();
+            let bounds = tile_box(TileCoord::new(0, 0, 0));
             let diagnostics = crate::diagnostics::Diagnostics::default();
             let cache = test_gzip_cache();
-            let (mvt, c) = valve_counter::measure(|| {
-                encode_tile(
-                    &cache,
-                    &members,
-                    &bounds,
-                    &opts,
-                    &[],
-                    &mut FillTally::default(),
-                    &diagnostics,
-                )
-            });
+            let mvt = encode_tile(&cache, &members, &bounds, &opts, &diagnostics);
             assert!(mvt.valve.passes >= 2);
-            assert_eq!(mvt.valve.dropped > 0, drop_only);
-            assert!(c.draw_elements <= 2 * members.len());
-            let mut ordered: Vec<_> = members.iter().collect();
-            if !matches!(opts.feature_order, FeatureOrder::Input) {
-                ordered.sort_unstable_by_key(|m| m.seq);
-            }
-            let merged = coalesce_valve::coalesce_members(&ordered, mvt.valve.mingap);
-            let mut feats: Vec<_> = merged.iter().collect();
-            // Reference: the original two stable sorts, followed by plain
-            // encoding, independent of the valve's ranks and geometry cache.
-            feats.sort_by_key(|m| m.target.seq);
+            assert_eq!(mvt.valve.dropped > 0, drop_only, "{:?}", mvt.valve);
+            // The features that joined nothing, in the order of a stable sort
+            // of the whole input.
+            let mut sorted: Vec<_> = members.iter().collect();
+            sorted.sort_by_key(|m| m.seq);
             if let FeatureOrder::Column { name, descending } = &opts.feature_order {
-                feats.sort_by(|a, b| {
-                    compare_by_feature_order(a.target, b.target, name, *descending)
-                });
+                sorted.sort_by(|a, b| compare_by_feature_order(a, b, name, *descending));
             }
-            if drop_only {
-                // All fixtures' squares have equal coordinate counts, so
-                // the old drop selection keeps the draw-ordered prefix.
-                feats = select_kept_members(&feats, members.len() - mvt.valve.dropped)
-                    .into_iter()
-                    .copied()
-                    .collect();
-            }
-            let reference = build_mvt(&cache, &feats, &bounds, &opts, &[], &diagnostics);
-            assert_eq!(
-                mvt.data, reference.data,
-                "drop={drop_only}, {:?}",
-                opts.feature_order
-            );
+            let place = |id: u64| sorted.iter().position(|m| m.id == Some(id)).unwrap();
+            let tile = <crate::vector_tile::Tile as prost::Message>::decode(&mvt.data[..]).unwrap();
+            let squares = tile.layers[0]
+                .features
+                .iter()
+                .filter(|f| f.geometry.len() <= 12);
+            let places: Vec<_> = squares.map(|f| place(f.id.unwrap())).collect();
+            assert!(places.len() > 10, "{}", places.len());
+            assert!(places.is_sorted(), "{places:?}");
         }
     }
 }

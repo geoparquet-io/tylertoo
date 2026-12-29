@@ -1,7 +1,7 @@
 //! Scaling harness for the level-assignment phase (#534).
 //!
 //! Times the two stages `resolve_winner_tables` runs — the per-level
-//! cell-winner passes ([`assign_levels_bounded`]) and the density budget
+//! cell-winner passes ([`assign_levels`]) and the density budget
 //! ([`apply_density_budget`]) — over a synthetic, spatially clustered feature
 //! table, at a range of rayon pool sizes. Prints one row per pool size so the
 //! scaling curve (and the serial fraction) is visible directly, and asserts
@@ -15,8 +15,8 @@
 //! rather than by sampling RSS: the allocator sees every byte exactly, needs
 //! no platform probe, and — unlike `ru_maxrss`, a monotone per-process
 //! high-water — can be re-armed between phases, which is the only way to
-//! separate the density budget's footprint from the winner grids' (#306) RAM
-//! budget sitting right before it. Process peak RSS is printed alongside as an
+//! separate the density budget's footprint from the winner grids' sitting right
+//! before it. Process peak RSS is printed alongside as an
 //! independent sanity check.
 //!
 //! Allocation tracking is **off by default** and costs an order of magnitude in
@@ -33,12 +33,13 @@
 //!
 //! Knobs: `ASSIGN_BENCH_ROWS`, `ASSIGN_BENCH_THREADS` (comma-separated pool
 //! sizes), `ASSIGN_BENCH_REPEATS` (best-of, default 3),
-//! `ASSIGN_BENCH_GRID_MIB` (the #306 grid budget; `0` = unbounded) and
-//! `ASSIGN_BENCH_TRACK_MEM` (the per-phase `B/ft` columns).
+//! and `ASSIGN_BENCH_TRACK_MEM` (the per-phase `B/ft` columns).
 //!
 //! Not a criterion benchmark: the interesting quantity is a wall-clock curve
 //! against thread count on one large input, not a distribution over many small
 //! runs, and a 20M-row table is far too big to sample repeatedly.
+
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
 
 use std::time::Instant;
 
@@ -205,9 +206,10 @@ fn mib(bytes: u64) -> f64 {
 }
 
 use tylertoo_core::internal::overview::assign::{
-    apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, Crs,
-    DensityBudgetConfig, FeatureKind, FeatureTable,
+    apply_density_budget, assign_levels, AssignConfig, AssignFeature, DensityBudgetConfig,
+    FeatureKind, FeatureTable,
 };
+use tylertoo_core::internal::overview::level::GSD_TILE_BASE;
 
 /// Web-Mercator GSD (meters per pixel at a 256-px tile) for a zoom level.
 fn gsd(z: u32) -> f64 {
@@ -303,18 +305,6 @@ fn main() {
             t
         }
     };
-    // The #306 winner-grid RAM budget. The production `auto`/`bounded`
-    // profiles derive it from available RAM, and at dataset scale it BINDS —
-    // the levels are packed into several waves, which is what leaves the
-    // per-level pass with nothing to overlap. Defaulting it to a bound (not
-    // `u64::MAX`) keeps the harness in the regime #534 is about; set
-    // `ASSIGN_BENCH_GRID_MIB=0` for the unbounded single-wave shape.
-    let grid_mib = env_usize("ASSIGN_BENCH_GRID_MIB", 1024);
-    let grid_budget = if grid_mib == 0 {
-        u64::MAX
-    } else {
-        grid_mib as u64 * 1024 * 1024
-    };
     // Coarse→fine, the shape a `tiles` run plans: 14 levels ending at z14.
     let gsds: Vec<f64> = (1u32..=14).map(gsd).collect();
     let config = AssignConfig::default();
@@ -323,15 +313,10 @@ fn main() {
     let t0 = Instant::now();
     let feats = fixture(rows);
     println!(
-        "fixture: {} features in {:.1}s ({} levels, grid budget {})\n",
+        "fixture: {} features in {:.1}s ({} levels)\n",
         feats.len(),
         t0.elapsed().as_secs_f64(),
-        gsds.len(),
-        if grid_mib == 0 {
-            "unbounded".to_string()
-        } else {
-            format!("{grid_mib} MiB")
-        }
+        gsds.len()
     );
     // The column-major table the engine takes (#543), built ONCE and outside
     // every timed and allocation-tracked window: it is the phases' input, not
@@ -378,33 +363,22 @@ fn main() {
                 .build()
                 .expect("rayon pool");
             let (assign_s, budget_s, assign_mem, budget_mem, levels) = pool.install(|| {
-                // The cell-winner phase's own transient: measured with the
-                // winner tables NOT yet built, so it includes the #306 grid
-                // budget. `cw` stays live across the budget phase (the budget
-                // reads it), so it is deliberately counted into the assign
-                // figure and excluded from the budget one, which is where the
-                // real call chain puts it too.
+                // Counted into the assign figure: the levels, which the
+                // budget then changes in place.
                 let assign_base = arm();
                 let ta = Instant::now();
-                let cw = assign_levels_bounded(
-                    &features,
-                    &gsds,
-                    &config,
-                    Crs::Epsg3857,
-                    grid_budget,
-                    &[],
-                );
+                let cw = assign_levels(&features, &gsds, &config);
                 let assign_s = ta.elapsed().as_secs_f64();
                 let assign_mem = added_since(assign_base);
 
                 let budget_base = arm();
                 let tb = Instant::now();
                 let out =
-                    apply_density_budget(&cw, &features, &gsds, &config, &density, Crs::Epsg3857);
+                    apply_density_budget(cw, &features, &gsds, &config, &density, GSD_TILE_BASE);
                 let budget_s = tb.elapsed().as_secs_f64();
                 let budget_mem = added_since(budget_base);
 
-                let levels: Vec<u8> = out.assignments.iter().map(|a| a.min_level).collect();
+                let levels = out.min_levels;
                 (assign_s, budget_s, assign_mem, budget_mem, levels)
             });
             if assign_s + budget_s < slot.0 + slot.1 {

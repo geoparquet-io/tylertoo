@@ -1,11 +1,16 @@
 """Tests for `tylertoo.pyramid()`: per-band layers in one archive (#445)."""
 
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 import tylertoo
 
@@ -259,3 +264,195 @@ class TestCellBands:
                 str(Path(tmpdir) / "x.pmtiles"),
                 cluster_categories="bf_source",
             )
+
+
+H3_PENTAGONS = {4, 14, 24, 38, 49, 58, 63, 72, 83, 97, 107, 117}
+
+
+def h3_cell(base: int, digits: Sequence[int]) -> int:
+    """The H3 id of a base cell and one 0-6 digit per resolution."""
+    index = 1 << 59 | len(digits) << 52 | base << 45
+    for res in range(1, 16):
+        digit = digits[res - 1] if res <= len(digits) else 7
+        index |= digit << (3 * (15 - res))
+    return index
+
+
+# A few parents with many children each, away from the poles, which tiles cut.
+cells = st.builds(
+    h3_cell,
+    st.sampled_from(sorted(set(range(40, 44)) - H3_PENTAGONS)),
+    st.tuples(*[st.integers(0, 1)] * 2, *[st.integers(0, 6)] * 3),
+)
+rows = st.lists(
+    st.tuples(
+        cells,
+        st.none() | st.integers(0, 1000),
+        st.none() | st.integers(-1000, 1000),
+    ),
+    min_size=1,
+    max_size=30,
+)
+
+
+class TestTablesOfCells:
+    """`cell_column` and `weight_column`: input that is already cells (#945)."""
+
+    @settings(max_examples=20, deadline=None)
+    @given(rows=rows, as_text=st.booleans())
+    def test_tiles_hold_the_group_by_on_lineage_parents(
+        self, rows: list[tuple[int, int | None, int | None]], as_text: bool
+    ) -> None:
+        ids = [cell for cell, _, _ in rows]
+        table = pa.table(
+            {
+                "h3_cell": [f"{i:x}" for i in ids] if as_text else ids,
+                "count": pa.array([n for _, n, _ in rows], pa.int64()),
+                "avg_x": pa.array([v for _, _, v in rows], pa.float64()),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "cells.parquet"
+            out = Path(tmpdir) / "cells.pmtiles"
+            decoded = Path(tmpdir) / "decoded.parquet"
+            pq.write_table(table, source)
+            tylertoo.pyramid(
+                [f"0-6:h3:{source}:density"],
+                str(out),
+                cell_column="h3_cell",
+                weight_column="count",
+                accumulate_attributes={"avg_x": "mean"},
+            )
+            tylertoo.decode(str(out), str(decoded))
+            tiles = pq.read_table(decoded).to_pylist()
+        # The H3 resolution of each zoom, no finer than the input's 5.
+        for zoom, res in enumerate([1, 2, 3, 3, 4, 5, 5]):
+            groups: dict[str, list[tuple[int, int | None]]] = {}
+            for cell, n, v in rows:
+                digits = [cell >> 3 * (15 - r) & 7 for r in range(1, res + 1)]
+                parent = h3_cell(cell >> 45 & 0x7F, digits)
+                groups.setdefault(f"{parent:x}", []).append((n or 0, v))
+            want = {}
+            for parent_id, members in groups.items():
+                weight = sum(n for n, v in members if v is not None)
+                total = sum(n * v for n, v in members if v is not None)
+                mean = total / weight if weight else None
+                want[parent_id] = (sum(n for n, _ in members), mean)
+            got = {
+                t["h3_cell"]: (t["count"], t.get("avg_x"))
+                for t in tiles
+                if t["zoom"] == zoom
+            }
+            assert got == want, f"z{zoom}"
+
+    def test_a_cell_of_another_system_is_refused(self, tmp_path: Path) -> None:
+        source = tmp_path / "cells.parquet"
+        pq.write_table(pa.table({"cell": [h3_cell(40, [0, 1])]}), source)
+        with pytest.raises(ValueError, match="not a cell of a5"):
+            tylertoo.pyramid(
+                [f"0-1:a5:{source}"], str(tmp_path / "o.pmtiles"), cell_column="cell"
+            )
+        with pytest.raises(ValueError, match='"n" is not in the input schema'):
+            tylertoo.pyramid(
+                [f"0-1:h3:{source}"],
+                str(tmp_path / "o.pmtiles"),
+                cell_column="cell",
+                weight_column="n",
+            )
+
+    def test_rows_without_an_id_add_up_over_the_bands(self, tmp_path: Path) -> None:
+        bands = []
+        for name, zooms, nulls in (("a", "0-1", 1), ("b", "2-3", 2)):
+            ids = pa.array([h3_cell(40, [0, 1]), *[None] * nulls], pa.uint64())
+            pq.write_table(pa.table({"cell": ids}), tmp_path / f"{name}.parquet")
+            bands.append(f"{zooms}:h3:{tmp_path}/{name}.parquet")
+        report = tylertoo.pyramid(
+            bands, str(tmp_path / "o.pmtiles"), cell_column="cell"
+        )
+        skipped = [d for d in report["diagnostics"] if "cell_id" in str(d).lower()]
+        assert len(skipped) == 1, report["diagnostics"]
+        numbers = {v for v in skipped[0].values() if isinstance(v, int)}
+        assert numbers == {3, 5}, skipped
+
+    def test_rows_without_an_id_are_named_when_none_is_left(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        source = tmp_path / "cells.parquet"
+        pq.write_table(pa.table({"cell": pa.array([None] * 2, pa.uint64())}), source)
+        with pytest.raises(RuntimeError, match="no output rows"):
+            tylertoo.pyramid(
+                [f"0-1:h3:{source}"], str(tmp_path / "o.pmtiles"), cell_column="cell"
+            )
+        assert "skipping 2 of 2 input rows with a null cell id" in caplog.text
+
+    def test_pct_cell_is_the_covered_share_of_the_parent(self, tmp_path: Path) -> None:
+        # A5 cells of one resolution have one area, and four make a parent.
+        source, out = tmp_path / "cells.parquet", tmp_path / "o.pmtiles"
+        ids = ["2652000000000000"]
+        pq.write_table(pa.table({"cell": ids, "pct_x": [60.0]}), source)
+        tylertoo.pyramid(
+            [f"0-1:a5@4:{source}"],
+            str(out),
+            cell_column="cell",
+            accumulate_attributes={"pct_x": "pct_cell"},
+        )
+        tylertoo.decode(str(out), str(tmp_path / "d.parquet"))
+        tiles = pq.read_table(tmp_path / "d.parquet").to_pylist()
+        assert [t["pct_x"] for t in tiles] == pytest.approx([15.0] * len(tiles))
+
+        for band, cell_column in (
+            (f"0-1:s2:{source}", "cell"),
+            (f"0-1:a5:{source}", None),
+        ):
+            with pytest.raises(ValueError, match="pct_x:pct_cell needs"):
+                tylertoo.pyramid(
+                    [band],
+                    str(out),
+                    cell_column=cell_column,
+                    accumulate_attributes={"pct_x": "pct_cell"},
+                )
+
+    @pytest.mark.parametrize("band", ["0-4:h3@3", "2-4:h3@3"])
+    def test_a_fixed_resolution_is_drawn_at_every_zoom(
+        self, tmp_path: Path, band: str
+    ) -> None:
+        ids = [
+            h3_cell(40, [a, b, c, 0]) for a in (0, 1) for b in (2, 3) for c in (4, 5)
+        ]
+        source, out = tmp_path / "cells.parquet", tmp_path / "o.pmtiles"
+        pq.write_table(pa.table({"cell": ids}), source)
+        tylertoo.pyramid([f"{band}:{source}"], str(out), cell_column="cell")
+        tylertoo.decode(str(out), str(tmp_path / "d.parquet"))
+        tiles = pq.read_table(tmp_path / "d.parquet").to_pylist()
+        want = {
+            f"{h3_cell(40, [a, b, c]):x}"
+            for a in (0, 1)
+            for b in (2, 3)
+            for c in (4, 5)
+        }
+        for zoom in range(int(band[0]), 5):
+            assert {t["cell"] for t in tiles if t["zoom"] == zoom} == want
+
+    def test_a_missing_column_is_refused_before_any_band_is_tiled(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The first band's null id is reported when it is read.
+        good, bad = tmp_path / "good.parquet", tmp_path / "bad.parquet"
+        ids = pa.array([h3_cell(40, [0, 1]), None], pa.uint64())
+        pq.write_table(pa.table({"cell": ids}), good)
+        pq.write_table(pa.table({"other": ids}), bad)
+        with pytest.raises(ValueError, match='"cell" is not in the input schema'):
+            tylertoo.pyramid(
+                [f"0-1:h3:{good}:a", f"0-1:h3:{bad}:b"],
+                str(tmp_path / "o.pmtiles"),
+                cell_column="cell",
+            )
+        assert "null cell id" not in caplog.text
+
+    def test_the_columns_need_a_cell_band(self, tmp_path: Path) -> None:
+        for option in ("cell_column", "weight_column"):
+            options: Any = {option: "n"}
+            with pytest.raises(ValueError, match="apply to cell bands"):
+                tylertoo.pyramid(
+                    [f"3-6:{BUILDINGS}:b"], str(tmp_path / "x.pmtiles"), **options
+                )

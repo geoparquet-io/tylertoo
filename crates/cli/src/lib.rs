@@ -18,7 +18,7 @@ use tylertoo_core::internal::overview::config::cli::{
 };
 
 use tylertoo_core::internal::overview::config::{self, OutputKind};
-use tylertoo_core::internal::overview::tiles::TilesOptions;
+use tylertoo_core::internal::overview::tiles::{self, sharded, TilesOptions};
 use tylertoo_core::MemoryProfile;
 use tylertoo_core::TilesetMetadata as TilesetMetadataArgs;
 
@@ -73,7 +73,7 @@ struct Cli {
     // DIVERGENCE FROM TIPPECANOE: its `-q` also silences warnings ("Work
     // quietly instead of reporting progress or warning messages"). Ours
     // keeps them: several report data loss that a quiet run should still
-    // show. See context/ARCHITECTURE.md.
+    // show.
     /// Print only warnings and errors. The output of `stats` and `validate`
     /// still prints.
     #[arg(short, long, global = true)]
@@ -84,7 +84,7 @@ struct Cli {
 enum Command {
     /// Generate PMTiles vector tiles from GeoParquet (the default command).
     Tiles(Box<TilesArgs>),
-    /// Build a multi-resolution overview GeoParquet file.
+    /// Build an overview GeoParquet file: each feature once, with its geometry at every zoom.
     Overview(Box<OverviewArgs>),
     /// Check a GeoParquet overview file against the overviews spec.
     Validate(ValidateArgs),
@@ -106,33 +106,46 @@ enum Command {
     /// Combine PMTiles archives that hold disjoint tiles into one.
     Merge(MergeArgs),
     /// Cut a dataset's tile space into N disjoint shards for a sharded build.
+    ///
+    /// If row groups lack usable bounding-box statistics, or cover too much
+    /// of the pivot zoom, their rows are spread evenly instead of balanced.
+    /// Prepare tighter row groups with `gpio sort hilbert --add-bbox`.
+    /// Empty ranges are legal and produce empty archives that `merge` skips.
+    /// If many ranges are empty, reduce `--shards` or use a finer `--pivot`.
+    /// Choose a pivot with a few populated tiles per shard, within the build's
+    /// finest zoom. See
+    /// <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>.
     ShardPlan(ShardPlanArgs),
+    /// Run one job prepared by `tiles --shards --shard-prepare`.
+    /// Run `coarse` first, then data shards in any order, then `merge`.
+    ShardJob(ShardJobArgs),
     /// Serve PMTiles archives over HTTP with a map viewer.
-    ///
-    /// Run until Ctrl-C. The viewer at `/` handles MVT and MLT archives.
-    /// It loads MapLibre GL JS from unpkg.com and needs internet access.
-    ///
-    /// `/index.json` lists archive names. Each `{name}` is the archive's file
-    /// stem. `/{name}.json` returns TileJSON; `/{name}/{z}/{x}/{y}` returns
-    /// tiles, with HTTP 204 for absent tiles. `/{name}/metadata.json` returns
-    /// archive metadata; `/{name}/stats.json` returns tile-size statistics.
-    /// `/{name}.pmtiles` serves the archive with HTTP Range support.
-    /// It honours `If-Match` and `If-Range` against its `ETag`.
-    /// If a Range read detects the file being rewritten in place during the
-    /// read, it returns HTTP 412 for requests with `If-Match` or `If-Range`,
-    /// or HTTP 503 otherwise. A whole-file download caught by a rewrite is
-    /// cut off before its `Content-Length`. Renaming another file over the
-    /// path does not affect a download in progress.
-    ///
-    /// At most 64 responses can be in flight at once. Further requests get
-    /// HTTP 503 with `Retry-After: 1`.
-    ///
-    /// `serve` returns HTTP 204 for missing tiles without scaling up a stored
-    /// ancestor, so variable-depth archives (`--generate-variable-depth-tile-pyramid`)
-    /// show holes below stopped tiles; `serve` warns when it opens one.
-    ///
-    /// An archive rewritten on disk is reopened on the next request for it;
-    /// if it does not reopen, requests for it return HTTP 503 until it does.
+    #[command(long_about = format!(r#"Serve PMTiles archives over HTTP with a map viewer.
+
+Run until Ctrl-C. The viewer at `/` handles MVT and MLT archives.
+It loads MapLibre GL JS from unpkg.com and needs internet access.
+
+`/index.json` lists archive names. Each `{{name}}` is the archive's file
+stem. `/{{name}}.json` returns TileJSON; `/{{name}}/{{z}}/{{x}}/{{y}}` returns
+tiles, with HTTP 204 for absent tiles. `/{{name}}/metadata.json` returns
+archive metadata; `/{{name}}/stats.json` returns tile-size statistics.
+`/{{name}}.pmtiles` serves the archive with HTTP Range support.
+It honors `If-Match` and `If-Range` against its `ETag`.
+If a Range read detects the file being rewritten in place during the
+read, it returns HTTP 412 for requests with `If-Match` or `If-Range`,
+or HTTP 503 otherwise. A whole-file download caught by a rewrite is
+cut off before its `Content-Length`. Renaming another file over the
+path does not affect a download in progress.
+
+At most {responses} responses can be in flight at once. Further requests get
+HTTP 503 with a `Retry-After` header.
+
+`serve` returns HTTP 204 for missing tiles without scaling up a stored
+ancestor, so variable-depth archives (`tiles --generate-variable-depth-tile-pyramid`)
+show holes below stopped tiles; `serve` warns when it opens one.
+
+An archive rewritten on disk is reopened on the next request for it;
+if it does not reopen, requests for it return HTTP 503 until it does."#, responses = tylertoo_core::internal::serve::MAX_RESPONSES))]
     Serve(ServeArgs),
     /// Emit the full CLI reference as Markdown (docs generator, hidden).
     ///
@@ -141,7 +154,16 @@ enum Command {
     /// of the production binary.
     #[cfg(feature = "gen-docs")]
     #[command(hide = true)]
-    GenReferenceDocs,
+    GenReferenceDocs {
+        #[arg(value_enum)]
+        mode: Option<ReferenceDocsMode>,
+    },
+}
+
+#[cfg(feature = "gen-docs")]
+#[derive(Debug, Clone, clap::ValueEnum)]
+enum ReferenceDocsMode {
+    Tippecanoe,
 }
 
 /// Print a composed archive's publication metadata (`merge`, `pyramid`).
@@ -192,7 +214,8 @@ fn quoted_preview(value: &str) -> String {
 /// Arguments for `tylertoo merge`.
 ///
 /// The merge copies tile bodies unchanged and refuses inputs whose tile
-/// ids overlap; see the sharded builds guide.
+/// ids overlap. Empty archives are skipped. See
+/// <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>.
 #[derive(Parser, Debug)]
 pub struct MergeArgs {
     /// Output PMTiles archive.
@@ -334,19 +357,44 @@ pub struct ShardPlanArgs {
     pub output: PathBuf,
 
     /// Number of data shards. Run one `tiles --shard i/N` job per
-    /// shard plus one `--shard coarse` job, then merge all N+1 archives.
+    /// shard plus one `--shard coarse` job, then merge the data archives and the coarse archive.
     #[arg(long, value_name = "N")]
     pub shards: usize,
 
-    /// Pivot zoom: data shards cover this zoom through `--max-zoom`; the
+    /// Pivot zoom: data shards cover this zoom through `tiles --max-zoom`; the
     /// coarse job covers lower zooms. Choose a zoom with a few populated
-    /// tiles per shard, usually z4 to z8.
-    #[arg(long, value_name = "ZOOM", default_value = "6")]
+    /// tiles per shard.
+    #[arg(long, value_name = "ZOOM", default_value_t = tiles::sharded::DEFAULT_PIVOT)]
     pub pivot: u8,
 
     /// Overwrite an existing plan at `--output`.
     #[arg(short, long)]
     pub force: bool,
+}
+
+/// Arguments for `tylertoo shard-job`.
+#[derive(Parser, Debug)]
+struct ShardJobArgs {
+    /// Build directory on storage every job can reach.
+    #[arg(value_name = "DIR")]
+    dir: PathBuf,
+
+    /// Job to run: `coarse`, a data shard's index from 0, or `merge`.
+    /// `merge` removes DIR, so it runs once.
+    #[arg(value_name = "JOB")]
+    job: sharded::Job,
+
+    /// Worker threads for this job, replacing the build setting.
+    #[arg(long, value_name = "N")]
+    workers: Option<usize>,
+
+    /// Memory limit for this job, replacing the build setting.
+    #[arg(long, value_name = "SIZE", value_parser = config::cli::parse_size_bytes)]
+    memory_limit: Option<usize>,
+
+    /// `tiles --shards` runs this job beside others.
+    #[arg(long, hide = true)]
+    supervised: bool,
 }
 
 /// Arguments for `tylertoo validate`.
@@ -427,12 +475,21 @@ where
     status
 }
 
-fn command_profile(command: &Command) -> Option<MemoryProfile> {
+/// The command that runs this CLI again, where that is not the current
+/// executable: under Python, it is the interpreter.
+#[expect(
+    clippy::disallowed_types,
+    reason = "#548: a process is started one way, and it is no warning state"
+)]
+pub static PROGRAM: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
+
+/// The memory profile and limit of a command that takes them.
+fn command_profile(command: &Command) -> Option<(MemoryProfile, Option<usize>)> {
     match command {
-        Command::Tiles(args) => Some(args.tuning.profile),
-        Command::Overview(args) => Some(args.tuning.profile),
-        Command::ExportPmtiles(args) => Some(args.export.profile),
-        Command::Pyramid(args) => Some(args.profile),
+        Command::Tiles(args) => Some((args.tuning.profile, args.tuning.memory_limit)),
+        Command::Overview(args) => Some((args.tuning.profile, args.tuning.memory_limit)),
+        Command::ExportPmtiles(args) => Some((args.export.profile, args.export.memory_limit)),
+        Command::Pyramid(args) => Some((args.profile, args.memory_limit)),
         _ => None,
     }
 }
@@ -451,7 +508,8 @@ where
 
     // Set the allocator policy before starting workers or pipeline work. The
     // worker pool is built by the command's options validation (#876).
-    let _allocator = command_profile(&cli.command).map(apply_memory_profile_allocator);
+    let _allocator = command_profile(&cli.command)
+        .map(|(profile, limit)| apply_memory_profile_allocator(profile, limit));
 
     // Checked here, not with clap's `conflicts_with`: `quiet` is a global
     // arg that only `tiles` has a `verbose` to conflict with, and clap's
@@ -491,11 +549,18 @@ where
         Command::Pyramid(args) => run_pyramid(*args),
         Command::Merge(args) => run_merge(args),
         Command::ShardPlan(args) => run_shard_plan(args),
+        Command::ShardJob(args) => run_shard_job(&args),
         Command::Serve(args) => run_serve(&args),
         Command::Tiles(args) => run_tiles(*args),
         #[cfg(feature = "gen-docs")]
-        Command::GenReferenceDocs => {
-            print!("{}", gen_reference_markdown());
+        Command::GenReferenceDocs { mode } => {
+            print!(
+                "{}",
+                match mode {
+                    Some(ReferenceDocsMode::Tippecanoe) => tippecanoe_doc::render(),
+                    None => gen_reference_markdown(),
+                }
+            );
             Ok(())
         }
     };
@@ -555,6 +620,9 @@ where
 
 #[cfg(feature = "gen-docs")]
 mod reference_docs;
+
+#[cfg(feature = "gen-docs")]
+mod tippecanoe_doc;
 
 /// Render the CLI reference from the clap help strings and option definitions.
 #[cfg(feature = "gen-docs")]
@@ -892,9 +960,10 @@ fn resolve_tiles_job(
     };
     validate(options)?;
     // The options' zoom range: `--band` sets it in place of the flags.
+    let asked = args.max_zoom.unwrap_or(MaxZoom::Auto);
     let (min_zoom, max_zoom) = match options.convert.levels {
         tylertoo_core::LevelPlan::ZoomRange { min_zoom, max_zoom } => (min_zoom, max_zoom),
-        _ => (args.min_zoom, args.max_zoom.plan_zoom()),
+        _ => (args.min_zoom, asked.plan_zoom()),
     };
     let shard = resolve_shard_job(args.shard.as_deref(), args.shard_plan.as_deref(), max_zoom)?;
     if let Some(job) = &shard {
@@ -926,7 +995,7 @@ fn resolve_tiles_job(
             );
         } else {
             let finest = if options.convert.auto_max_zoom {
-                args.max_zoom
+                asked
             } else {
                 MaxZoom::Fixed(max_zoom)
             };
@@ -1034,6 +1103,15 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
             )
         }
     );
+    for layer in &report.layers {
+        say!(
+            "  layer {:?}: {} row(s) → {} feature(s), {} level(s)",
+            layer.layer,
+            format_number(layer.plan.input_rows as u64),
+            format_number(layer.plan.input_features as u64),
+            layer.plan.levels.len(),
+        );
+    }
     // The provenance an operator most often wants to check before spending
     // shard hours: which column decided every cell winner, and the ladder.
     say!(
@@ -1070,6 +1148,12 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
             "  next:   give this plan to every data shard with --plan {}",
             save_plan.display()
         );
+    } else if let Some(column) = &options.layer_column {
+        say!(
+            "  next:   replay this plan in an unsharded run (`tiles --layer-column {column} \
+             --plan {}`). For a sharded build, re-run with --shard coarse --shard-plan",
+            save_plan.display()
+        );
     } else {
         // No cut digest in the fingerprint, so a data shard (which presents
         // its shard plan's) refuses this plan — say so here rather than at
@@ -1094,13 +1178,11 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
 ///
 /// [`TilesOptions`]: tylertoo_core::internal::overview::tiles::TilesOptions
 /// Whether a convert with `options` stands in for dropped polygons with
-/// placeholder squares (#745), for the empty-zoom hint: duplicating mode,
-/// with the square disposition globally (the default, unless an entry-zoom
+/// placeholder squares (#745), for the empty-zoom hint: the square disposition globally (the default, unless an entry-zoom
 /// ladder turns it into points) or in a `--representation` square band.
 fn makes_placeholder_squares(
     options: &tylertoo_core::internal::overview::convert::ConvertOptions,
 ) -> bool {
-    use tylertoo_core::internal::overview::level::Mode;
     use tylertoo_core::internal::overview::simplify::{CollapseMode, Representation};
 
     let global = match options.simplify.collapse {
@@ -1112,7 +1194,7 @@ fn makes_placeholder_squares(
         .representation
         .iter()
         .any(|b| b.repr == Representation::Square);
-    matches!(options.mode, Mode::Duplicating) && (global || banded)
+    global || banded
 }
 
 fn run_tiles(args: TilesArgs) -> Result<()> {
@@ -1152,6 +1234,9 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     resolve_tiles_job(&args, &spec, &mut tiles_options)?;
     let squares = makes_placeholder_squares(&tiles_options.convert);
     let input = tiles_input(&spec);
+    if let Some(shards) = args.shards {
+        return run_sharded(&args, shards, &input, &output, &tiles_options);
+    }
 
     // #314: the disk cost of the one-shot facade must not be silent — name
     // the intermediate's path, size and fate between the two halves, so a
@@ -1173,9 +1258,9 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
             );
             if self.verbose {
                 say!(
-                    "Overview: {} input features → {} rows across {} levels in {:.2}s",
+                    "Overview: {} input features → {} drawn across {} levels in {:.2}s",
                     format_number(c.input_features as u64),
-                    format_number(c.total_rows as u64),
+                    format_number(c.drawn_features as u64),
                     c.levels.len(),
                     c.duration_secs
                 );
@@ -1294,12 +1379,13 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         .map(|z| format!("z{z}"))
         .collect();
     if !empty_zooms.is_empty() {
-        // With placeholder squares on, the level was empty because there was
-        // less than one placeholder of area in it. Otherwise point at the
+        // With placeholder squares on, the level was empty because no patch
+        // added up to a placeholder of area (accumulate.rs). Otherwise point at the
         // generalization, and at `--no-collapse` only when it was given.
         if squares {
             say!(
-                "  {} declared but empty: less than one placeholder of area there",
+                "  {} declared but empty: too little polygon area in any one spot to draw a \
+                 placeholder there",
                 empty_zooms.join(", ")
             );
         } else {
@@ -1392,9 +1478,112 @@ fn write_report(path: &Path, report: &impl serde::Serialize) -> Result<()> {
 fn print_diagnostics<'a>(
     events: impl IntoIterator<Item = &'a tylertoo_core::internal::diagnostics::Diagnostic>,
 ) {
-    for diagnostic in events {
+    for diagnostic in events.into_iter().filter(|d| !d.is_detail()) {
         say!("  {diagnostic}");
     }
+}
+
+/// `tiles --shards N` (#548).
+fn run_sharded(
+    args: &TilesArgs,
+    shards: usize,
+    input: &tiles::TilesInput,
+    output: &Path,
+    options: &TilesOptions,
+) -> Result<()> {
+    let sharded = sharded::ShardedOptions {
+        shards,
+        pivot_zoom: args.pivot,
+        dir: args.shard_dir.clone(),
+    };
+    let prepared = sharded::prepare(input, output, options, &sharded)?;
+    if args.shard_prepare {
+        print_fleet(&prepared);
+        return Ok(());
+    }
+
+    struct Printer;
+    impl tiles::TilesObserver for Printer {
+        fn job_finished(&mut self, job: &sharded::JobReport) {
+            say!(
+                "  {}: {} tiles in {:.2}s",
+                job.job,
+                format_number(job.tiles as u64),
+                job.duration_secs
+            );
+        }
+    }
+    let program = match PROGRAM.get() {
+        Some(program) => program.clone(),
+        None => vec![std::env::current_exe()?.into_os_string()],
+    };
+    let report = sharded::build(prepared, &program, &mut Printer)?;
+    say!(
+        "✓ Built {} from {shards} data shard(s): {} tiles across z{}..z{} in {:.2}s",
+        output.file_name().unwrap_or_default().to_string_lossy(),
+        format_number(report.merge.tiles_total),
+        report.merge.min_zoom,
+        report.merge.max_zoom,
+        report.duration_secs
+    );
+    print_diagnostics(&report.diagnostics);
+    if let Some(path) = &args.report {
+        write_report(path, &report)?;
+    }
+    Ok(())
+}
+
+/// The commands that run `prepared` on a Slurm cluster.
+fn print_fleet(prepared: &sharded::Prepared) {
+    let dir = prepared.dir().display().to_string();
+    let last = prepared.cut().shards() - 1;
+    say!("✓ Prepared {dir}. Every job reads it, so it must be on shared storage.");
+    say!("  On Slurm, with the resources each job needs added to its sbatch:");
+    // Quoted for the shell of the job, then for the one that submits it.
+    let job = |job: &str| {
+        let command = format!("tylertoo shard-job '{}' {job}", dir.replace('\'', r"'\''"));
+        command
+            .replace('\\', r"\\")
+            .replace('"', "\\\"")
+            .replace('$', r"\$")
+            .replace('`', r"\`")
+    };
+    say!("  coarse=$(sbatch --parsable --wrap \"{}\")", job("coarse"));
+    say!(
+        "  shards=$(sbatch --parsable --dependency=afterok:$coarse --array=0-{last} --wrap \"{}\")",
+        job("$SLURM_ARRAY_TASK_ID")
+    );
+    say!(
+        "  sbatch --dependency=afterok:$shards --wrap \"{}\"",
+        job("merge")
+    );
+}
+
+/// Run `tylertoo shard-job`.
+fn run_shard_job(args: &ShardJobArgs) -> Result<()> {
+    let resources = sharded::JobResources {
+        workers: args.workers,
+        memory_limit: args.memory_limit,
+        supervised: args.supervised,
+    };
+    let build = sharded::Prepared::open(&args.dir)?;
+    let (profile, limit) = build.memory();
+    let _allocator = apply_memory_profile_allocator(profile, args.memory_limit.or(limit));
+    match build.run_job(args.job, resources)? {
+        sharded::JobOutcome::Tiled(job) => {
+            say!("✓ {}: {} tiles", job.job, format_number(job.tiles as u64));
+            print_diagnostics(&job.diagnostics);
+        }
+        sharded::JobOutcome::Merged(merge, output) => say!(
+            "✓ Merged {} archives into {}: {} tiles across z{}..z{}",
+            merge.inputs,
+            output.display(),
+            format_number(merge.tiles_total),
+            merge.min_zoom,
+            merge.max_zoom
+        ),
+    }
+    Ok(())
 }
 
 /// Run `tylertoo overview`: build a multi-resolution overview GeoParquet file.
@@ -1425,15 +1614,14 @@ fn run_overview(args: OverviewArgs) -> Result<()> {
     // Human-readable summary.
     say!();
     say!(
-        "✓ Overview {} → {}  ({:?} mode)",
+        "✓ Overview {} → {}",
         spec.label(),
-        output.file_name().unwrap_or_default().to_string_lossy(),
-        report.mode
+        output.file_name().unwrap_or_default().to_string_lossy()
     );
     say!(
-        "  {} input features → {} rows across {} levels in {:.2}s",
+        "  {} input features → {} drawn across {} levels in {:.2}s",
         format_number(report.input_features as u64),
-        format_number(report.total_rows as u64),
+        format_number(report.drawn_features as u64),
         report.levels.len(),
         report.duration_secs
     );
@@ -1567,12 +1755,7 @@ fn run_export_pmtiles(args: ExportPmtilesArgs) -> Result<()> {
     let report =
         export_pmtiles(&args.input, &args.output, &opts).map_err(|e| step_failed("export", e))?;
 
-    say!(
-        "  mode={} zooms z{}..z{}",
-        report.mode,
-        report.min_zoom,
-        report.max_zoom
-    );
+    say!("  zooms z{}..z{}", report.min_zoom, report.max_zoom);
     if let Some(vd) = &report.variable_depth {
         say!(
             "  variable depth: canonical z{}, deepest stored z{}, {} of {} probed tile(s) stopped",
@@ -1646,7 +1829,7 @@ fn run_pyramid(args: PyramidArgs) -> Result<()> {
     preflight_report(args.report.as_deref(), &[&args.output])?;
 
     // #779: the option rules, before any band is tiled.
-    let opts = pyramid_options(&args);
+    let opts = pyramid_options(&args)?;
     opts.validate()?;
 
     // Spec parsing, band-set validation and the band-input existence check
@@ -2143,7 +2326,480 @@ fn format_number(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    // Foreign tools may be named when comparing their controls with ours.
+    const FOREIGN_FLAGS: &[&str] = &[
+        "buffer",
+        "coalesce-densest-as-needed",
+        "layer-by-column",
+        "use-attribute-for-id",
+        "no-default-features",
+    ];
+    // Publication, plumbing, and fleet orchestration belong to their references.
+    const UNTUNED_FLAGS: &[&str] = &[
+        "help",
+        "version",
+        "quiet",
+        "verbose",
+        "name",
+        "description",
+        "attribution",
+        "report",
+        "force",
+        "files-from",
+        "shard",
+        "shard-plan",
+        "shards",
+        "pivot",
+        "shard-dir",
+        "shard-prepare",
+        "plan-only",
+        "tile-range",
+        "zoom-ceiling",
+        "preset",
+    ];
+
+    /// Split the literal shell examples without executing a shell. Reject
+    /// substitutions so examples stay self-contained and safe to validate.
+    fn tuning_shell_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut quote = None;
+        let mut escape = false;
+        for c in line.chars() {
+            assert!(!matches!(c, '$' | '`'), "nonliteral example: {line}");
+            if escape {
+                word.push(c);
+                escape = false;
+            } else if c == '\\' && quote != Some('\'') {
+                escape = true;
+            } else if quote == Some(c) {
+                quote = None;
+            } else if quote.is_none() && matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else if quote.is_none() && c.is_whitespace() {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        assert!(quote.is_none() && !escape, "unfinished shell word: {line}");
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words
+    }
+
+    #[test]
+    fn tuning_page_follows_the_cli() {
+        let page = include_str!("../../../docs/reference/tuning.md");
+        let mut root = Cli::command();
+        root.build();
+        let mut known = Vec::new();
+        walk_commands(&root, &mut |command| {
+            for arg in command.get_arguments() {
+                known.extend(arg.get_long().map(str::to_owned));
+                known.extend(
+                    arg.get_all_aliases()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+            }
+        });
+        // Rules 1 and 2: spellings and coverage follow clap.
+        let mentioned: Vec<_> = named_flags(page).collect();
+        for flag in &mentioned {
+            assert!(
+                known.iter().any(|s| s == flag) || FOREIGN_FLAGS.contains(flag),
+                "unknown --{flag}"
+            );
+        }
+        for name in ["tiles", "overview", "export-pmtiles", "pyramid"] {
+            for arg in root
+                .find_subcommand(name)
+                .unwrap()
+                .get_arguments()
+                .filter(|a| !a.is_hide_set())
+            {
+                if let Some(flag) = arg.get_long() {
+                    assert!(
+                        mentioned.contains(&flag) || UNTUNED_FLAGS.contains(&flag),
+                        "mention --{flag} in docs/reference/tuning.md or add it to UNTUNED_FLAGS"
+                    );
+                }
+            }
+        }
+        let lower = page.to_lowercase();
+        // Rule 3: no default table or numeric default statement.
+        for line in lower.lines() {
+            assert!(
+                !line.split('|').any(|cell| cell.trim() == "default"),
+                "default table: {line}"
+            );
+            for rest in line.split("default").skip(1) {
+                let rest = rest.trim_start();
+                let rest = rest
+                    .strip_prefix("is ")
+                    .or_else(|| rest.strip_prefix("of "))
+                    .unwrap_or(rest);
+                assert!(
+                    !rest.starts_with(|c: char| c.is_ascii_digit()),
+                    "numeric default: {line}"
+                );
+                if line.contains("(default") {
+                    assert!(
+                        !rest
+                            .split(')')
+                            .next()
+                            .unwrap()
+                            .contains(|c: char| c.is_ascii_digit()),
+                        "numeric default: {line}"
+                    );
+                }
+            }
+        }
+        // Rules 4 and 5: no measurements in prose, or issue citations anywhere.
+        let mut fence = None;
+        let mut bench = false;
+        for line in page.lines() {
+            if line.contains("<!-- bench:") {
+                bench = true;
+            }
+            if line.contains("<!-- /bench") {
+                bench = false;
+            }
+            for rest in line.split('#').skip(1) {
+                let digits = rest.chars().take_while(char::is_ascii_digit).count();
+                assert!(
+                    digits == 0 || rest[digits..].starts_with('-'),
+                    "issue citation: {line}"
+                );
+            }
+            if let Some(lang) = line.strip_prefix("```") {
+                fence = if fence.is_some() {
+                    None
+                } else {
+                    Some(lang.trim())
+                };
+                continue;
+            }
+            if fence.is_none() && !bench {
+                for (i, c) in line.char_indices().filter(|(_, c)| c.is_ascii_digit()) {
+                    let tail = &line[i + c.len_utf8()..];
+                    assert!(
+                        !["s", "ms", "MB", "GB", "MiB", "GiB", "%", "×", "x"]
+                            .iter()
+                            .any(|u| tail.starts_with(u)),
+                        "measurement: {line}"
+                    );
+                }
+            }
+            // Rule 7: parse commands, then invoke the same pre-I/O owner as dispatch.
+            if fence == Some("bash") && line.trim_start().starts_with("tylertoo ") {
+                let cli = Cli::try_parse_from(tuning_shell_words(line))
+                    .unwrap_or_else(|e| panic!("{line}: {e}"));
+                match cli.command {
+                    Command::Tiles(args) => {
+                        tiles_options(&args).unwrap().validate().unwrap();
+                    }
+                    Command::Overview(args) => {
+                        overview_options(&args).unwrap().validate().unwrap();
+                    }
+                    Command::ExportPmtiles(args) => {
+                        export_options(&args).unwrap().validate().unwrap();
+                    }
+                    _ => panic!("add pre-I/O validation for example: {line}"),
+                }
+            }
+        }
+        // Rule 6: Python spellings follow the core keyword registry.
+        let keys: std::collections::BTreeSet<_> =
+            ["convert", "overview", "export_pmtiles", "pyramid"]
+                .into_iter()
+                .flat_map(|name| {
+                    tylertoo_core::internal::overview::config::keywords::command_defaults(name)
+                        .into_iter()
+                        .map(|(key, _)| key)
+                })
+                .collect();
+        for (i, token) in page.split('`').enumerate().filter(|(i, _)| i % 2 == 1) {
+            let prefix = page.split('`').take(i).collect::<Vec<_>>().join("`");
+            if !token.starts_with('-') && (token.ends_with('=') || prefix.ends_with("Python ")) {
+                let key = token.trim_end_matches('=');
+                assert!(keys.contains(key), "unknown Python keyword: {key}");
+            }
+        }
+    }
     use super::*;
+
+    fn help_texts(command: &clap::Command) -> Vec<String> {
+        command
+            .get_arguments()
+            .flat_map(|arg| [arg.get_help(), arg.get_long_help()])
+            .chain([command.get_about(), command.get_long_about()])
+            .flatten()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn has_measurement(text: &str) -> bool {
+        text.char_indices().any(|(index, c)| {
+            if !c.is_ascii_digit() {
+                return false;
+            }
+            let rest = text[index..]
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+                .trim_start();
+            ["%", "×", "x ", "ms", "min", "s"].iter().any(|unit| {
+                rest.strip_prefix(unit).is_some_and(|after| {
+                    matches!(*unit, "%" | "×" | "x ")
+                        || after.chars().next().is_none_or(|c| !c.is_alphanumeric())
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn help_states_no_measurements() {
+        assert!(has_measurement("costs 5-7% more"));
+        assert!(has_measurement("takes 1.5x longer"));
+        assert!(has_measurement("takes 10 ms"));
+        assert!(!has_measurement("limit 1024 bytes"));
+        let mut failures = Vec::new();
+        walk_commands(&Cli::command(), &mut |command| {
+            for text in help_texts(command) {
+                if has_measurement(&text) {
+                    failures.push(format!("{}: {text}", command.get_name()));
+                }
+            }
+        });
+        assert!(failures.is_empty(), "measured claims: {failures:#?}");
+    }
+
+    fn named_flags(text: &str) -> impl Iterator<Item = &str> {
+        text.split("--")
+            .skip(1)
+            .map(|rest| {
+                rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .next()
+                    .unwrap()
+            })
+            .filter(|flag| flag.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    }
+
+    #[test]
+    fn pass1_memory_message_flags_exist_on_tiles_and_overview() {
+        let mut root = Cli::command();
+        root.build();
+        for message in tylertoo_core::internal::pass1_memory_messages_for_docs() {
+            let flags: Vec<_> = named_flags(&message).collect();
+            for required in [
+                "memory-limit",
+                "plan",
+                "coalesce-max-level-rows",
+                "no-coalesce-lines",
+            ] {
+                assert!(flags.contains(&required), "missing --{required}: {message}");
+            }
+            for name in ["tiles", "overview"] {
+                let command = root.find_subcommand(name).unwrap();
+                for flag in &flags {
+                    assert!(
+                        command
+                            .get_arguments()
+                            .any(|arg| arg.get_long() == Some(*flag)),
+                        "{name} has no --{flag}: {message}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_memory_message_flags_exist_on_tiles_and_overview() {
+        let message = tylertoo_core::internal::overview::export::tile_memory_message_for_docs();
+        let mut root = Cli::command();
+        root.build();
+        for name in ["tiles", "overview"] {
+            let command = root.find_subcommand(name).unwrap();
+            for flag in named_flags(&message).chain(named_flags(
+                tylertoo_core::internal::diagnostics::EMPTY_LEVEL_ADVICE,
+            )) {
+                // The export-only partition control cannot fix this failure;
+                // the diagnostic should focus on remedies available to both.
+                assert!(
+                    command.get_arguments().any(|a| a.get_long() == Some(flag)),
+                    "{name}: --{flag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_batch_help_range_matches_validation() {
+        use tylertoo_core::internal::overview::convert::{
+            READ_BATCH_SIZE_MAX, READ_BATCH_SIZE_MIN, READ_WORKERS_MAX,
+        };
+        let root = Cli::command();
+        let help = root
+            .find_subcommand("tiles")
+            .unwrap()
+            .get_arguments()
+            .find(|a| a.get_long() == Some("read-batch-size"))
+            .unwrap()
+            .get_help()
+            .unwrap()
+            .to_string();
+        let range = help
+            .split("range ")
+            .nth(1)
+            .expect("missing range")
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let numbers: Vec<usize> = range
+            .trim_end_matches('.')
+            .split("..=")
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert_eq!(numbers, [READ_BATCH_SIZE_MIN, READ_BATCH_SIZE_MAX]);
+        let help = root
+            .find_subcommand("tiles")
+            .unwrap()
+            .get_arguments()
+            .find(|a| a.get_long() == Some("read-workers"))
+            .unwrap()
+            .get_help()
+            .unwrap()
+            .to_string();
+        let cap: usize = help
+            .split("up to ")
+            .nth(1)
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(cap, READ_WORKERS_MAX);
+        let message =
+            tylertoo_core::internal::overview::convert::InvalidOption::ReadBatchSize.to_string();
+        let numbers: Vec<usize> = message
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(numbers, [READ_BATCH_SIZE_MIN, READ_BATCH_SIZE_MAX]);
+    }
+
+    #[test]
+    fn shard_plan_help_explains_unplaced_rows_and_empty_ranges() {
+        let mut root = Cli::command();
+        root.build();
+        let help = root
+            .find_subcommand_mut("shard-plan")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for remedy in [
+            "gpio sort hilbert --add-bbox",
+            "empty",
+            "--shards",
+            "--pivot",
+        ] {
+            assert!(help.contains(remedy), "missing {remedy}: {help}");
+        }
+    }
+
+    #[cfg(feature = "gen-docs")]
+    #[test]
+    fn reference_has_option_row_anchors() {
+        let text = gen_reference_markdown();
+        for anchor in ["option-point-thinning", "option-max-zoom", "option-band"] {
+            assert!(
+                text.contains(&format!("<a id=\"{anchor}\"></a>")),
+                "missing {anchor}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_flag_named_in_help_exists() {
+        let mut root = Cli::command();
+        root.build();
+        let mut failures = Vec::new();
+        walk_commands(&root, &mut |command| {
+            for text in help_texts(command) {
+                let allowed: Vec<_> = std::iter::once(command)
+                    .chain(root.get_subcommands().filter(|sibling| {
+                        text.contains(&format!("`{}", sibling.get_name()))
+                            || text.contains(&format!("tylertoo {}", sibling.get_name()))
+                    }))
+                    .flat_map(|cmd| cmd.get_arguments())
+                    .flat_map(|arg| {
+                        arg.get_long()
+                            .into_iter()
+                            .chain(arg.get_all_aliases().unwrap_or_default())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                // External tippecanoe spellings, only when named explicitly.
+                const TIPPECANOE: &[&str] = &["generate-variable-depth-tile-pyramid"];
+                for flag in named_flags(&text) {
+                    if !allowed.contains(&flag)
+                        && !(text.contains("gpio sort hilbert") && flag == "add-bbox")
+                        && !(text.contains("tippecanoe") && TIPPECANOE.contains(&flag))
+                    {
+                        failures.push(format!("{}: --{flag} in {text}", command.get_name()));
+                    }
+                }
+            }
+        });
+        assert!(failures.is_empty(), "unknown help flags: {failures:#?}");
+    }
+
+    #[test]
+    fn server_help_response_limit_matches_owner() {
+        let command = Cli::command();
+        let text = command
+            .find_subcommand("serve")
+            .unwrap()
+            .get_long_about()
+            .unwrap()
+            .to_string();
+        let rendered: usize = text
+            .split("At most ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(rendered, tylertoo_core::internal::serve::MAX_RESPONSES);
+    }
+
+    fn walk_commands(command: &clap::Command, visit: &mut impl FnMut(&clap::Command)) {
+        visit(command);
+        for child in command.get_subcommands() {
+            walk_commands(child, visit);
+        }
+    }
+
+    #[test]
+    fn no_option_hides_its_default() {
+        let mut hidden = std::collections::BTreeSet::new();
+        walk_commands(&Cli::command(), &mut |command| {
+            for arg in command.get_arguments() {
+                if arg.is_hide_default_value_set() {
+                    hidden.insert(arg.get_id().to_string());
+                }
+            }
+        });
+        assert!(hidden.is_empty(), "hidden defaults: {hidden:?}");
+    }
     use tylertoo_core::internal::overview::config::cli::resolve_level_plan;
     use tylertoo_core::internal::overview::config::cli::{
         parse_in_flight_batches, parse_partition_wave, parse_read_workers, parse_size_bytes,
@@ -2223,17 +2879,15 @@ mod tests {
             anyhow::Error::new(config_error()),
             step_failed(
                 "overview conversion",
-                ConvertError::VerbatimPartitioningUnsupported,
+                ConvertError::AccumulateWithoutCluster,
             ),
             step_failed("export", ExportError::Config(config_error())),
-            anyhow::Error::new(TilesError::Convert(
-                ConvertError::VerbatimPartitioningUnsupported,
-            )),
+            anyhow::Error::new(TilesError::Convert(ConvertError::AccumulateWithoutCluster)),
             anyhow::Error::new(TilesError::Export(ExportError::Config(config_error()))),
             step_failed(
                 "pyramid build",
                 PyramidError::InvalidConfig(tylertoo_core::InvalidConfigError::BandConvertOptions(
-                    Box::new(ConvertError::VerbatimPartitioningUnsupported),
+                    Box::new(ConvertError::AccumulateWithoutCluster),
                 )),
             ),
         ] {
@@ -2246,7 +2900,7 @@ mod tests {
         // message names the band.
         let band = step_failed(
             "pyramid build",
-            PyramidError::band_convert("a", ConvertError::VerbatimPartitioningUnsupported),
+            PyramidError::band_convert("a", ConvertError::AccumulateWithoutCluster),
         );
         assert_eq!(exit_status(error_kind(&band)), 2, "{band:#}");
         assert!(!band.to_string().contains("pyramid build failed"), "{band}");
@@ -2328,8 +2982,7 @@ mod tests {
         assert!(resolve_shard_job(Some("0/2"), Some(&path), 2).is_err());
     }
 
-    /// Every subcommand clap knows is left alone by the bare-form rewrite,
-    /// and the names it used to hard-code still are.
+    /// Every subcommand clap knows is left alone by the bare-form rewrite.
     #[test]
     fn bare_form_rewrite_leaves_every_subcommand_alone() {
         let mut names: Vec<String> = Cli::command()
@@ -2455,7 +3108,7 @@ mod tests {
         )
         .is_ok());
 
-        // A single remote object keeps the historical download-first pointer.
+        // A single remote object gets the download-first pointer.
         let err =
             require_single_local_file(std::path::Path::new("s3://bucket/file.parquet"), "validate")
                 .unwrap_err()
@@ -2555,10 +3208,10 @@ mod tests {
             ],
         ];
         for base in profiled {
-            let command = parse_command(base, &["--profile", "bounded"]);
+            let command = parse_command(base, &["--profile", "bounded", "--memory-limit", "1G"]);
             assert_eq!(
                 command_profile(&command),
-                Some(MemoryProfile::Bounded),
+                Some((MemoryProfile::Bounded, Some(1 << 30))),
                 "{base:?}"
             );
         }
@@ -2622,6 +3275,11 @@ mod tests {
             (&["--partition-wave", "4"][..], "--partition-wave"),
             (&["--feature-order", "pop:desc"][..], "--feature-order"),
             (&["--feature-id", "id"][..], "--feature-id"),
+            (&["--string-property", "id"][..], "--string-property"),
+            (
+                &["--property-min-zoom", "name:2"][..],
+                "--property-min-zoom",
+            ),
             (&["--report", "r.json"][..], "--report"),
             (&["--keep-overview", "o.parquet"][..], "--keep-overview"),
             (&["--tile-range", "21..40"][..], "--tile-range"),
@@ -2666,7 +3324,7 @@ mod tests {
     /// #600 kept these hard errors: `--plan-only` still requires
     /// `--save-plan`, and `--tile-range` still conflicts with `--shard`.
     /// #779: they are core's rules now, not clap's, so the line parses and
-    /// core refuses it (`tests/config_rules.rs` runs the binary).
+    /// core refuses it (`tests/cli_suite/config_rules.rs` runs the binary).
     #[test]
     fn plan_only_contradictions_parse_and_are_refused_by_core() {
         let a = match Cli::try_parse_from(["tylertoo", "tiles", "in.parquet", "--plan-only"])
@@ -2737,7 +3395,10 @@ mod tests {
 
         assert_eq!(parse_pyramid(&[]).export.feature_order, FeatureOrder::Input);
         assert_eq!(
-            pyramid_options(&parse_pyramid(&[])).export.feature_order,
+            pyramid_options(&parse_pyramid(&[]))
+                .unwrap()
+                .export
+                .feature_order,
             FeatureOrder::Input
         );
 
@@ -2747,7 +3408,7 @@ mod tests {
                 .feature_order,
             column("level", true)
         );
-        let opts = pyramid_options(&parse_pyramid(&["--feature-order", "level:desc"]));
+        let opts = pyramid_options(&parse_pyramid(&["--feature-order", "level:desc"])).unwrap();
         assert_eq!(opts.export.feature_order, column("level", true));
         // The rest of the export options are untouched by the new knob, and
         // a band keeps every feature: neither cap is on (#761).
@@ -2755,6 +3416,7 @@ mod tests {
         assert_eq!(opts.export.compressed_tile_size_limit, None);
         assert_eq!(
             pyramid_options(&parse_pyramid(&["--feature-order", "level"]))
+                .unwrap()
                 .export
                 .feature_order,
             column("level", false)
@@ -2807,7 +3469,7 @@ mod tests {
 
     /// #443: the flag parses on both `tiles` and `export-pmtiles` (both
     /// copy it verbatim into `ExportOptions::feature_id`; the end-to-end
-    /// behaviour is covered in `tests/tiles_facade.rs` and core's export
+    /// behaviour is covered in `tests/cli_suite/tiles_facade.rs` and core's export
     /// tests).
     #[test]
     fn feature_id_flag_parses_on_both_commands() {
@@ -2949,7 +3611,6 @@ mod tests {
         use tylertoo_core::internal::overview::convert::{
             ConvertError, LevelPlan, RepresentationBand,
         };
-        use tylertoo_core::internal::overview::level::Mode;
         use tylertoo_core::internal::overview::simplify::{CollapseMode, Representation};
 
         let a = parse_tiles(&["--representation", "0-7:point,8-13:geom"]);
@@ -2966,13 +3627,11 @@ mod tests {
         let err = both
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 4,
                 },
                 None,
-                false,
             )
             .unwrap_err();
         assert!(
@@ -2987,13 +3646,11 @@ mod tests {
         let opts = b
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 14,
                 },
                 None,
-                false,
             )
             .unwrap();
         assert_eq!(opts.simplify.collapse, CollapseMode::Square);
@@ -3001,13 +3658,11 @@ mod tests {
         let opts = a
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 14,
                 },
                 None,
-                false,
             )
             .unwrap();
         assert_eq!(
@@ -3026,13 +3681,11 @@ mod tests {
         assert!(bad
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 14,
                 },
                 None,
-                false,
             )
             .is_err());
     }
@@ -3070,7 +3723,7 @@ mod tests {
             tylertoo_core::internal::overview::export::PARTITION_WAVE_AUTO
         );
         assert_eq!(parse_partition_wave("AUTO").unwrap(), 0);
-        // Explicit positive integers pass through (6 keeps the old behavior).
+        // Explicit positive integers pass through.
         assert_eq!(parse_partition_wave("6").unwrap(), 6);
         assert_eq!(parse_partition_wave("32").unwrap(), 32);
         // Explicit 0 is rejected (use `auto`); non-numeric is rejected.
@@ -3157,9 +3810,10 @@ mod tests {
         let export = export_options(&parse_export(&["--max-tile-size", "0"])).unwrap();
         assert_eq!(export.tile_size_limit, None);
 
-        let pyramid = pyramid_options(&parse_pyramid(&[])).export;
+        let pyramid = pyramid_options(&parse_pyramid(&[])).unwrap().export;
         assert_eq!(caps(&pyramid), (None, None));
-        let pyramid = pyramid_options(&parse_pyramid(&["--max-compressed-tile-size", "300K"]));
+        let pyramid =
+            pyramid_options(&parse_pyramid(&["--max-compressed-tile-size", "300K"])).unwrap();
         assert_eq!(pyramid.export.compressed_tile_size_limit, Some(300 * 1024));
 
         assert!(parse_size_cap("banana").is_err());
@@ -3175,13 +3829,11 @@ mod tests {
         let opts = tiles
             .tuning
             .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Duplicating,
                 tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 6,
                 },
                 None,
-                false,
             )
             .unwrap();
         assert!(opts.is_verbatim(), "the flag must reach ConvertOptions");
@@ -3192,38 +3844,34 @@ mod tests {
         let opts = plain
             .tuning
             .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Duplicating,
                 tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 6,
                 },
                 None,
-                false,
             )
             .unwrap();
         assert!(!opts.is_verbatim());
     }
 
     /// Build convert options for `tiles` with the given flags, on a plain
-    /// duplicating z0-6 plan.
+    /// z0-6 plan.
     fn verbatim_opts(flags: &[&str]) -> tylertoo_core::internal::overview::convert::ConvertOptions {
         parse_tiles(flags)
             .tuning
             .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Duplicating,
                 tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 6,
                 },
                 None,
-                false,
             )
             .unwrap()
     }
 
-    /// #745: the empty-zoom hint blames "less than one placeholder" only when
+    /// #745: the empty-zoom hint blames "too little polygon area" only when
     /// squares are actually made: not under a ladder's points, `--collapse`
-    /// or `--no-collapse`, and not in partitioning mode.
+    /// or `--no-collapse`.
     #[test]
     fn placeholder_squares_follow_the_resolved_disposition() {
         assert!(makes_placeholder_squares(&verbatim_opts(&[])));
@@ -3258,15 +3906,10 @@ mod tests {
             "--representation",
             "0-3:point,4-6:geom"
         ])));
-        let partitioning = verbatim_opts(&[])
-            .with_mode(tylertoo_core::internal::overview::level::Mode::Partitioning);
-        assert!(!makes_placeholder_squares(&partitioning));
     }
 
     /// #364: a ladder implies collapse-to-point, and that is applied in CORE so
-    /// every caller gets it — the CLI is not the only entry point, and the
-    /// Python bindings previously lost the entire coarsest level to the drop
-    /// default. `--collapse-square` still wins.
+    /// every caller gets it. `--collapse-square` still wins.
     #[test]
     fn a_ladder_implies_collapse_to_point_for_every_caller() {
         use tylertoo_core::internal::overview::simplify::CollapseMode;
@@ -3310,63 +3953,11 @@ mod tests {
             !laddered.is_verbatim(),
             "a ladder holds features out of coarse levels, so this is not verbatim"
         );
-        // The generalization knobs ARE still all off — that half is unchanged,
-        // which is what keeps the partitioning guard firing.
-        assert!(laddered.simplify.factor == 0.0 && !laddered.density.enabled);
+        // The generalization knobs ARE still all off.
+        assert!(laddered.simplify.factor == Some(0.0) && !laddered.density.enabled);
 
         // Without a ladder, --verbatim is still verbatim.
         assert!(verbatim_opts(&["--verbatim"]).is_verbatim());
-    }
-
-    /// Verbatim in partitioning mode produces an empty pyramid, so it is
-    /// rejected rather than silently emitted.
-    ///
-    /// Partitioning writes each feature at exactly its `min_level`; with
-    /// thinning off every feature wins level 0, so the whole dataset lands in
-    /// the coarsest level and every finer level is omitted as empty — with a
-    /// warning that blames the visibility gates, which is doubly misleading.
-    #[test]
-    fn verbatim_is_rejected_in_partitioning_mode() {
-        let err = parse_tiles(&["--verbatim"])
-            .tuning
-            .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Partitioning,
-                tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
-                    min_zoom: 0,
-                    max_zoom: 6,
-                },
-                None,
-                false,
-            )
-            .expect_err("verbatim + partitioning must be rejected");
-        let msg = err.to_string();
-        assert!(msg.contains("verbatim requires duplicating mode"), "{msg}");
-
-        // Duplicating is fine, and partitioning without --verbatim is fine.
-        assert!(parse_tiles(&["--verbatim"])
-            .tuning
-            .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Duplicating,
-                tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
-                    min_zoom: 0,
-                    max_zoom: 6,
-                },
-                None,
-                false,
-            )
-            .is_ok());
-        assert!(parse_tiles(&[])
-            .tuning
-            .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Partitioning,
-                tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
-                    min_zoom: 0,
-                    max_zoom: 6,
-                },
-                None,
-                false,
-            )
-            .is_ok());
     }
 
     /// `--verbatim` is a set of DEFAULTS, not an override.
@@ -3387,7 +3978,11 @@ mod tests {
             "--line-visibility",
             "3.0",
         ]);
-        assert_eq!(opts.simplify.factor, 0.5, "explicit --simplify-factor");
+        assert_eq!(
+            opts.simplify.factor,
+            Some(0.5),
+            "explicit --simplify-factor"
+        );
         assert_eq!(
             opts.assign.polygon_thinning, 2.0,
             "explicit --polygon-thinning"
@@ -3405,24 +4000,24 @@ mod tests {
 
         // And bare --verbatim still zeroes the lot.
         let bare = verbatim_opts(&["--verbatim"]);
-        assert_eq!(bare.simplify.factor, 0.0);
+        assert_eq!(bare.simplify.factor, Some(0.0));
         assert_eq!(bare.assign.polygon_thinning, 0.0);
         assert_eq!(bare.assign.line_visibility, 0.0);
 
         // A default run is unchanged.
         let plain = verbatim_opts(&[]);
-        assert_eq!(plain.simplify.factor, 1.0);
+        assert_eq!(plain.simplify.factor, None);
         assert_eq!(plain.assign.polygon_thinning, 0.0);
-        assert_eq!(plain.assign.line_visibility, 2.0);
+        assert_eq!(plain.assign.line_visibility, 12.0);
         assert_eq!(plain.assign.polygon_visibility, 2.0);
-        assert_eq!(plain.assign.line_thinning, 1.0);
-        assert_eq!(plain.assign.point_thinning, 4.0);
+        assert_eq!(plain.assign.line_thinning, 0.0);
+        assert_eq!(plain.assign.point_thinning, 2.0);
     }
 
     #[test]
     fn tiles_build_convert_options_threads_tuning() {
         use tylertoo_core::internal::overview::convert::LevelPlan;
-        use tylertoo_core::internal::overview::level::{MemoryProfile, Mode};
+        use tylertoo_core::internal::overview::level::MemoryProfile;
 
         let a = parse_tiles(&[
             "--polygon-visibility",
@@ -3436,13 +4031,11 @@ mod tests {
         let opts = a
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 9,
                 },
                 None,
-                false,
             )
             .expect("valid tuning should build options");
 
@@ -3458,7 +4051,6 @@ mod tests {
     #[test]
     fn build_convert_options_leaves_the_shared_rules_to_core() {
         use tylertoo_core::internal::overview::convert::{ConvertError, LevelPlan};
-        use tylertoo_core::internal::overview::level::Mode;
 
         let levels = || LevelPlan::ZoomRange {
             min_zoom: 0,
@@ -3466,48 +4058,33 @@ mod tests {
         };
         // #779: the builder translates; core's `validate` refuses. These
         // were `bail!`s here, copied in Python, "also enforced in core".
-        let refused = |flags: &[&str], mode: Mode| -> ConvertError {
+        let refused = |flags: &[&str]| -> ConvertError {
             parse_tiles(flags)
                 .tuning
-                .build_convert_options(mode, levels(), None, false)
+                .build_convert_options(levels(), None)
                 .expect("the builder only translates")
                 .validate()
                 .expect_err("core refuses")
         };
         assert!(matches!(
-            refused(
-                &["--class-rank", "k:a=1", "--sort-key", "height"],
-                Mode::Duplicating
-            ),
+            refused(&["--class-rank", "k:a=1", "--sort-key", "height"]),
             ConvertError::RankingConflict
         ));
         assert!(matches!(
-            refused(&["--accumulate-attribute", "pop:sum"], Mode::Duplicating),
+            refused(&["--accumulate-attribute", "pop:sum"]),
             ConvertError::AccumulateWithoutCluster
-        ));
-        assert!(matches!(
-            refused(&["--cluster"], Mode::Partitioning),
-            ConvertError::ClusterPartitioningUnsupported
         ));
         parse_tiles(&["--cluster"])
             .tuning
-            .build_convert_options(Mode::Duplicating, levels(), None, false)
+            .build_convert_options(levels(), None)
             .unwrap()
             .validate()
             .unwrap();
         // Rules that hold for the flags themselves fire while building.
-        let err = parse_tiles(&["--coalesce-lines"])
-            .tuning
-            .build_convert_options(Mode::Partitioning, levels(), None, false)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("--coalesce-lines requires"),
-            "{err}"
-        );
-        // A NaN class rank (b8fa58a): refused by core's parser.
+        // A NaN class rank: refused by core's parser.
         let err = parse_tiles(&["--class-rank", "k:a=nan"])
             .tuning
-            .build_convert_options(Mode::Duplicating, levels(), None, false)
+            .build_convert_options(levels(), None)
             .unwrap_err();
         assert!(err.to_string().contains("finite"), "{err}");
     }
@@ -3558,10 +4135,13 @@ mod tests {
     fn max_zoom_flag_parses_numbers_and_auto() {
         assert_eq!(
             parse_tiles(&["--max-zoom", "9"]).max_zoom,
-            MaxZoom::Fixed(9)
+            Some(MaxZoom::Fixed(9))
         );
-        assert_eq!(parse_tiles(&["--max-zoom", "AUTO"]).max_zoom, MaxZoom::Auto);
-        assert_eq!(parse_tiles(&[]).max_zoom, MaxZoom::Fixed(14));
+        assert_eq!(
+            parse_tiles(&["--max-zoom", "AUTO"]).max_zoom,
+            Some(MaxZoom::Auto)
+        );
+        assert_eq!(parse_tiles(&[]).max_zoom, None);
     }
 
     /// #444/#788: `--max-zoom` becomes the options' level plan and auto flag
@@ -3582,6 +4162,40 @@ mod tests {
             LevelPlan::ZoomRange { max_zoom, .. }
                 if max_zoom == MaxZoom::Auto.plan_zoom()
         ));
+    }
+
+    /// #964: no `--max-zoom` is `auto`, but a sharded job keeps z14: every job
+    /// would sample the whole input, and could pick a zoom above the pivot.
+    #[test]
+    fn no_max_zoom_is_auto_except_where_a_fixed_zoom_is_needed() {
+        use tylertoo_core::internal::overview::convert::LevelPlan;
+        for (flags, auto) in [
+            (&[][..], true),
+            (&["--tile-range", "1365..1366"], false),
+            (&["--entry-zoom", "v:0=4,1=12"], false),
+            (&["--magnitude-ladder", "v"], false),
+            (&["--gsd", "1000,500"], false),
+            (&["--representation", "0-13:point"], false),
+            (&["--preset", "tippecanoe"], false),
+            (&["--band", "0-9:geom"], false),
+            (&["--shard", "coarse", "--shard-plan", "s.json"], false),
+        ] {
+            let options = tiles_options(&parse_tiles(flags)).unwrap().convert;
+            assert_eq!(options.auto_max_zoom, auto, "{flags:?}");
+            match options.levels {
+                LevelPlan::ZoomRange { max_zoom, .. } => {
+                    let want = if flags == ["--band", "0-9:geom"] {
+                        9
+                    } else if auto {
+                        MaxZoom::Auto.plan_zoom()
+                    } else {
+                        14
+                    };
+                    assert_eq!(max_zoom, want, "{flags:?}");
+                }
+                _ => assert_eq!(flags[0], "--gsd"),
+            }
+        }
     }
 
     #[test]
@@ -3613,7 +4227,13 @@ mod tests {
 
         // --gsd on `tiles` reaches the same absolute-GSD ladder as `overview`.
         let a = parse_tiles(&["--gsd", "800,400,200"]);
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom.plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::Gsds(gsds) => assert_eq!(gsds, vec![800.0, 400.0, 200.0]),
             other => panic!("expected Gsds, got {other:?}"),
         }
@@ -3640,16 +4260,28 @@ mod tests {
         let a = parse_tiles(&["--min-zoom", "30", "--max-zoom", "33"]);
         assert_eq!(
             a.max_zoom,
-            MaxZoom::Fixed(33),
+            Some(MaxZoom::Fixed(33)),
             "the CLI must not silently clamp"
         );
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom.plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::ZoomRange { max_zoom, .. } => assert_eq!(max_zoom, 33),
             other => panic!("expected ZoomRange, got {other:?}"),
         }
 
         let a = parse_tiles(&["--gsd", "0.000005"]);
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom.plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::Gsds(gsds) => assert_eq!(gsds, vec![0.000_005]),
             other => panic!("expected Gsds, got {other:?}"),
         }
@@ -3685,10 +4317,8 @@ mod tests {
 
         // Flags on `overview`/`export-pmtiles` intentionally NOT mirrored on
         // `tiles`, each for a structural reason:
-        //   mode / cogp-compat -> `tiles` is always duplicating (partitioning
-        //                         can't be exported to per-tile MVT), so the
-        //                         mode knob and its partitioning-only footer
-        //                         key are meaningless here.
+        //   mode / cogp-compat -> removed (#840); `overview` keeps them to say
+        //                         so.
         //   tile-size-limit    -> reachable on `tiles` as --max-tile-size (the
         //                         two are hidden aliases of each other), so the
         //                         cap IS present, just under the other spelling.
@@ -3744,9 +4374,8 @@ mod tests {
         assert_ne!(canonical_key(&missing), canonical_key(&out));
     }
 
-    /// #510 review, S3-6: an output path in a directory that does not exist
-    /// used to surface only after the merge had read every input. Core's
-    /// output preflight probes it up front, like `--work-dir`.
+    /// #510 review, S3-6: an output path in a directory that does not exist is
+    /// refused up front by core's output preflight, like `--work-dir`.
     #[test]
     fn output_preflight_rejects_a_missing_directory_and_keeps_existing_files() {
         let dir = tempfile::tempdir().unwrap();

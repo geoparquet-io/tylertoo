@@ -1,7 +1,7 @@
 """Hypothesis over the option surface (#677; replaces mutation testing).
 
 Core owns option validation. The oracle below is the documented range of
-each option (docs/OVERVIEW_TUNING.md, the CLI help, core's own tests), not
+each option (docs/reference/tuning.md, the CLI help, core's own tests), not
 core's code, so a loosened bound fails: a refused value raises
 ``tylertoo.ConfigError`` (a ``ValueError``) naming the argument before the
 input is read; an accepted value fails later, on the missing input.
@@ -9,13 +9,18 @@ input is read; an accepted value fails later, on the missing input.
 
 from __future__ import annotations
 
+import json
 import math
+import struct
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
+import test_cli
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -128,3 +133,182 @@ def test_accepted_extent_builds_an_archive(extent: int) -> None:
         report = tylertoo.export_pmtiles(str(ovr), str(pm), extent=extent)
         assert report["total_tiles"] > 0
         assert pm.read_bytes()[:8] == b"PMTiles\x03"
+
+
+# #840: the options that chose the level-banded overview file. #767: the fill.
+_REMOVED = st.dictionaries(
+    st.sampled_from(["mode", "cogp_compat", "coverage_fill"]),
+    st.one_of(
+        st.sampled_from(["duplicating", "partitioning"]),
+        st.booleans(),
+        st.none(),
+        st.text(max_size=8),
+    ),
+    min_size=1,
+)
+_OTHERS = st.fixed_dictionaries(
+    {},
+    optional={
+        "cluster": st.booleans(),
+        "verbatim": st.booleans(),
+        "coalesce_lines": st.booleans(),
+        "simplify_factor": st.floats(min_value=0, max_value=4),
+        "row_group_size": st.integers(min_value=1, max_value=10_000),
+    },
+)
+
+
+def _pyramid(source: str, output: str, **options: Any) -> Any:
+    return tylertoo.pyramid([f"0-2:{source}"], output, **options)
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    function=st.sampled_from(
+        [tylertoo.overview, tylertoo.convert, tylertoo.export_pmtiles, _pyramid]
+    ),
+    removed=_REMOVED,
+    others=_OTHERS,
+)
+def test_a_removed_option_is_refused_by_name(
+    function: Callable[..., Any], removed: dict[str, Any], others: dict[str, Any]
+) -> None:
+    """Whatever its value and whatever else is set: before anything is read."""
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        pytest.raises(tylertoo.ConfigError, match=r"was removed.*Drop the option") as e,
+    ):
+        function(MISSING, str(Path(tmp) / "out"), **others, **removed)
+    assert any(str(e.value).startswith(name) for name in removed)
+
+
+@settings(max_examples=40, deadline=None)
+@given(others=_OTHERS)
+def test_what_remains_never_mentions_a_removed_option(others: dict[str, Any]) -> None:
+    """Without them, the same calls get as far as the missing input."""
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        pytest.raises(RuntimeError, match="cannot open") as e,
+    ):
+        tylertoo.overview(MISSING, str(Path(tmp) / "out.parquet"), **others)
+    assert "removed" not in str(e.value)
+
+
+# Keyword -> values that change what the archive holds.
+_BUILD = st.fixed_dictionaries(
+    {},
+    optional={
+        "min_zoom": st.integers(0, 12),
+        "cluster": st.booleans(),
+        "simplify_factor": st.floats(min_value=0, max_value=4),
+        "polygon_visibility": st.floats(min_value=0, max_value=8),
+        "point_thinning": st.floats(min_value=0, max_value=4),
+        "drop_gamma": st.floats(min_value=1, max_value=3),
+        "collapse": st.booleans(),
+        "collapse_square": st.booleans(),
+        "tile_buffer": st.integers(0, 256),
+        "extent": st.integers(9, 13).map(lambda bits: 1 << bits),
+        "tile_size_limit": st.integers(0, 20_000),
+        "size_valve": st.sampled_from(["merge", "drop"]),
+        "valve_scope": st.sampled_from(["smooth", "tile", "zoom"]),
+        "sort_key": st.sampled_from(["confidence", "area_in_meters"]),
+        "filter": st.sampled_from(["confidence > 0.7", "area_in_meters <= 100"]),
+        "exclude_properties": st.lists(
+            st.sampled_from(["full_plus_code", "area_in_meters"]), max_size=2
+        ),
+        "read_batch_size": st.integers(1, 5_000),
+        "row_group_size": st.integers(1, 5_000),
+    },
+)
+_FLAGS = {
+    "tile_size_limit": "max-tile-size",
+    "exclude_properties": "exclude-property",
+}
+
+
+def _untimed(report: str) -> Any:
+    """`report` without its times and the free memory, which vary by run."""
+
+    def kept(fields: dict[str, Any]) -> dict[str, Any] | None:
+        if fields.get("kind") == "memory_budget":
+            return None
+        return {k: v for k, v in fields.items() if not k.endswith("_secs")}
+
+    return json.loads(report, object_hook=kept)
+
+
+@settings(max_examples=12, deadline=None)
+@given(options=_BUILD, workers=st.integers(1, 8))
+def test_the_binding_builds_what_the_cli_does(
+    options: dict[str, Any], workers: int
+) -> None:
+    """Same archive and report, whatever the workers, or both fail."""
+    flags = []
+    for keyword, value in options.items():
+        flag = "--" + _FLAGS.get(keyword, keyword).replace("_", "-")
+        for one in value if isinstance(value, list) else [value]:
+            if one is not False:
+                flags.append(flag if one is True else f"{flag}={one}")
+    with tempfile.TemporaryDirectory() as tmp:
+        ours, theirs, report = (Path(tmp) / n for n in ("a", "b", "report"))
+        args = ["tiles", str(FIXTURE), str(theirs), "--max-zoom=14", *flags]
+        cli = test_cli.tylertoo(*args, f"--report={report}", f"--workers={workers}")
+        try:
+            built = tylertoo.convert(str(FIXTURE), str(ours), max_zoom=14, **options)
+        except (RuntimeError, ValueError) as e:
+            built, code = None, 2 if isinstance(e, tylertoo.ConfigError) else 1
+        else:
+            code = 0
+        assert cli.returncode == code, cli.stderr
+        assert theirs.exists() == (built is not None)
+        if built is None:
+            return
+        assert ours.read_bytes() == theirs.read_bytes()
+        assert _untimed(report.read_text()) == _untimed(json.dumps(built))
+
+
+_POINT = st.tuples(
+    # Few places, so that points cluster, over a few far regions.
+    st.sampled_from([-120.0, 0.0, 10.0, 10.001]),
+    st.floats(min_value=0, max_value=0.01),
+    st.one_of(st.none(), st.floats(min_value=-1e6, max_value=1e6)),
+    st.sampled_from(["a", "b", "c", None]),
+)
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    rows=st.lists(_POINT, min_size=1, max_size=60),
+    op=st.sampled_from(["sum", "mean", "min", "max", None]),
+    categories=st.booleans(),
+    max_zoom=st.integers(1, 14),
+)
+def test_a_saved_plan_replays_the_clusters(
+    rows: list[Any], op: Any, categories: bool, max_zoom: int
+) -> None:
+    """A plan holds the cluster tables: its replay writes the same file (#980)."""
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+    }
+    table = pa.table(
+        {
+            "geometry": [struct.pack("<BIdd", 1, 1, x + d, d) for x, d, _, _ in rows],
+            "v": pa.array([r[2] for r in rows], pa.float64()),
+            "k": pa.array([r[3] for r in rows], pa.string()),
+        }
+    ).replace_schema_metadata({b"geo": json.dumps(metadata).encode()})
+    options: dict[str, Any] = {"cluster": True, "max_zoom": max_zoom}
+    if op:
+        options["accumulate_attributes"] = {"v": op}
+    if categories:
+        options["cluster_categories"] = "k"
+    with tempfile.TemporaryDirectory() as tmp:
+        source, plan, once, replayed = (
+            str(Path(tmp) / n) for n in ("in.parquet", "plan", "once", "replayed")
+        )
+        pq.write_table(table, source)
+        tylertoo.overview(source, once, save_plan=plan, **options)
+        tylertoo.overview(source, replayed, plan=plan, **options)
+        assert Path(once).read_bytes() == Path(replayed).read_bytes()

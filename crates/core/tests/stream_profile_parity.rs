@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use tylertoo_core::internal::overview::convert::{
     convert_to_overviews, ConvertOptions, LevelPlan, IN_FLIGHT_BATCHES_AUTO, IN_FLIGHT_BATCHES_MAX,
 };
-use tylertoo_core::internal::overview::level::{MemoryProfile, Mode};
+use tylertoo_core::internal::overview::level::MemoryProfile;
 
 #[path = "../../../tests/support/fixture.rs"]
 mod fixture;
@@ -102,7 +102,6 @@ fn assert_parity(name: &str, input: &Path, base: &ConvertOptions) {
 /// batch would make every depth equivalent by construction).
 fn base_options(min_zoom: u8, max_zoom: u8, read_batch_size: usize) -> ConvertOptions {
     ConvertOptions::default()
-        .with_mode(Mode::Duplicating)
         .with_levels(LevelPlan::ZoomRange { min_zoom, max_zoom })
         .with_read_batch_size(read_batch_size)
 }

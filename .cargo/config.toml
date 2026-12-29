@@ -1,0 +1,9 @@
+# `cargo nt`: nextest with the features CI tests (#950).
+# scripts/ci/test_features.sh checks this list.
+[alias]
+nt = [
+    "nextest",
+    "run",
+    "--features",
+    "tylertoo-io/remote,tylertoo-io/test-support,tylertoo-io/testing,tylertoo-core/cli,tylertoo-core/fuzzing,tylertoo-core/mimalloc,tylertoo-core/mlt,tylertoo-core/remote,tylertoo-core/serve,tylertoo-core/testing,tylertoo/gen-docs,tylertoo/mimalloc,tylertoo/mlt,tylertoo-python/mimalloc,tylertoo-python/mlt",
+]

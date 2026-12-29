@@ -697,25 +697,12 @@ wheels = [
 ]
 
 [[package]]
-name = "duckdb-cli"
-version = "1.5.6"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/bb/fbc6f6ea745970b72c6413bc20d13367438363b8300c592ca1936d12c278/duckdb_cli-1.5.6-py3-none-macosx_12_0_arm64.whl", hash = "sha256:239b7a1af956931b6f91fe62b23912c4afdcb3538d0c00853126425067a4afe4", size = 17001296, upload-time = "2026-09-29T07:12:01.902Z" },
-    { url = "https://files.pythonhosted.org/packages/c7/0a/d0fe7f4e8f9aa7b193528fef6310497a719e845fdc63e0b2bf4d04e788ac/duckdb_cli-1.5.6-py3-none-macosx_12_0_x86_64.whl", hash = "sha256:9bcad8efb4bf3fc9ceacb226e557976446fa19930f8714f59d18d9acc1b9a35b", size = 18952617, upload-time = "2026-09-29T07:12:05.358Z" },
-    { url = "https://files.pythonhosted.org/packages/9c/53/57db6896bad6bdd8d5078bcfb1424f812c8c16fad3856e86367331d0ec11/duckdb_cli-1.5.6-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:9b03301a14310a4ef7f86386e87b36954fe099ed762c8a81f94f7bd0ba073542", size = 19292802, upload-time = "2026-09-29T07:12:09.175Z" },
-    { url = "https://files.pythonhosted.org/packages/9c/b5/4ed517e199e817c6f1900d6b25c55166f2f7933f6d05571eab8564bc528c/duckdb_cli-1.5.6-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:9797555bd39095d730eb0d0b3bf29e95e148c96a4cdce1e363f01c7bf7003a44", size = 21285304, upload-time = "2026-09-29T07:12:13.403Z" },
-    { url = "https://files.pythonhosted.org/packages/ba/56/5ba1d86f393d9333a0947984e3a8ec4aafb1f06b5f8ddc848d0972189874/duckdb_cli-1.5.6-py3-none-win_amd64.whl", hash = "sha256:3fad6bf532f8101ab4d383d513ad560121946042cab17d8b63f0ad3575dc4ae1", size = 12920724, upload-time = "2026-09-29T07:12:17.101Z" },
-    { url = "https://files.pythonhosted.org/packages/ea/64/f1044c8bbc47d4f7b14b8775075208f576bc236090a194dafd84bd2f6dbf/duckdb_cli-1.5.6-py3-none-win_arm64.whl", hash = "sha256:1359947569e53aa6c7c01de6661d809bfd6306fec8d1cb234d952a4e0a620613", size = 13865534, upload-time = "2026-09-29T07:12:20.537Z" },
-]
-
-[[package]]
 name = "filelock"
-version = "4.2.4"
+version = "4.3.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d8/28/3893324bcadf8f89b1616637468d766af3f625008c0735bf704fdfa86617/filelock-4.2.4.tar.gz", hash = "sha256:c6d8663535e1650ee430507b4ffbac7b464dd64b7647ea0112a9f406499d163d", size = 652444, upload-time = "2026-10-19T01:57:51.001Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/40/b8/a74f3f881abc18a1c5a79db682eeaef2913703dc9c1b7abb39b880285f5b/filelock-4.3.3.tar.gz", hash = "sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f", size = 746439, upload-time = "2026-12-04T18:20:48.789Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e0/1b/5e74289a1878e666bb4b65fe5805a04cafcac2aa5f519ef1ead67ef91c56/filelock-4.2.4-py3-none-any.whl", hash = "sha256:301241438c57936ef93f4243a94f2559022268bfcf9b375a9a72eb0f8db8358e", size = 162475, upload-time = "2026-10-19T01:57:49.419Z" },
+    { url = "https://files.pythonhosted.org/packages/89/27/26e0ff3ad56081f0b33527ca308ff7ca75bbb6783013f63ba4f1f6cfa894/filelock-4.3.3-py3-none-any.whl", hash = "sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3", size = 245561, upload-time = "2026-12-04T18:20:47.249Z" },
 ]
 
 [[package]]
@@ -3504,7 +3491,7 @@ wheels = [
 
 [[package]]
 name = "tylertoo"
-version = "0.8.0"
+version = "0.9.2"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -3532,8 +3519,6 @@ dev = [
     { name = "xenon" },
 ]
 docs = [
-    { name = "duckdb" },
-    { name = "duckdb-cli" },
     { name = "geoparquet-io" },
     { name = "zensical" },
 ]
@@ -3564,8 +3549,6 @@ dev = [
     { name = "xenon", specifier = ">=0.9" },
 ]
 docs = [
-    { name = "duckdb", marker = "python_full_version >= '3.11'", specifier = "==1.5.6" },
-    { name = "duckdb-cli", marker = "python_full_version >= '3.11'", specifier = "==1.5.6" },
     { name = "geoparquet-io", marker = "python_full_version >= '3.11'", specifier = "==1.7.0" },
     { name = "zensical", marker = "python_full_version >= '3.11'", specifier = "==0.0.68" },
 ]

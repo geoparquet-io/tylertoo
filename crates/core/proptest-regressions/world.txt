@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 31c91379617feed659839be5aad5a1396ba91fe66ba13a13c4a4e5d0bd54cc4f # shrinks to x = 0.0, y = 244910085.32429123
+cc 1f5f42353f397a678a713a83aff6122c9a04ab2ac156939d60088138e0d1aae7 # shrinks to grid = Grid { exponent: 32 }, g = GEOMETRYCOLLECTION(POLYGON EMPTY)
+cc 827d5ab2f26261f8377f24b3334777b35de6be8ae09673fb00c3a957b7457fcc # shrinks to grid = Grid { exponent: 32 }, g = GEOMETRYCOLLECTION(POLYGON(EMPTY,(0.0 0.0,0.0 0.0)))
+cc 6e560831d3656b1f9fe46a71e8bba0d9350d71ecbace68ece6b7719ad565745a # shrinks to grid = Grid { exponent: 32 }, g = GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(MULTILINESTRING EMPTY))

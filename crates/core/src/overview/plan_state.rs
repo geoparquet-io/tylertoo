@@ -16,10 +16,11 @@
 //! The assignment is **not** a per-feature function. It threads dataset-wide
 //! fold state:
 //!
-//! - [`assign_levels_bounded`] walks levels coarse → fine carrying a running
-//!   `kept_count` across levels;
-//! - [`apply_density_budget`] water-fills a 128 × GSD super-cell budget over
-//!   **all** candidates of a level (see `assign.rs`);
+//! - [`assign_levels_banded`] gives a cell to the best of **all** the features
+//!   in it;
+//! - [`apply_density_budget`] walks levels coarse → fine carrying a running
+//!   `kept_count`, and water-fills a 128 × GSD super-cell budget over **all**
+//!   candidates of a level (see `assign.rs`);
 //! - the entry-zoom ladder dense-ranks the **global** distinct values of its
 //!   column (`ladder.rs`);
 //! - the Q1 ranking auto-detection picks its column from a **global**
@@ -73,7 +74,7 @@
 //! ladder's footer block (`entry_zoom`, #446): a `--plan` run never sees the
 //! column values, so it stamps the block it loaded.
 //!
-//! [`assign_levels_bounded`]: super::assign::assign_levels_bounded
+//! [`assign_levels_banded`]: super::assign::assign_levels_banded
 //! [`apply_density_budget`]: super::assign::apply_density_budget
 
 use std::collections::{BTreeMap, HashMap};
@@ -97,7 +98,7 @@ use tylertoo_io::IpcFileWriter as FileWriter;
 use crate::input_set::{ConvertSource, RowGroupSelection};
 
 use super::assign::FeatureKind;
-use super::cluster::{CategoryCounts, ClusterEntry, ClusterTables};
+use super::cluster::{CategoryCounts, ClusterTable, ClusterTables};
 use super::convert::CoalesceTable;
 use super::convert::{ConvertError, ConvertOptions};
 use super::junction::JunctionNodes;
@@ -110,19 +111,7 @@ pub(super) const PLAN_META_KEY: &str = "tylertoo:convert_plan";
 
 /// On-disk format version of the plan artifact. Bump on any incompatible
 /// change to the section layout or the JSON block.
-///
-/// v2 wrapped the Arrow IPC payload in the [`PLAN_MAGIC`] + checksum header
-/// (#512) and added the per-part row count to the fingerprint (#511). v3
-/// added the resolved entry-zoom ladder (`entry_zoom`) to the JSON block
-/// (#446). v4 added remote-object provenance. v5 replaces the independent
-/// diagnostic counters with the typed channel and exact source losses (#779).
-/// The optional ETag/last-modified fields alone were backwards readable, but
-/// older plans cannot provide the required typed totals. v6 streams losses in
-/// a length-prefixed JSONL partition before IPC, outside resident metadata.
-/// v7 adds the `--cluster-categories` labels and per-entry counts (#827).
-/// v8 replaces the coalesce line scratch with the chain tables built from it
-/// (#546).
-pub(super) const PLAN_FORMAT_VERSION: u32 = 9;
+pub(super) const PLAN_FORMAT_VERSION: u32 = 10;
 
 /// The first bytes of every plan artifact, ahead of the Arrow IPC payload.
 ///
@@ -131,7 +120,7 @@ pub(super) const PLAN_FORMAT_VERSION: u32 = 9;
 /// not a plan" and "this plan is damaged" *before* handing a single byte to
 /// an Arrow decoder — a byte-flip sweep over a real 10.5 KB artifact panicked
 /// inside arrow's buffer/IPC decoders at 11 of 203 positions (#512).
-pub(super) const PLAN_MAGIC: &[u8; 8] = b"TTPLAN\x00\x09";
+pub(super) const PLAN_MAGIC: &[u8; 8] = b"TTPLAN\x00\x0a";
 
 /// The format-independent part of [`PLAN_MAGIC`]: everything but the trailing
 /// version byte.
@@ -294,7 +283,7 @@ impl Fingerprint {
         // Footer facts (rows, row groups) per part: free, and — unlike
         // `fs::metadata` — available for remote objects too (#511).
         let footer = source.part_row_counts()?;
-        let inputs = parts
+        let mut inputs: Vec<InputFingerprint> = parts
             .iter()
             .enumerate()
             .map(|(i, part)| {
@@ -325,6 +314,14 @@ impl Fingerprint {
                 }
             })
             .collect();
+        if source.is_staged() {
+            for part in &mut inputs {
+                part.mtime_nanos = None;
+                if let Some(name) = Path::new(&part.path).file_name() {
+                    part.path = name.to_string_lossy().into_owned();
+                }
+            }
+        }
         warn_remote_binding(source, flag);
         Ok(Fingerprint {
             tylertoo_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -506,7 +503,7 @@ fn verify_input(
 /// ascending index order), so the shard's domain is a handful of runs rather
 /// than a per-row bitmap — however many rows the dataset has.
 ///
-/// **That construction is a cross-module contract**, and since #494 it holds
+/// **That construction is a cross-module contract**, and it holds
 /// for the parallel pass-2 read too: `ConvertSource::read_segments` cuts the
 /// SELECTED row groups into segments in exactly that order and the merge
 /// counts `row_offset` over them from zero, so a shard's row stream is its
@@ -568,6 +565,15 @@ pub(super) fn rebase_plan_for_shard(
     reps: &std::collections::BTreeSet<usize>,
     path: &Path,
 ) -> Result<Option<RowGroupSelection>, ConvertError> {
+    // A saved plan stores global scan facts. Without per-row provenance,
+    // projecting those counts onto a shard would invent local warnings.
+    // Preserve them under an explicit whole-plan scope instead.
+    if !plan.totals.diagnostics.is_empty() {
+        plan.totals.diagnostics = vec![crate::diagnostics::Diagnostic::SavedPlan {
+            count: 1,
+            diagnostics: std::mem::take(&mut plan.totals.diagnostics),
+        }];
+    }
     let rg_rows = source.part_row_group_row_counts()?;
     let named = || path.display().to_string();
     let mut read: Vec<Vec<usize>> = vec![Vec::new(); rg_rows.len()];
@@ -722,12 +728,9 @@ pub(super) fn rebase_plan_for_shard(
     // A key outside the shard's runs belongs to a row the shard does not
     // read and is dropped.
     for level in &mut plan.carriers {
-        let mut out: Vec<usize> = level
-            .iter()
-            .filter_map(|&row| shard_row(&runs, row))
-            .collect();
+        let mut out: Vec<usize> = level.iter().filter_map(|r| shard_row(&runs, r)).collect();
         out.sort_unstable();
-        *level = out;
+        *level = out.into();
     }
     for table in plan.cluster_tables.iter_mut().flatten() {
         rekey(table, &runs);
@@ -750,6 +753,7 @@ pub(super) fn rebase_plan_for_shard(
         .count();
     let ratio = shard_cursor as f64 / plan_cursor as f64;
     plan.totals.geom_bytes = (plan.totals.geom_bytes as f64 * ratio).round() as u64;
+    plan.totals.geometry_sizes.prorate(ratio);
     // The per-level winner counts are a *sizing hint* downstream
     // (`partition_emitted_levels` → `EmitLevel::hint` → the writer's row-group
     // sizing), so a one-sixteenth shard carrying the global count would size
@@ -762,15 +766,6 @@ pub(super) fn rebase_plan_for_shard(
         if *c > 0 {
             *c = ((*c as f64 * ratio).round() as usize).max(1);
         }
-    }
-    // A saved plan stores global scan facts. Without per-row provenance,
-    // projecting those counts onto a shard would invent local warnings.
-    // Preserve them under an explicit whole-plan scope instead.
-    if shard_cursor != plan_cursor && !plan.totals.diagnostics.is_empty() {
-        plan.totals.diagnostics = vec![crate::diagnostics::Diagnostic::SavedPlan {
-            count: 1,
-            diagnostics: std::mem::take(&mut plan.totals.diagnostics),
-        }];
     }
     let kinds = plan.kinds.as_ref().ok_or_else(|| {
         plan_err(
@@ -803,11 +798,20 @@ pub(super) fn rebase_plan_for_shard(
 
 /// Re-key a row-keyed side table onto the shard's stream, dropping the rows
 /// the shard does not read.
-fn rekey<V>(table: &mut HashMap<usize, V>, runs: &[KeptRun]) {
-    *table = table
-        .drain()
-        .filter_map(|(row, v)| shard_row(runs, row).map(|r| (r, v)))
-        .collect();
+fn rekey(table: &mut ClusterTable, runs: &[KeptRun]) {
+    let mut kept = ClusterTable::default();
+    for (row, e) in table.iter() {
+        // Runs keep the order of the rows.
+        if let Some(row) = shard_row(runs, row) {
+            kept.push(
+                row,
+                e.point_count,
+                e.aggregates.iter().copied(),
+                e.categories,
+            );
+        }
+    }
+    *table = kept;
 }
 
 /// Map a plan-stream row index into the shard's stream, or `None` when the
@@ -920,7 +924,6 @@ fn options_digest(o: &ConvertOptions) -> BTreeMap<String, String> {
     let mut put = |k: &str, v: String| {
         m.insert(k.to_string(), v);
     };
-    put("mode", format!("{:?}", o.mode));
     put("levels", format!("{:?}", o.levels));
     put("gsd_base", format!("{:?}", o.gsd_base));
     put("assign", format!("{:?}", o.assign));
@@ -970,6 +973,10 @@ fn options_digest(o: &ConvertOptions) -> BTreeMap<String, String> {
     if let Some(bands) = &o.cell_bands {
         put("cell_bands", bands.clone());
     }
+    // Likewise: only an `auto` run whose thinning base is not its max zoom.
+    if let Some(base) = o.thinning_base_zoom {
+        put("thinning_base_zoom", base.to_string());
+    }
     m
 }
 
@@ -997,6 +1004,10 @@ pub(super) struct PlanTotals {
     /// Total Arrow byte size of the encoded geometry column across the scan
     /// (#305): sizes pass 2's RAM-vs-spill decision.
     pub geom_bytes: u64,
+    /// What the disk estimate prices a level from. Only the low-disk warning
+    /// reads it, so a plan without it still loads.
+    #[serde(default)]
+    pub geometry_sizes: super::disk::GeometrySizes,
     /// Pass-1 diagnostics, replayed through the run's sink when loading a plan.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
     /// Exact pre-assignment source losses.
@@ -1165,7 +1176,7 @@ pub(super) struct ConvertPlan {
     pub fingerprint: Fingerprint,
     /// The resolved level plan: `(gsd, zoom)` per planned level.
     pub level_specs: Vec<(f64, Option<u8>)>,
-    /// Per-level winner counts, cumulative in duplicating mode.
+    /// Per-level winner counts, cumulative.
     pub counts: Vec<usize>,
     /// Index of the canonical (finest) planned level.
     pub finest: usize,
@@ -1175,7 +1186,7 @@ pub(super) struct ConvertPlan {
     /// Per-row geometry kinds for coalescing and exact shard totals.
     pub kinds: Option<Vec<FeatureKind>>,
     /// Per planned level, the tiny-polygon accumulator's carrier rows (#384).
-    pub carriers: Vec<Vec<usize>>,
+    pub carriers: Vec<super::accumulate::CarrierRows>,
     /// Cluster tables (Q4), or `None` when clustering is off.
     pub cluster_tables: Option<ClusterTables>,
     /// `--cluster-categories` slot labels, indexed by category slot (#827).
@@ -1376,8 +1387,8 @@ impl ConvertPlan {
         let stride = self
             .cluster_tables
             .as_ref()
-            .and_then(|t| t.iter().flat_map(|m| m.values()).next())
-            .map_or(0, |e| e.aggregates.len());
+            .and_then(|t| t.iter().flat_map(ClusterTable::iter).next())
+            .map_or(0, |(_, e)| e.aggregates.len());
         let meta = PlanMeta {
             version: self.version,
             fingerprint: self.fingerprint.clone(),
@@ -1400,17 +1411,11 @@ impl ConvertPlan {
             .map_err(|e| super::convert::InvalidOption::save_plan(format!("--save-plan: {e}")))?;
         let schema = Arc::new(plan_schema(meta_json));
 
-        // Cluster tables flattened and sorted by (level, row) so the artifact
-        // is deterministic: the source is a HashMap per level.
-        let mut cluster: Vec<(u32, u64, &ClusterEntry)> = Vec::new();
-        if let Some(tables) = &self.cluster_tables {
-            for (level, table) in tables.iter().enumerate() {
-                for (row, entry) in table {
-                    cluster.push((level as u32, *row as u64, entry));
-                }
-            }
-            cluster.sort_by_key(|&(l, r, _)| (l, r));
-        }
+        // By (level, row).
+        let clusters = || {
+            let tables = self.cluster_tables.iter().flatten().enumerate();
+            tables.flat_map(|(level, t)| t.iter().map(move |(row, e)| (level, row, e)))
+        };
 
         let columns: Vec<arrow_array::ArrayRef> = vec![
             list_col!(UInt8Builder::new(), true, |b: &mut LargeListBuilder<
@@ -1440,16 +1445,16 @@ impl ConvertPlan {
             list_col!(UInt64Builder::new(), true, |b: &mut LargeListBuilder<
                 UInt64Builder,
             >| {
-                for row in self.carriers.iter().flatten() {
-                    b.values().append_value(*row as u64);
+                for row in self.carriers.iter().flat_map(|level| level.iter()) {
+                    b.values().append_value(row as u64);
                 }
             }),
             list_col!(
                 UInt32Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<UInt32Builder>| {
-                    for &(l, _, _) in &cluster {
-                        b.values().append_value(l);
+                    for (l, _, _) in clusters() {
+                        b.values().append_value(l as u32);
                     }
                 }
             ),
@@ -1457,8 +1462,8 @@ impl ConvertPlan {
                 UInt64Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<UInt64Builder>| {
-                    for &(_, r, _) in &cluster {
-                        b.values().append_value(r);
+                    for (_, r, _) in clusters() {
+                        b.values().append_value(r as u64);
                     }
                 }
             ),
@@ -1466,7 +1471,7 @@ impl ConvertPlan {
                 Int64Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<Int64Builder>| {
-                    for &(_, _, e) in &cluster {
+                    for (_, _, e) in clusters() {
                         b.values().append_value(e.point_count);
                     }
                 }
@@ -1475,8 +1480,8 @@ impl ConvertPlan {
                 Float64Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<Float64Builder>| {
-                    for &(_, _, e) in &cluster {
-                        for v in &e.aggregates {
+                    for (_, _, e) in clusters() {
+                        for v in e.aggregates {
                             b.values().append_option(*v);
                         }
                     }
@@ -1486,9 +1491,8 @@ impl ConvertPlan {
                 UInt32Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<UInt32Builder>| {
-                    for &(_, _, e) in &cluster {
-                        b.values()
-                            .append_value(e.categories.as_slice().len() as u32);
+                    for (_, _, e) in clusters() {
+                        b.values().append_value(e.categories.len() as u32);
                     }
                 }
             ),
@@ -1496,8 +1500,8 @@ impl ConvertPlan {
                 UInt32Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<UInt32Builder>| {
-                    for &(_, _, e) in &cluster {
-                        for &(slot, _) in e.categories.as_slice() {
+                    for (_, _, e) in clusters() {
+                        for &(slot, _) in e.categories {
                             b.values().append_value(slot);
                         }
                     }
@@ -1507,8 +1511,8 @@ impl ConvertPlan {
                 Int64Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<Int64Builder>| {
-                    for &(_, _, e) in &cluster {
-                        for &(_, n) in e.categories.as_slice() {
+                    for (_, _, e) in clusters() {
+                        for &(_, n) in e.categories {
                             b.values().append_value(n);
                         }
                     }
@@ -1676,8 +1680,7 @@ impl ConvertPlan {
             .map_err(|e| plan_err(path, &format!("its record batch is unreadable: {e}")))?
             .ok_or_else(|| plan_err(path, "holds no record batch"))?;
         // Every section is one list VALUE of a single-row batch. A zero-row
-        // batch is schema-valid and used to panic inside arrow at
-        // `list.value(0)`.
+        // batch is schema-valid, and `list.value(0)` on it panics.
         if batch.num_rows() != 1 {
             return Err(plan_err(
                 path,
@@ -1735,13 +1738,12 @@ impl ConvertPlan {
         //
         // The other sections were audited for the same hole and are already
         // closed: `carriers` is bounded by `meta.num_levels` in
-        // `rebuild_carriers` and its row values are only ever `binary_search`ed
-        // (`is_carrier`); the coalesce sections are length-matched against each
-        // other in `rebuild_coalesce` and their row values key a `HashMap`; the
-        // cluster sections are length-matched in `rebuild_cluster_tables` and
-        // are likewise `HashMap`-keyed by row. Polygon `areas` never reach the
-        // artifact — they are consumed into `carriers` before the plan is
-        // built. `min_levels` and `kinds` are the only two indexed by raw row.
+        // `rebuild_carriers`; the coalesce sections are length-matched against
+        // each other in `rebuild_chains`; the rows both name are checked
+        // below; the cluster sections are length-matched and in order in
+        // `rebuild_cluster_tables`, and only looked up by row. Polygon
+        // `areas` never reach the artifact — they are consumed into `carriers`
+        // before the plan is built.
         if let Some(kinds) = &kinds {
             if kinds.len() != min_levels.len() {
                 return Err(plan_err(
@@ -1772,6 +1774,22 @@ impl ConvertPlan {
         } else {
             None
         };
+        // #870: pass 2 indexes the row tables by these rows (`RowLevels::draw`).
+        let chain_reps = chains.iter().flat_map(|c| &c.entries).map(|c| c.rep);
+        let named = carriers
+            .iter()
+            .flat_map(super::accumulate::CarrierRows::iter)
+            .chain(chain_reps);
+        if let Some(row) = named.max().filter(|&row| row >= min_levels.len()) {
+            return Err(plan_err(
+                path,
+                &format!(
+                    "does not match itself: a carrier or chain is input row {row}, but section \
+                     \"min_levels\" holds {} row(s) — re-create the plan with --save-plan.",
+                    min_levels.len(),
+                ),
+            ));
+        }
         let junctions = u64_section(&batch, "junctions", path)?
             .map(|keys| {
                 JunctionNodes::from_sorted(keys)
@@ -1998,7 +2016,7 @@ fn rebuild_carriers(
     rows: &[u64],
     num_levels: usize,
     path: &Path,
-) -> Result<Vec<Vec<usize>>, ConvertError> {
+) -> Result<Vec<super::accumulate::CarrierRows>, ConvertError> {
     let want = num_levels
         .checked_add(1)
         .ok_or_else(|| plan_err(path, "declares an impossible level count"))?;
@@ -2017,7 +2035,9 @@ fn rebuild_carriers(
         if a > b || b > rows.len() {
             return Err(plan_err(path, "carrier offsets are out of range"));
         }
-        out.push(rows[a..b].iter().map(|&r| r as usize).collect());
+        let level: Option<Vec<usize>> = rows[a..b].iter().map(|&r| r.try_into().ok()).collect();
+        let level = level.ok_or_else(|| plan_err(path, "a carrier row exceeds this platform"))?;
+        out.push(level.into());
     }
     Ok(out)
 }
@@ -2060,8 +2080,11 @@ fn rebuild_cluster_tables(
             ),
         ));
     }
+    if !(levels.iter().zip(&rows)).is_sorted_by(|a, b| a < b) {
+        return Err(plan_err(path, "holds cluster entries out of order"));
+    }
     let mut categories = rebuild_cluster_categories(batch, meta, &counts, path)?.into_iter();
-    let mut tables: ClusterTables = vec![HashMap::new(); meta.num_levels];
+    let mut tables: ClusterTables = vec![ClusterTable::default(); meta.num_levels];
     for (i, ((&level, &row), &point_count)) in levels
         .iter()
         .zip(rows.iter())
@@ -2078,16 +2101,11 @@ fn rebuild_cluster_tables(
                 ),
             )
         })?;
-        table.insert(
-            row as usize,
-            ClusterEntry {
-                point_count,
-                // In range: `aggs.len() == levels.len() * stride` exactly,
-                // and `i < levels.len()`.
-                aggregates: aggs[i * stride..(i + 1) * stride].to_vec(),
-                categories: categories.next().unwrap_or_default(),
-            },
-        );
+        let counts = categories.next().unwrap_or_default();
+        // In range: `aggs.len() == levels.len() * stride` exactly, and
+        // `i < levels.len()`.
+        let aggregates = aggs[i * stride..(i + 1) * stride].iter().copied();
+        table.push(row as usize, point_count, aggregates, counts.as_slice());
     }
     Ok(tables)
 }
@@ -2209,6 +2227,7 @@ fn rebuild_chains(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[cfg(feature = "remote")]
     fn remote_plan_roundtrip(rewrite: bool, listed: bool) {
@@ -2394,7 +2413,7 @@ mod tests {
     fn tiny_fingerprint() -> Fingerprint {
         Fingerprint {
             tylertoo_version: env!("CARGO_PKG_VERSION").to_string(),
-            options: BTreeMap::from([("mode".to_string(), "Duplicating".to_string())]),
+            options: BTreeMap::from([("cluster".to_string(), "false".to_string())]),
             inputs: vec![InputFingerprint {
                 path: "/tmp/in.parquet".to_string(),
                 byte_len: Some(1234),
@@ -2442,6 +2461,16 @@ mod tests {
         .unwrap()
     }
 
+    type Cluster<'a> = (usize, i64, &'a [Option<f64>], &'a [(u32, i64)]);
+
+    fn clusters(entries: &[Cluster<'_>]) -> ClusterTable {
+        let mut table = ClusterTable::default();
+        for &(row, count, aggregates, categories) in entries {
+            table.push(row, count, aggregates.iter().copied(), categories);
+        }
+        table
+    }
+
     fn tiny_plan() -> ConvertPlan {
         ConvertPlan {
             version: PLAN_FORMAT_VERSION,
@@ -2461,28 +2490,14 @@ mod tests {
                 FeatureKind::Polygon,
                 FeatureKind::Line,
             ]),
-            carriers: vec![vec![3, 7], vec![], vec![1]],
+            carriers: vec![vec![3, 7].into(), vec![].into(), vec![1].into()],
             cluster_tables: Some(vec![
-                HashMap::from([
-                    (
-                        5,
-                        ClusterEntry {
-                            point_count: 3,
-                            aggregates: vec![Some(1.5), None],
-                            categories: CategoryCounts::from_pairs(vec![(0, 1), (2, 2)]).unwrap(),
-                        },
-                    ),
-                    (
-                        2,
-                        ClusterEntry {
-                            point_count: 7,
-                            aggregates: vec![None, Some(-2.25)],
-                            categories: CategoryCounts::from_pairs(vec![(1, 7)]).unwrap(),
-                        },
-                    ),
+                clusters(&[
+                    (2, 7, &[None, Some(-2.25)], &[(1, 7)]),
+                    (5, 3, &[Some(1.5), None], &[(0, 1), (2, 2)]),
                 ]),
-                HashMap::new(),
-                HashMap::new(),
+                ClusterTable::default(),
+                ClusterTable::default(),
             ]),
             cluster_categories: Some(vec!["a".into(), "b".into(), "other".into()]),
             chains: Some(tiny_chains()),
@@ -2523,6 +2538,7 @@ mod tests {
                 n_points: 2,
                 n_polygons: 2,
                 geom_bytes: 4096,
+                geometry_sizes: Default::default(),
                 diagnostics: vec![
                     crate::diagnostics::Diagnostic::AntimeridianSuspect { count: 1 },
                     crate::diagnostics::Diagnostic::SharedBordersUnpinned { count: 1 },
@@ -2567,6 +2583,87 @@ mod tests {
         assert_eq!(plan, back);
     }
 
+    proptest! {
+        /// #980: any cluster tables come back from a plan as they went in, and
+        /// a shard finds the clusters of its rows, and no others, at the rows'
+        /// new places.
+        #[test]
+        fn cluster_tables_survive_a_plan_and_a_shard(
+            levels in prop::collection::vec(
+                prop::collection::btree_map(
+                    0usize..9,
+                    (
+                        prop::array::uniform2(prop::option::of(-1e9..1e9f64)),
+                        prop::array::uniform3(1i64..5),
+                    ),
+                    0..9,
+                ),
+                3,
+            ),
+            specs in 0usize..=2,
+            with_categories in any::<bool>(),
+            kept in prop::array::uniform3(any::<bool>()),
+        ) {
+            let tables: ClusterTables = levels
+                .iter()
+                .map(|level| {
+                    let mut table = ClusterTable::default();
+                    for (&row, (aggregates, counts)) in level {
+                        let categories = [(0, counts[0]), (1, counts[1]), (2, counts[2])];
+                        table.push(
+                            row,
+                            counts.iter().sum(),
+                            aggregates[..specs].iter().copied(),
+                            if with_categories { &categories } else { &[] },
+                        );
+                    }
+                    table
+                })
+                .collect();
+            let plan = ConvertPlan {
+                cluster_tables: Some(tables),
+                cluster_categories: with_categories
+                    .then(|| vec!["a".into(), "b".into(), "other".into()]),
+                ..tiny_plan()
+            };
+            let f = tempfile::NamedTempFile::new().unwrap();
+            plan.save(f.path()).unwrap();
+            let back = ConvertPlan::load(f.path()).unwrap();
+            prop_assert_eq!(&back, &plan);
+
+            // Row groups of 3 rows each.
+            let mut runs = Vec::new();
+            let mut rows = Vec::new();
+            for group in (0..3).filter(|&g| kept[g]) {
+                let (plan_base, len) = (group * 3, 3);
+                runs.push(KeptRun { plan_base, shard_base: rows.len(), len });
+                rows.extend(plan_base..plan_base + len);
+            }
+            for table in back.cluster_tables.unwrap() {
+                let mut shard = table.clone();
+                rekey(&mut shard, &runs);
+                for (row, &global) in rows.iter().enumerate() {
+                    prop_assert_eq!(shard.get(row), table.get(global));
+                }
+                let moved = rows.iter().filter(|&&g| table.get(g).is_some()).count();
+                prop_assert_eq!(shard.len(), moved);
+            }
+        }
+    }
+
+    /// The tables are searched, so a plan whose rows go back is refused.
+    #[test]
+    fn plan_with_cluster_rows_out_of_order_is_refused() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let mut plan = tiny_plan();
+        let tables = plan.cluster_tables.as_mut().unwrap();
+        let entry: Cluster<'_> = (5, 3, &[None, None], &[(0, 3)]);
+        tables[0] = clusters(&[entry, entry]);
+        plan.save(f.path()).unwrap();
+        let err = load_err(f.path());
+        assert!(err.contains("out of order"), "{err}");
+    }
+
     /// #827 review: a saved plan whose category counts miss an entry's
     /// `point_count` is refused, not written into a file that breaks §12.3.1.
     #[test]
@@ -2574,8 +2671,7 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         let mut plan = tiny_plan();
         let tables = plan.cluster_tables.as_mut().unwrap();
-        tables[0].get_mut(&5).unwrap().categories =
-            CategoryCounts::from_pairs(vec![(0, 1)]).unwrap();
+        tables[0] = clusters(&[(5, 3, &[None, None], &[(0, 1)])]);
         plan.save(f.path()).unwrap();
         let err = load_err(f.path());
         assert!(err.contains("point_count"), "{err}");
@@ -2591,7 +2687,7 @@ mod tests {
             cluster_tables: None,
             cluster_categories: None,
             chains: None,
-            carriers: vec![vec![], vec![], vec![]],
+            carriers: vec![Default::default(); 3],
             ladder: None,
             ..tiny_plan()
         };
@@ -2723,8 +2819,7 @@ mod tests {
                 num_rows: Some(rows),
             }],
         };
-        // Same URL, same size, same row groups, different contents: the
-        // pre-#511 fingerprint accepted this and replayed into corruption.
+        // Same URL, same size, same row groups, different contents (#511).
         let err = remote(1_000_000, Some(4096))
             .verify(&remote(999_999, Some(4096)))
             .unwrap_err()
@@ -2854,37 +2949,40 @@ mod tests {
     fn shard_diagnostics_keep_global_scope_and_local_kind_counts() {
         let dir = tempfile::tempdir().unwrap();
         let (source, _path) = one_part_source(&dir, &[2, 2]);
-        let mut plan = tiny_plan();
-        plan.fingerprint.inputs[0].row_groups = None;
-        plan.chains = None;
-        plan.min_levels = vec![0; 4];
-        plan.kinds = Some(vec![
-            FeatureKind::Point,
-            FeatureKind::Point,
-            FeatureKind::Polygon,
-            FeatureKind::Polygon,
-        ]);
-        plan.totals.n_rows = 4;
-        plan.totals.n_features = 4;
-        plan.totals.n_points = 2;
-        plan.totals.n_lines = 0;
-        plan.totals.n_polygons = 2;
-        plan.totals.diagnostics =
-            vec![crate::diagnostics::Diagnostic::NonFiniteGeometry { count: 1 }];
-        rebase_plan_for_shard(
-            &mut plan,
-            &source,
-            Some(&RowGroupSelection::from_parts(vec![vec![1]])),
-            &Default::default(),
-            Path::new("test.plan"),
-        )
-        .unwrap();
-        assert_eq!(plan.totals.point_ratio(), 0.0);
-        assert_eq!(plan.totals.n_polygons, 2);
-        assert!(plan.totals.diagnostics.iter().all(|event| !matches!(
-            event,
-            crate::diagnostics::Diagnostic::NonFiniteGeometry { .. }
-        )));
+        // One that reads all of the input has the same scope.
+        for (groups, points) in [(vec![1], 0), (vec![0, 1], 2)] {
+            let mut plan = tiny_plan();
+            plan.fingerprint.inputs[0].row_groups = None;
+            plan.chains = None;
+            plan.min_levels = vec![0; 4];
+            plan.kinds = Some(vec![
+                FeatureKind::Point,
+                FeatureKind::Point,
+                FeatureKind::Polygon,
+                FeatureKind::Polygon,
+            ]);
+            plan.totals.n_rows = 4;
+            plan.totals.n_features = 4;
+            plan.totals.n_points = 2;
+            plan.totals.n_lines = 0;
+            plan.totals.n_polygons = 2;
+            plan.totals.diagnostics =
+                vec![crate::diagnostics::Diagnostic::NonFiniteGeometry { count: 1 }];
+            rebase_plan_for_shard(
+                &mut plan,
+                &source,
+                Some(&RowGroupSelection::from_parts(vec![groups])),
+                &Default::default(),
+                Path::new("test.plan"),
+            )
+            .unwrap();
+            assert_eq!(plan.totals.n_points, points);
+            assert_eq!(plan.totals.n_polygons, 2);
+            assert!(plan.totals.diagnostics.iter().all(|event| !matches!(
+                event,
+                crate::diagnostics::Diagnostic::NonFiniteGeometry { .. }
+            )));
+        }
     }
 
     /// A single-part `ConvertSource` over a parquet file whose row groups hold
@@ -2958,13 +3056,10 @@ mod tests {
         let mut changed = tiny_fingerprint();
         changed
             .options
-            .insert("mode".to_string(), "Partitioning".to_string());
+            .insert("cluster".to_string(), "true".to_string());
         let err = touched_err(&saved, &changed);
-        assert!(err.contains("option mode"), "names the field: {err}");
-        assert!(
-            err.contains("Duplicating") && err.contains("Partitioning"),
-            "{err}"
-        );
+        assert!(err.contains("option cluster"), "names the field: {err}");
+        assert!(err.contains("false") && err.contains("true"), "{err}");
 
         // A knob that did not exist when the plan was saved is also caught.
         let mut extra = tiny_fingerprint();
@@ -3153,8 +3248,8 @@ mod tests {
         err
     }
 
-    /// Class (a): a schema-valid plan whose record batch has ZERO rows used
-    /// to panic inside arrow at `list.value(0)`.
+    /// Class (a): a schema-valid plan whose record batch has ZERO rows, on
+    /// which arrow's `list.value(0)` panics.
     #[test]
     fn plan_rejects_zero_row_batch() {
         let f = tempfile::NamedTempFile::new().unwrap();
@@ -3196,14 +3291,12 @@ mod tests {
         assert!(err.contains("cluster aggregate section"), "{err}");
     }
 
-    /// Class (c): a single flipped byte anywhere in the payload used to be
-    /// accepted (121/203 positions), quietly wrong, or panic inside arrow's
-    /// buffer/IPC decoders (11/203). The checksum turns every one of those
-    /// into the same named error, before a byte reaches a decoder.
+    /// Class (c): a single flipped byte anywhere in the payload is the same
+    /// named error, from the checksum, before a byte reaches a decoder.
     /// #684: a plan whose checksum is right but whose Arrow IPC payload was
-    /// crafted (a buffer offset past its body) panicked inside arrow-ipc's
-    /// `read_buffer`. The checksum cannot catch a crafted plan, so the
-    /// decode itself must turn the panic into the `--plan` error.
+    /// crafted (a buffer offset past its body) panics inside arrow-ipc's
+    /// `read_buffer`. The checksum cannot catch a crafted plan, so the decode
+    /// itself must turn the panic into the `--plan` error.
     #[test]
     fn plan_with_a_crafted_ipc_buffer_is_an_error_not_a_panic() {
         let mut payload = std::fs::read(concat!(
@@ -3232,6 +3325,8 @@ mod tests {
         }
         totals.insert("diagnostics".into(), serde_json::json!([]));
         totals.insert("source_losses".into(), serde_json::json!([]));
+        // A null reads as an absent field: room for a longer version.
+        meta.as_object_mut().unwrap().retain(|_, v| !v.is_null());
         let mut updated = serde_json::to_string(&meta).unwrap();
         assert!(updated.len() <= original.len());
         updated.extend(std::iter::repeat_n(' ', original.len() - updated.len()));
@@ -3631,7 +3726,7 @@ mod tests {
             "{name}: the overview GeoParquet must be byte-identical"
         );
         assert_eq!(report_a.input_features, report_b.input_features, "{name}");
-        assert_eq!(report_a.total_rows, report_b.total_rows, "{name}");
+        assert_eq!(report_a.drawn_features, report_b.drawn_features, "{name}");
         assert_eq!(report_a.total_vertices, report_b.total_vertices, "{name}");
         assert_eq!(report_a.levels.len(), report_b.levels.len(), "{name}");
         assert_eq!(
@@ -3642,7 +3737,10 @@ mod tests {
             report_a.wrapped_features, report_b.wrapped_features,
             "{name}"
         );
-        assert!(report_a.total_rows > 0, "{name}: the fixture produced rows");
+        assert!(
+            report_a.drawn_features > 0,
+            "{name}: the fixture produced rows"
+        );
 
         // ...and the archive exported from each is byte-identical too.
         let pm_a = dir.path().join("a.pmtiles");
@@ -3685,11 +3783,36 @@ mod tests {
         forge(path, &serde_json::to_string(&meta).unwrap(), columns);
     }
 
+    /// #870: carrier rows and chain representatives index the row tables, so
+    /// one past them is refused at load, not a panic in pass 2.
+    #[test]
+    fn load_refuses_a_carrier_or_chain_past_the_last_row() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let rows = tiny_plan().min_levels.len();
+        let load = |edit: &dyn Fn(&mut ConvertPlan)| {
+            let mut plan = tiny_plan();
+            edit(&mut plan);
+            plan.save(f.path()).unwrap();
+            ConvertPlan::load(f.path())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        load(&|_| ()).unwrap();
+        for edit in [
+            (&|p: &mut ConvertPlan| p.carriers[0] = vec![0, rows].into()) as &dyn Fn(&mut _),
+            &|p: &mut ConvertPlan| {
+                p.chains.as_mut().unwrap().entries.last_mut().unwrap().rep = rows
+            },
+        ] {
+            let err = load(edit).unwrap_err();
+            assert!(err.contains(&format!("input row {rows}")), "{err}");
+        }
+    }
+
     /// The review's first forge probe, end to end: a checksum-VALID plan
     /// whose `kinds` is one row short of `min_levels`, replayed with NO
     /// pruning. Pass 2's batch fan-out does `finest.kinds[g]` for every row
-    /// it reads, so this used to be an out-of-bounds PANIC on the last row —
-    /// reached through a header that verified perfectly.
+    /// it reads, so replaying this plan would index out of bounds.
     #[test]
     fn convert_with_forged_short_kinds_is_refused() {
         use super::super::convert::{convert_to_overviews, LevelPlan};
@@ -3734,13 +3857,10 @@ mod tests {
         assert!(err.contains("kinds"), "names the section: {err}");
     }
 
-    /// The review's second forge probe: the same class of forgery under
-    /// `--bbox`. The dataset-level row-domain check used to be gated on
-    /// `unpruned_total_rows()`, which gives up the moment ANY part is
-    /// row-group pruned — so the one structural check between a forged plan
-    /// and an out-of-bounds index in pass 2 simply did not run under
-    /// `--bbox` / `--filter`. The identical forgery WITHOUT a bbox was caught
-    /// cleanly, which is what made it a hole rather than a gap.
+    /// The same class of forgery under `--bbox`: the dataset-level row-domain
+    /// check must run for a row-group-pruned read too, since it is the one
+    /// structural check between a forged plan and an out-of-bounds index in
+    /// pass 2.
     #[test]
     fn convert_with_forged_truncated_tables_is_refused_under_bbox() {
         use super::super::convert::{convert_to_overviews, LevelPlan};
@@ -3840,7 +3960,7 @@ mod tests {
         // #511's probe, both directions. Rewrite the input at the SAME path
         // with FEWER rows: `min_levels` is indexed by row position, so a
         // replay would silently truncate the pyramid. Then with MORE rows,
-        // which used to panic with an out-of-bounds index in pass 2. The
+        // which would index out of bounds in pass 2. The
         // error must name the row count, because that is the one term of the
         // fingerprint a remote input also has (size/mtime do not survive an
         // `s3://` display name).
@@ -3921,7 +4041,6 @@ mod tests {
             read_batch_size: 999,
             in_flight_batches: 3,
             full_column_stats: true,
-            cogp_compat_key: true,
             spill_dir: Some(std::path::PathBuf::from("/tmp/elsewhere")),
             ..base.clone()
         };

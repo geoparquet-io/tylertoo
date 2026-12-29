@@ -18,19 +18,15 @@
 # --- CodSpeed: syscall-dominated benches ------------------------------------
 # CodSpeed's comments on #799 and #805: "8 benchmarks are dominated by system
 # calls ... the reported value understates the real cost" (the comments link
-# the list, not name it). Exactly 8 benchmarks write files or wake threads in
-# their timed closure: pipeline_convert/2 + pipeline_export/2 and
-# coverage_fill/export/{off,fill} (file I/O), assign/{50000,200000} (rayon
-# wake-ups). The weekly wall-clock gate measures them.
+# the list, not name it). Exactly 6 benchmarks write files or wake threads in
+# their timed closure: pipeline_convert/2 + pipeline_export/2 (file I/O) and
+# assign/{50000,200000} (rayon wake-ups). The weekly wall-clock gate measures them.
 
 [codspeed.pipeline]
 reason = "Writes the overview and archive to disk in the timed closure: syscall-dominated in simulation (#799, #805)."
 
-[codspeed.coverage_fill]
-reason = "export_pmtiles writes the archive to disk in the timed closure: syscall-dominated in simulation (#799, #805)."
-
 [codspeed.assign]
-reason = "assign_levels_bounded wakes rayon workers in the timed closure: syscall-dominated in simulation (#799, #805; see benches/pipeline.rs)."
+reason = "assign_levels wakes rayon workers in the timed closure: syscall-dominated in simulation (#799, #805; see benches/pipeline.rs)."
 
 [codspeed.assign_scaling]
 reason = "A plain wall-clock thread-scaling harness (harness = false, no Criterion groups); nothing for CodSpeed to measure."

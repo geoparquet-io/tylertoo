@@ -3,7 +3,7 @@ name: release
 description: Bump the tylertoo version and cut a release. Use when bumping versions, editing any version field, fixing version-check CI failures, or tagging a release.
 ---
 
-# Version Management
+# Version management
 
 **All versions MUST stay synchronized across these files:**
 
@@ -18,8 +18,10 @@ description: Bump the tylertoo version and cut a release. Use when bumping versi
 
 ## How to bump versions correctly
 
-`main` is protected, so the bump goes through a release PR.
-Full steps: CONTRIBUTING.md, "Releasing (maintainers)".
+`main` is protected, so the bump goes through a release PR. You need
+Commitizen (`uv tool install commitizen`). Publishing needs the
+`CARGO_REGISTRY_TOKEN` GitHub secret and
+[PyPI trusted publishing](https://pypi.org/manage/project/tylertoo/settings/publishing/).
 
 ```bash
 git checkout main
@@ -27,7 +29,7 @@ git pull
 git checkout -b release/vX.Y.Z
 
 # ALWAYS bump from repo root, NEVER from crates/python
-uv run cz bump --changelog
+uv run cz bump --increment MINOR --changelog
 
 # cz tags the branch commit locally. Delete it: the
 # release tag must sit on main, never on this branch.
@@ -37,29 +39,102 @@ git tag -d vX.Y.Z
 # pre-commit hook runs `uv lock` and stages it. With
 # hooks disabled, run it yourself or CI's
 # `uv sync --locked` fails:
-cd crates/python && uv lock
+(cd crates/python && uv lock)
 
-# Push the branch, open the PR, merge it. Then:
+# Check the build. Decide whether benchmarks need a rerun as described below.
+cargo check
+```
+
+Compare the recorded benchmark SHA in `benchmarks/results/` to the release
+SHA. Reuse results when intervening changes cannot affect measured
+behavior, including dependency, build, and benchmark configuration. A
+version-only mismatch is not a rerun trigger. Explain the affected
+benchmark before proposing a rerun. For behavior changes that affect the
+measurements, run `benchmarks/release.sh` on the benchmark machine once the
+candidate stabilizes. Estimate time and CPU, and get approval before this
+several-hour run. It resumes after a failure; `--skip africa` retains the
+committed Africa result. Commit updated results, `docs/benchmarks.md`, and
+the READMEs, and paste the printed `--diff` table into the PR.
+
+CI only warns when the results are older than the version in `Cargo.toml`; nothing blocks.
+
+Prepare release notes from changes landed on `main`; feature-branch commit
+history is squashed. Curate `CHANGELOG.md` before opening the release PR:
+
+- Group entries under **Added**, **Changed**, **Fixed**, and **Performance**.
+- Give each user-visible change one line with its PR reference.
+- Combine CI, dependency bumps, and other maintenance into one "Internal"
+  line.
+- Leave older sections alone.
+
+Push the branch, open the PR, and get explicit sign-off before merging or
+publishing. Before dispatch, validate all affected platforms using the
+build and test matrices in `.github/workflows/ci.yml` and `release.yml`.
+The release workflow does not wait for every platform build before crate
+publication: `release-rust` needs only `verify`.
+
+PRs and merges don't run macOS. After the merge, run the full CI on `main`
+and wait for it to pass:
+
+```bash
+gh workflow run ci.yml --ref main
+```
+
+Then dispatch the release:
+
+```bash
 gh workflow run release.yml --ref main
 ```
+
+That tags the latest commit on `main`. If other PRs merged after the release
+PR, tag the release PR's merge commit instead, which starts the same
+workflow:
+
+```bash
+git fetch origin
+git tag vX.Y.Z <merge-commit>
+git push origin vX.Y.Z
+```
+
+After dispatch, verify GitHub assets, PyPI wheels and sdist, and all three
+crates (`tylertoo-io`, `tylertoo-core`, `tylertoo`) independently on their
+registries. Report partial publication explicitly. A successful crate
+publish does not prove wheels succeeded.
 
 Never `git push --tags` from the release branch. The
 release workflow's `verify` job refuses a tag whose
 commit is not on `main`, a tag that disagrees with the
 `Cargo.toml` version, or an existing tag on another
 commit. To resume a failed release, run it on the tag:
-`gh workflow run release.yml --ref vX.Y.Z`.
+`gh workflow run release.yml --ref vX.Y.Z`. It skips
+completed steps. If the tag points at the wrong commit,
+delete it first with
+`git push origin :refs/tags/vX.Y.Z`.
 
 ## Safeguards in place
 
 1. **Pre-commit hook** (`.githooks/pre-commit`): Validates version consistency before commit
 2. **CI version-check job**: Fails PRs with mismatched versions
-3. **Commitizen config** (`.cz.toml`): Single source of truth for version_files
+3. **Commitizen config** (`.cz.toml`): Single source of truth for `version_files`
 4. **Release `verify` job** (`.github/workflows/release.yml`): Publishes only from a commit on `main` whose `Cargo.toml` version matches the tag
 
-## DO NOT
+## Common issues
 
-- Run `cz bump` from `crates/python/` (it has no commitizen config)
+| Problem | Fix |
+|---------|-----|
+| `failed to select version for tylertoo-core` | Check that the `[workspace.dependencies]` entry in `Cargo.toml` moved with the bump |
+| Version consistency check fails | Rerun `uv run cz bump` from the repo root |
+| `uv.lock needs to be updated` | `cd crates/python && uv lock`, then commit `uv.lock` |
+
+## Release handback
+
+State whether the release is a draft PR, merged awaiting dispatch,
+publishing, partially published, or verified on registries. Name the next
+action and owner. If the PR is ready for review, say that explicitly.
+
+## Do not
+
+- Run `cz bump` from `crates/python/` (it has no Commitizen config)
 - Manually edit versions without updating ALL files
 - Merge PRs that fail the version-check CI job
 - Push a release tag that points at a release-branch commit

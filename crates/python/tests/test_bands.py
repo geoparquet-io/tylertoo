@@ -35,7 +35,11 @@ def _write_source(path: Path) -> None:
         "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
     }
     table = pa.table(
-        {"geometry": points, "area": [float(i) for i in range(N)]}
+        {
+            "geometry": points,
+            "area": [float(i) for i in range(N)],
+            "people": pa.array([1000] * N, pa.int16()),
+        }
     ).replace_schema_metadata({b"geo": json.dumps(metadata).encode()})
     pq.write_table(table, path)
 
@@ -70,6 +74,26 @@ def test_cells_below_and_points_above(tmp_path: Path) -> None:
             assert sum(f["area"] for f in cells.values()) == sum(range(N)), z
         else:
             assert all("cell" not in f for f in features), z
+
+
+def test_cells_and_clusters_sum_past_the_column_type(tmp_path: Path) -> None:
+    """#974: clusters stopped at the Int16 maximum, and cells did not."""
+    source = tmp_path / "points.parquet"
+    out = tmp_path / "out.pmtiles"
+    _write_source(source)
+
+    tylertoo.convert(
+        str(source),
+        str(out),
+        bands=["0:grid", "1-2:geom"],
+        cluster=True,
+        accumulate_attributes={"people": "sum"},
+    )
+
+    zooms = _features(out)
+    assert len(zooms[1]) < N, "z1 is clustered"
+    sums = {z: sum(f["people"] for f in features) for z, features in zooms.items()}
+    assert sums == dict.fromkeys(range(3), N * 1000)
 
 
 def test_bands_match_the_cli(tmp_path: Path) -> None:

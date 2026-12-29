@@ -78,6 +78,14 @@ def _write_source(path: Path, slivers: bool = False) -> Path:
     return path
 
 
+def _with_bad_ids(path: Path) -> Path:
+    """Add a `bad` column no feature id can come from: only the export, which
+    reads its values, can tell."""
+    table = pq.read_table(path)
+    pq.write_table(table.append_column("bad", pa.array([-1] * len(table))), path)
+    return path
+
+
 def _take_spilled(losses: Any, spill_path: Path) -> list[dict[str, Any]]:
     """Read and delete a spilled loss report the caller now owns."""
     assert losses["count"] == ROWS - 1
@@ -135,15 +143,15 @@ def test_export_losses_spill_as_caller_owned_jsonl(tmp_path, spill):
 def test_failed_conversion_leaves_no_spilled_files(tmp_path, spill):
     """Export fails after convert recorded thousands of losses; nothing leaks."""
     spill_path, spill_dir = spill
-    source = _write_source(tmp_path / "losses.parquet")
-    with pytest.raises(RuntimeError, match="feature"):
+    source = _with_bad_ids(_write_source(tmp_path / "losses.parquet"))
+    with pytest.raises(ValueError, match="--feature-id"):
         tylertoo.convert(
             str(source),
             str(tmp_path / "failed.pmtiles"),
             min_zoom=0,
             max_zoom=0,
             filter="id = 0",
-            feature_id="geometry",
+            feature_id="bad",
             spill_dir=spill_dir,
         )
     assert list(spill_path.iterdir()) == []
@@ -294,17 +302,17 @@ def test_a_shed_valve_prediction_warns_from_every_export(
 def test_a_failed_run_still_warns_about_unsorted_input(tmp_path):
     """#768: the warning is raised when pass 1 finds it, so a run that then
     fails still tells its caller to sort the input."""
-    source = _write_unsorted(tmp_path / "unsorted.parquet")
+    source = _with_bad_ids(_write_unsorted(tmp_path / "unsorted.parquet"))
     with (
         pytest.warns(UserWarning, match="not sorted by location"),
-        pytest.raises(RuntimeError, match="feature"),
+        pytest.raises(ValueError, match="--feature-id"),
     ):
         tylertoo.convert(
             str(source),
             str(tmp_path / "failed.pmtiles"),
             min_zoom=0,
             max_zoom=4,
-            feature_id="geometry",
+            feature_id="bad",
         )
 
 
@@ -333,3 +341,79 @@ def test_an_unsorted_input_warning_ignores_the_log_level(tmp_path):
     finally:
         logger.setLevel(level)
     assert raised[0].filename == __file__
+
+
+def _write_wide_ids(path: Path) -> Path:
+    """A row of points whose ``id`` is past 2^53, as quadbin ids are (#942)."""
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+    }
+    points = [struct.pack("<BIdd", 1, 1, i * 0.01, 0.0) for i in range(8)]
+    ids = pa.array([(1 << 62) + i for i in range(8)], type=pa.int64())
+    pq.write_table(
+        pa.table(
+            {"geometry": points, "id": ids, "kind": ["a", "b"] * 4}
+        ).replace_schema_metadata({b"geo": json.dumps(metadata).encode()}),
+        path,
+    )
+    return path
+
+
+def _wide_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    return [str(w.message) for w in caught if "2^53" in str(w.message)]
+
+
+@pytest.mark.parametrize("command", ["export_pmtiles", "pyramid"])
+def test_a_wide_integer_property_warns_once(tmp_path, command):
+    """#942: an integer id past 2^53 is one ``UserWarning`` naming the flag."""
+    source = _write_wide_ids(tmp_path / "wide.parquet")
+    overview = tmp_path / "wide-ov.parquet"
+    tylertoo.overview(str(source), str(overview), min_zoom=0, max_zoom=4)
+    out = str(tmp_path / "wide.pmtiles")
+    run: Callable[[], object]
+    if command == "pyramid":
+        run = lambda: tylertoo.pyramid([f"0-4:{overview}"], out)  # noqa: E731
+    else:
+        run = lambda: tylertoo.export_pmtiles(str(overview), out)  # noqa: E731
+    with pytest.warns(UserWarning, match="--string-property id") as raised:
+        run()
+    assert len(_wide_warnings(list(raised))) == 1
+
+
+def test_a_wide_feature_id_warns(tmp_path):
+    """#953: a feature id past 2^53 names the ``promoteId`` route."""
+    source = _write_wide_ids(tmp_path / "wide.parquet")
+    with pytest.warns(UserWarning, match="promoteId") as raised:
+        tylertoo.convert(
+            str(source), str(tmp_path / "wide.pmtiles"), max_zoom=4, feature_id="id"
+        )
+    assert len(_wide_warnings(list(raised))) == 1
+
+
+@pytest.mark.parametrize("command", ["pyramid", "layer_column"])
+def test_child_runs_share_one_wide_integer_warning(tmp_path, command):
+    """#953: a warning every band or layer has in common is raised once."""
+    source = str(_write_wide_ids(tmp_path / "wide.parquet"))
+    out = str(tmp_path / "o.pmtiles")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if command == "pyramid":
+            tylertoo.pyramid([f"{z}-{z}:{source}:pts" for z in range(3)], out)
+        else:
+            tylertoo.convert(source, out, max_zoom=4, layer_column="kind")
+    assert len(_wide_warnings(caught)) == 1
+
+
+def test_text_ids_do_not_warn(tmp_path):
+    """#942: no warning once the id is text."""
+    source = _write_wide_ids(tmp_path / "wide.parquet")
+    overview = tmp_path / "wide-ov.parquet"
+    tylertoo.overview(str(source), str(overview), min_zoom=0, max_zoom=4)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tylertoo.export_pmtiles(
+            str(overview), str(tmp_path / "wide.pmtiles"), string_properties=["id"]
+        )
+    assert _wide_warnings(caught) == []

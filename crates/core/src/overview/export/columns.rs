@@ -17,6 +17,39 @@ pub(super) fn test_gzip_cache() -> Arc<TileGzipCache> {
     Arc::new(TileGzipCache::new(8 * 1024 * 1024))
 }
 
+/// Test-support: a member as the stores hold it, a run of its own.
+#[cfg(test)]
+pub(super) fn packed(m: Member) -> Run {
+    assert_eq!(m.rank, point_rank(m.seq));
+    let grid = plane::lonlat::plane().grid;
+    let geom = MemberGeom::clipped(grid, &m.geom);
+    let mut run = RunBuilder::default();
+    run.push(&NewMember {
+        row: 0,
+        key: m.key,
+        seq: m.seq,
+        id: m.id,
+        bbox: m.bbox,
+        props: m.props.row_bytes(),
+        geom: geom.to_store(&[]),
+    })
+    .unwrap();
+    let mut run = run.finish(m.props.names().clone(), grid);
+    run.layer = m.layer;
+    run
+}
+
+/// Test-support: the members of `runs`, unpacked in run order.
+#[cfg(test)]
+pub(super) fn unpacked(runs: Vec<Run>) -> Vec<Member> {
+    (runs.into_iter())
+        .flat_map(|run| {
+            let all = 0..run.len();
+            TileRuns::new(vec![run]).unpack(all).unwrap()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(super) fn encode_level_tiles(
     features: &[Feature],
@@ -24,7 +57,6 @@ pub(super) fn encode_level_tiles(
     opts: &ExportOptions,
 ) -> Result<Vec<EncodedTile>, ExportError> {
     let mut members = Vec::new();
-    let mut gaps = RowGapCursor::new(vec![(0, features.len() as u64)]);
     for (fi, f) in features.iter().enumerate() {
         let seq = fi as u64;
         let id = match &opts.feature_id {
@@ -43,10 +75,9 @@ pub(super) fn encode_level_tiles(
                 .map(|(n, v)| (Arc::from(n.as_str()), v.clone()))
                 .collect(),
         );
-        // #745: the slice stands in for one row group of one band.
-        let (gap, band) = gaps.next_row(f.geom.bounding_rect());
+        let placed = plane::lonlat::placed(&f.geom);
         for (key, geom) in feature_tile_members(
-            &f.geom,
+            &placed,
             zoom,
             opts,
             0,
@@ -57,11 +88,11 @@ pub(super) fn encode_level_tiles(
                 key,
                 seq,
                 rank: point_rank(seq),
-                geom: geom.into(),
+                geom,
                 props: props.clone(),
                 id,
-                gap,
-                band,
+                bbox: GapBox::of(&placed),
+                layer: 0,
             });
         }
     }
@@ -74,7 +105,6 @@ pub(super) fn encode_level_tiles(
         members,
         zoom,
         opts,
-        None,
         &ExportTimers::default(),
         &crate::diagnostics::Diagnostics::default(),
     )
@@ -102,74 +132,42 @@ pub(super) fn find_property_value<'a>(
     props.iter().find(|(n, _)| n == name).map(|(_, v)| v)
 }
 
-/// Test-support: read every feature (geometry + carried properties) of a level
-/// band into memory.
+/// Test-support: read every feature of a level (geometry in lon/lat, and its
+/// properties) into memory.
 #[cfg(test)]
 pub(super) fn read_level_features(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     level_idx: usize,
-    crs: Crs,
 ) -> Result<Vec<Feature>, ExportError> {
-    let batch_reader = reader.read_level(level_idx, None)?;
+    let plane = FilePlane {
+        grid: reader.meta().grid(),
+    };
     let mut out = Vec::new();
-    for batch in batch_reader {
-        let batch = batch.map_err(|e| read_error(e.into()))?;
-        decode_batch(&batch, geometry_name(reader), crs, &mut out)?;
-    }
+    let groups = reader.rows_of_groups(level_idx);
+    reader.read_rows(level_idx, &groups, None, |batch, _| {
+        let schema = batch.schema();
+        let geom_idx = batch_geometry_index(batch, Some(reader.geometry_name()))?;
+        let geoms = file::unpack(batch.column(geom_idx).as_ref(), 0..batch.num_rows(), plane)?;
+        let columns: Vec<(String, Vec<Option<PropertyValue>>)> =
+            property_columns(&schema, geom_idx, &PublishedNames::identity())
+                .into_iter()
+                .map(|(idx, name)| (name, extract_property_column(batch.column(idx))))
+                .collect();
+        for (row, geom) in geoms.into_iter().enumerate() {
+            let geom = geom.map_coords(|c| crate::world::to_lnglat(c).into());
+            let props = columns
+                .iter()
+                .filter_map(|(name, col)| Some((name.clone(), col[row].clone()?)))
+                .collect();
+            out.push(Feature { geom, props });
+        }
+        Ok(ReadFlow::Continue)
+    })?;
     Ok(out)
 }
 
-/// Test-support: decode one record batch into [`Feature`]s, excluding the
-/// `level` column and any struct/list column (the bbox covering) from
-/// properties.
-#[cfg(test)]
-pub(super) fn decode_batch(
-    batch: &RecordBatch,
-    geometry: Option<&str>,
-    crs: Crs,
-    out: &mut Vec<Feature>,
-) -> Result<(), ExportError> {
-    let schema = batch.schema();
-    let geom_idx = batch_geometry_index(batch, geometry)?;
-    let geom_field = schema.field(geom_idx).clone();
-
-    // Decode geometries.
-    let garr: Arc<dyn GeoArrowArray> =
-        from_arrow_array(batch.column(geom_idx).as_ref(), &geom_field)
-            .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
-    let mut geoms: Vec<Geometry<f64>> = Vec::with_capacity(batch.num_rows());
-    crate::batch_processor::extract_geometries_from_array(
-        garr.as_ref(),
-        &mut geoms,
-        &crate::diagnostics::Diagnostics::default(),
-    )?;
-
-    // Pre-extract every exportable property column once.
-    let prop_cols = property_columns(&schema, geom_idx, &PublishedNames::identity());
-    let mut extracted: Vec<(String, Vec<Option<PropertyValue>>)> =
-        Vec::with_capacity(prop_cols.len());
-    for &(idx, ref name) in &prop_cols {
-        extracted.push((name.clone(), extract_property_column(batch.column(idx))));
-    }
-
-    for row in 0..batch.num_rows() {
-        let mut geom = geoms[row].clone();
-        if matches!(crs, Crs::Epsg3857) {
-            geom = reproject_3857_to_4326(&geom);
-        }
-        let mut props = Vec::with_capacity(extracted.len());
-        for (name, col) in &extracted {
-            if let Some(v) = &col[row] {
-                props.push((name.clone(), v.clone()));
-            }
-        }
-        out.push(Feature { geom, props });
-    }
-    Ok(())
-}
-
 /// The index of the overview file's geometry column in the file's schema
-/// ([`OverviewReader::schema`], which carries the footer's `geo` key).
+/// ([`LevelsReader::schema`], which carries the footer's `geo` key).
 ///
 /// Resolved exactly as convert resolves its input and as
 /// [`crate::resolved_schema::ResolvedSchema::geometry_name`] resolves the footer for
@@ -184,24 +182,6 @@ pub(super) fn geometry_index(schema: &Schema) -> Option<usize> {
     crate::resolved_schema::ResolvedSchema::resolve(schema)
         .ok()?
         .geometry_index()
-}
-
-/// The other geometry column the name heuristic alone would pick, when it
-/// differs from `geom_idx` ([`crate::resolved_schema::ResolvedSchema::geometry_index`]).
-///
-/// Overview files converted before #675 left `primary_column` to the
-/// geoparquet crate, which names the alphabetically first geometry column,
-/// so an input with `geom` and a `centroid` beside it was written declaring
-/// `centroid`. Export used to take `geom` by name and now follows the footer;
-/// only a re-convert fixes such a file, so the export says so.
-#[cfg(test)]
-pub(super) fn geometry_name_disagreement(schema: &Schema, geom_idx: usize) -> Option<&str> {
-    crate::resolved_schema::geometry_name_disagreement(schema, geom_idx)
-}
-
-/// The name of the overview file's geometry column ([`crate::resolved_schema::ResolvedSchema::geometry_index`]).
-pub(super) fn geometry_name(reader: &OverviewReader) -> Option<&str> {
-    reader.resolved_schema().geometry_name()
 }
 
 /// The index of the geometry column `geometry` ([`geometry_name`]) in a batch
@@ -258,18 +238,16 @@ pub(super) fn batch_geometry_index(
 pub(super) struct PublishedNames {
     /// Schema field name → published key, for the columns that differ.
     /// Empty for the identity mapping, which is the overwhelmingly common
-    /// case (nothing collided, or the file predates the provenance).
+    /// case (nothing collided).
     pub(super) restored: HashMap<String, String>,
     /// Schema field names that are not exported at all (#379).
     pub(super) suppressed: HashSet<String>,
-    /// The bbox covering column the file's `geo` metadata declares for the
-    /// geometry column, when it declares one. A covering is never a
-    /// property (see [`super::super::writer::is_covering_column`]); this is the declared spelling,
-    /// alongside the default names and the shape rule.
-    pub(super) covering: Option<String>,
     /// The geometry column's name ([`geometry_name`]), resolved once from the
     /// file schema for the batches read from it ([`batch_geometry_index`]).
     pub(super) geometry: Option<String>,
+    /// The bbox covering column of the file's source geometry, which no read
+    /// gives (#401).
+    pub(super) covering: Option<String>,
     pub(super) properties: Option<HashSet<usize>>,
     /// The canonical level's index and its own view of the names, which also
     /// withholds the `coalesced_count` counter: that level never coalesces,
@@ -277,6 +255,21 @@ pub(super) struct PublishedNames {
     /// §13.2). Decided from the footer alone, so every build (sharded or
     /// not, at any thread count) withholds it from the same tiles.
     pub(super) canonical: Option<(usize, Box<PublishedNames>)>,
+    /// Schema field names written as text (`--string-property`, #942).
+    /// Decided once per export from the schema, so a column has the same
+    /// type in every tile, level, input partition and shard.
+    pub(super) stringified: HashSet<String>,
+    /// Per level, the schema field names a `--property-min-zoom` rule
+    /// withholds there (#794), and the size in cells of the grid that keeps
+    /// one.
+    pub(super) min_sizes: Option<(Grid, Vec<HashMap<String, f64>>)>,
+    /// Published names of the 64-bit integer properties seen holding a
+    /// value past 2^53 (#942), shared by every view and batch of one export,
+    /// so the report names each once. Sorted, so the report is too.
+    pub(super) wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Whether the tile format keeps negative integers exact to -2^53, as
+    /// MLT does, and not only to -2^52 ([`exceeds_exact_double`]).
+    pub(super) exact_negatives: bool,
 }
 
 impl PublishedNames {
@@ -289,27 +282,22 @@ impl PublishedNames {
     /// Resolve publication names for `schema` from a file's `renamed_columns`
     /// provenance (output name → source name; see [`Generalization`]), with
     /// `suppressed` the schema columns the export withholds (#379).
-    #[cfg(test)]
     pub(super) fn from_renames(
         renames: &BTreeMap<String, String>,
         schema: &Schema,
         suppressed: HashSet<String>,
     ) -> Self {
-        let restored = crate::resolved_schema::publication_names(schema, renames, &suppressed);
-        for (renamed, source) in &restored {
-            log::info!(target: LOG_TARGET,
-                "[export] publishing overview column {renamed:?} under its \
-                 source name {source:?} (it was renamed on convert to clear \
-                 the reserved overview column, #288/#359)"
-            );
-        }
         Self {
-            restored,
+            restored: crate::resolved_schema::publication_names(schema, renames, &suppressed),
             suppressed,
-            covering: None,
             geometry: None,
+            covering: None,
             properties: None,
             canonical: None,
+            stringified: HashSet::new(),
+            min_sizes: None,
+            wide_columns: Arc::default(),
+            exact_negatives: false,
         }
     }
 
@@ -317,7 +305,7 @@ impl PublishedNames {
     /// counter that never left 1 (#379), then the rename mapping from the
     /// footer — in that order, so a withheld counter's name counts as free.
     /// `point_count` is deliberately not considered (see the type doc).
-    pub(super) fn from_reader(reader: &OverviewReader) -> Self {
+    pub(super) fn from_reader(reader: &OverviewFile) -> Self {
         let meta = reader.meta();
         let mut suppressed = HashSet::new();
         let coalescing = meta
@@ -335,11 +323,11 @@ impl PublishedNames {
             // row-group statistic only sees the levels this file holds, so a
             // zoom-capped coarse job (whose merges all happen finer than the
             // ceiling) would withhold a column the monolithic build publishes,
-            // and the two builds' coarse tiles would differ. Files written
-            // before the flag existed fall back to the statistic.
+            // and the two builds' coarse tiles would differ. A footer
+            // without the flag falls back to the statistic.
             let never_merged = match c.merged {
                 Some(merged) => !merged,
-                None => reader.int_column_max(column) == Some(1),
+                None => reader.is_one_everywhere(column),
             };
             if never_merged {
                 log::info!(target: LOG_TARGET,
@@ -350,16 +338,39 @@ impl PublishedNames {
                 suppressed.insert(column.to_string());
             }
         }
-        let descriptor = reader.resolved_schema();
+        let mut restored = crate::resolved_schema::publication_names(
+            reader.schema(),
+            reader.resolved_schema().renames(),
+            &suppressed,
+        );
+        // `COL:value` counts follow their column's name.
+        let categories = (meta.generalization.as_ref())
+            .and_then(|g| g.clustering.as_ref())
+            .and_then(|c| c.categories.as_ref());
+        if let Some((c, source)) = categories.and_then(|c| Some((c, restored.get(&c.column)?))) {
+            let of_source = super::super::level::ClusterCategories {
+                column: source.clone(),
+                values: Vec::new(),
+            };
+            for value in &c.values {
+                let name = of_source.count_column(value);
+                if reader.schema().column_with_name(&name).is_none() {
+                    restored.insert(c.count_column(value), name);
+                }
+            }
+        }
         let names = Self {
-            restored: descriptor.publication_names(&suppressed),
+            restored,
             suppressed,
-            covering: descriptor
-                .covering()
+            geometry: Some(reader.geometry_name().to_owned()),
+            covering: (reader.resolved_schema().covering())
                 .and_then(|c| c.xmin_path.first().cloned()),
-            geometry: descriptor.geometry_name().map(str::to_owned),
-            properties: Some(descriptor.properties().iter().copied().collect()),
+            properties: Some(reader.properties().collect()),
             canonical: None,
+            stringified: HashSet::new(),
+            min_sizes: None,
+            wide_columns: Arc::default(),
+            exact_negatives: false,
         };
         names
     }
@@ -374,7 +385,7 @@ impl PublishedNames {
     /// withholds nothing here.
     pub(super) fn withhold_counter_at_canonical(
         &mut self,
-        meta: &OverviewsMeta,
+        meta: &LevelsMeta,
         selection: &PropertySelection,
     ) {
         let column = COALESCED_COUNT_COLUMN;
@@ -384,9 +395,7 @@ impl PublishedNames {
                     .as_ref()
                     .is_some_and(|c| c.coalesced_count_column == column)
         });
-        let Some(canonical) = meta.canonical_level.and_then(|c| usize::try_from(c).ok()) else {
-            return;
-        };
+        let canonical = meta.levels.len() - 1;
         let published = self.publish(column);
         let named = selection
             .include
@@ -449,10 +458,6 @@ impl PublishedNames {
                     .find(|n| self.is_suppressed(n) && self.publish(n) == name)
                     .cloned();
                 if let Some(schema_name) = withheld {
-                    log::info!(target: LOG_TARGET,
-                        "[export] exporting {schema_name:?} after all: it was withheld \
-                         (#379) but --include-property names it"
-                    );
                     self.suppressed.remove(&schema_name);
                 }
             }
@@ -481,14 +486,12 @@ impl PublishedNames {
                     // #401: the covering is in the file but is never a
                     // property; say so, as the convert side does.
                     let geom = schema.fields().get(geom_idx).map(|g| g.name().as_str());
-                    if schema.fields().iter().any(|f| {
-                        f.name() == name
-                            && super::super::writer::is_covering_column(
-                                f,
-                                geom,
-                                self.covering.as_deref(),
-                            )
-                    }) {
+                    if self.covering.as_ref() == Some(name)
+                        || schema.fields().iter().any(|f| {
+                            f.name() == name
+                                && super::super::writer::is_covering_column(f, geom, None)
+                        })
+                    {
                         return Err(ExportError::CoveringProperty { name: name.clone() });
                     }
                     return Err(ExportError::UnknownProperty {
@@ -502,19 +505,6 @@ impl PublishedNames {
                 }
             }
         }
-        // Every column the selection can address, exportable or not (#434):
-        // excluding a binary column the export would otherwise drop with a
-        // warning is a real choice, not a no-op, and silences that warning.
-        let candidates: Vec<(usize, String)> = candidate_columns(schema, geom_idx, &self)
-            .map(|(i, f)| (i, self.publish(f.name()).to_string()))
-            .collect();
-        for name in &selection.exclude {
-            if !candidates.iter().any(|(_, n)| n == name) {
-                log::warn!(target: LOG_TARGET,
-                    "[export] excluded property {name:?} is not exported by this file anyway"
-                );
-            }
-        }
         if let FeatureOrder::Column { name, .. } = feature_order {
             if published.contains(&name.as_str()) && !selection.keeps(name) {
                 return Err(ExportError::PropertyRequiredByKnob {
@@ -523,34 +513,128 @@ impl PublishedNames {
                 });
             }
         }
-        let mut dropped = 0usize;
-        for (idx, name) in &candidates {
-            if !selection.keeps(name) {
-                self.suppressed.insert(schema.field(*idx).name().clone());
-                if exportable.iter().any(|(i, _)| i == idx) {
-                    dropped += 1;
-                }
-            }
-        }
-        let kept: Vec<&str> = published
-            .iter()
-            .copied()
-            .filter(|n| selection.keeps(n))
+        // Every column the selection can address, exportable or not (#434):
+        // excluding a binary column the export would otherwise drop with a
+        // warning is a real choice, not a no-op, and silences that warning.
+        let dropped: Vec<String> = candidate_columns(schema, geom_idx, &self)
+            .filter(|(_, f)| !selection.keeps(self.publish(f.name())))
+            .map(|(_, f)| f.name().clone())
             .collect();
-        log::info!(target: LOG_TARGET,
-            "[export] property selection: keeping {} of {} ({}), dropping {dropped}",
-            kept.len(),
-            published.len(),
-            if kept.is_empty() {
-                "none — geometry only".to_string()
-            } else {
-                kept.iter()
-                    .map(|n| format!("{n:?}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-        );
+        self.suppressed.extend(dropped);
         Ok(self)
+    }
+
+    /// Write the properties `names` (published names, as `--include-property`
+    /// takes them) as text (#942). Every name must be a property this
+    /// export publishes; a column that already reaches the tile as text
+    /// (strings, temporals, JSON-encoded nested values) is accepted and
+    /// unchanged. A name that only `selection` withholds is reported as
+    /// excluded, not as unknown (#949).
+    pub(super) fn with_string_properties(
+        mut self,
+        schema: &Schema,
+        geom_idx: usize,
+        names: &[String],
+        selection: &PropertySelection,
+    ) -> Result<Self, ExportError> {
+        let columns = self.named_columns(
+            (schema, geom_idx),
+            names.iter(),
+            (selection, "--string-property"),
+            |name, available| ExportError::UnknownStringProperty { name, available },
+        )?;
+        self.stringified.extend(columns);
+        Ok(self)
+    }
+
+    /// The schema field names of the properties the option `knob` names.
+    fn named_columns<'n>(
+        &self,
+        (schema, geom_idx): (&Schema, usize),
+        names: impl Iterator<Item = &'n String>,
+        (selection, knob): (&PropertySelection, &str),
+        unknown: impl Fn(String, String) -> ExportError,
+    ) -> Result<Vec<String>, ExportError> {
+        let exported = property_columns(schema, geom_idx, self);
+        names
+            .map(|name| {
+                if let Some((idx, _)) = exported.iter().find(|(_, n)| n == name) {
+                    return Ok(schema.field(*idx).name().clone());
+                }
+                let withheld = |f: &Arc<arrow_schema::Field>| {
+                    self.is_suppressed(f.name()) && self.publish(f.name()) == name
+                };
+                if !selection.keeps(name) && schema.fields().iter().any(withheld) {
+                    return Err(ExportError::PropertyRequiredByKnob {
+                        name: name.clone(),
+                        knob: knob.to_string(),
+                    });
+                }
+                let available: Vec<_> = exported.iter().map(|(_, n)| format!("{n:?}")).collect();
+                Err(unknown(name.clone(), available.join(", ")))
+            })
+            .collect()
+    }
+
+    /// The schema field name each `--property-min-zoom` rule applies to.
+    pub(super) fn min_zoom_columns(
+        &self,
+        schema: &Schema,
+        geom_idx: usize,
+        options: &ExportOptions,
+    ) -> Result<Vec<String>, ExportError> {
+        self.named_columns(
+            (schema, geom_idx),
+            options.property_min_zooms.iter().map(|rule| &rule.name),
+            (&options.properties, "--property-min-zoom"),
+            |name, available| ExportError::UnknownPropertyMinZoom { name, available },
+        )
+    }
+
+    /// Apply the `--property-min-zoom` rules (#794) at every level coarser
+    /// than both the rule's zoom and the archive's finest.
+    pub(super) fn set_min_zooms(
+        &mut self,
+        meta: &LevelsMeta,
+        level_zooms: &[u8],
+        options: &ExportOptions,
+        columns: &[String],
+    ) {
+        if columns.is_empty() {
+            return;
+        }
+        let grid = meta.grid();
+        let top = top_zoom(meta, level_zooms, options);
+        let rules = || options.property_min_zooms.iter().zip(columns);
+        let sizes = (level_zooms.iter())
+            .map(|&z| {
+                let pixel = (1u64 << (grid.exponent() - z)) as f64 / NOMINAL_TILE_PIXELS;
+                rules()
+                    .filter(|(rule, _)| z < rule.zoom && top.is_none_or(|top| z < top))
+                    .map(|(rule, column)| {
+                        let least = rule.min_px.map_or(f64::INFINITY, |px| px * pixel);
+                        (column.clone(), least)
+                    })
+                    .collect()
+            })
+            .collect();
+        self.min_sizes = Some((grid, sizes));
+    }
+
+    /// Whether a schema column is written as text (#942).
+    pub(super) fn is_stringified(&self, schema_name: &str) -> bool {
+        self.stringified.contains(schema_name)
+    }
+
+    /// The properties written as numbers that held an integer past 2^53 in
+    /// the batches extracted so far (#942), by published name, sorted.
+    pub(super) fn wide_integer_columns(&self) -> Vec<String> {
+        self.wide_columns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Whether a schema column is withheld from the tiles entirely.
@@ -573,6 +657,70 @@ impl PublishedNames {
             .get(schema_name)
             .map_or(schema_name, String::as_str)
     }
+}
+
+/// The archive's finest zoom, which carries every property (#794). `None` for
+/// a file cut at a zoom ceiling, whose levels are all coarser than it.
+pub(super) fn top_zoom(
+    meta: &LevelsMeta,
+    level_zooms: &[u8],
+    options: &ExportOptions,
+) -> Option<u8> {
+    let last = level_zooms.last().copied();
+    options.top_zoom.or(last.filter(|_| meta.has_canonical()))
+}
+
+/// Log, once per export, the names restored and what `selection` (#386) did to
+/// the columns `before` publishes. Apart from the [`PublishedNames`] steps,
+/// which also run on an overview that is not written yet ([`check_columns`]).
+pub(super) fn log_published_names(
+    schema: &Schema,
+    geom_idx: usize,
+    (before, after): (&PublishedNames, &PublishedNames),
+    selection: &PropertySelection,
+) {
+    for (renamed, source) in &before.restored {
+        log::info!(target: LOG_TARGET,
+            "[export] publishing overview column {renamed:?} under its \
+             source name {source:?} (it was renamed on convert to clear \
+             the reserved overview column, #288/#359)"
+        );
+    }
+    if selection.is_identity() {
+        return;
+    }
+    for name in before.suppressed.difference(&after.suppressed) {
+        log::info!(target: LOG_TARGET,
+            "[export] exporting {name:?} after all: it was withheld \
+             (#379) but --include-property names it"
+        );
+    }
+    let candidates: Vec<&str> = candidate_columns(schema, geom_idx, before)
+        .map(|(_, f)| before.publish(f.name()))
+        .collect();
+    for name in &selection.exclude {
+        if !candidates.contains(&name.as_str()) {
+            log::warn!(target: LOG_TARGET,
+                "[export] excluded property {name:?} is not exported by this file anyway"
+            );
+        }
+    }
+    let kept: Vec<String> = property_columns(schema, geom_idx, after)
+        .into_iter()
+        .map(|(_, n)| format!("{n:?}"))
+        .collect();
+    let restored = before.suppressed.difference(&after.suppressed).count();
+    let total = property_columns(schema, geom_idx, before).len() + restored;
+    log::info!(target: LOG_TARGET,
+        "[export] property selection: keeping {} of {total} ({}), dropping {}",
+        kept.len(),
+        if kept.is_empty() {
+            "none — geometry only".to_string()
+        } else {
+            kept.join(", ")
+        },
+        total - kept.len(),
+    );
 }
 
 /// The `(index, published name)` of every exportable property column:
@@ -612,10 +760,10 @@ pub(super) fn skipped_property_columns(
 
 /// The overview's `input_row` column (#768): the convert's own, by its
 /// marker and type. A user column of that name is a property.
-fn input_row_column(schema: &Schema) -> Option<usize> {
+pub(super) fn input_row_column(schema: &Schema) -> Option<usize> {
     let i = schema.index_of(INPUT_ROW_COLUMN).ok()?;
     let f = schema.field(i);
-    (super::super::writer::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
+    (super::super::levels::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
         .then_some(i)
 }
 
@@ -636,12 +784,8 @@ pub(super) fn candidate_columns<'a>(
         .filter(move |&(i, f)| {
             published.properties.as_ref().map_or(
                 i != geom_idx
-                    && !super::super::writer::is_unpublished_column(f)
-                    && !super::super::writer::is_covering_column(
-                        f,
-                        geom,
-                        published.covering.as_deref(),
-                    ),
+                    && !super::super::levels::is_unpublished_column(f)
+                    && !super::super::writer::is_covering_column(f, geom, None),
                 |indices| indices.contains(&i),
             ) && !published.is_suppressed(f.name())
         })
@@ -655,9 +799,30 @@ pub(super) struct AttrColumns<'a> {
     /// `(column index, published name)` in schema order.
     pub(super) props: Vec<(usize, Arc<str>)>,
     pub(super) feature_id: Option<&'a ResolvedFeatureId>,
-    /// The overview's `input_row` column (#768), absent from overviews
-    /// written before it.
+    /// The overview's `input_row` column (#768).
     pub(super) input_row: Option<usize>,
+    /// Per entry of `props`: how the column is written (#942).
+    text: Vec<TextMode>,
+    /// Where a `--property-min-zoom` rule applies (#794): the grid of the
+    /// geometry column, and per entry of `props` the size in cells that
+    /// keeps it.
+    min_sizes: Option<(Grid, Vec<Option<f64>>)>,
+    geom_idx: usize,
+    wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    exact_negatives: bool,
+}
+
+/// How [`AttrColumns`] hands a property column to the row writer (#942).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextMode {
+    /// As read.
+    AsIs,
+    /// Cast to text (`--string-property` on a numeric or boolean column).
+    Cast,
+    /// As read, but an integer column written as an MVT int (64-bit, or a
+    /// decimal with scale <= 0), checked for values a JavaScript client
+    /// cannot read exactly.
+    WatchWide,
 }
 
 impl<'a> AttrColumns<'a> {
@@ -666,11 +831,40 @@ impl<'a> AttrColumns<'a> {
         geom_idx: usize,
         published: &PublishedNames,
         feature_id: Option<&'a ResolvedFeatureId>,
+        // The overview's level, not the zoom drawn: a variable-depth tile
+        // that stops early stands for the finest level's tiles.
+        level_idx: usize,
     ) -> Self {
         let props: Vec<_> = property_columns(schema, geom_idx, published)
             .into_iter()
             .map(|(idx, name)| (idx, Arc::<str>::from(name)))
             .collect();
+        let text = props
+            .iter()
+            .map(|(idx, _)| {
+                let field = schema.field(*idx);
+                let dt = match field.data_type() {
+                    DataType::Dictionary(_, value) => value.as_ref(),
+                    dt => dt,
+                };
+                let already_text =
+                    is_string_type(dt) || is_temporal_scalar(dt) || is_json_encoded(dt);
+                if published.is_stringified(field.name()) && !already_text {
+                    TextMode::Cast
+                } else if matches!(
+                    dt,
+                    DataType::Int64 | DataType::UInt64 | DataType::Decimal128(_, ..=0)
+                ) {
+                    TextMode::WatchWide
+                } else {
+                    TextMode::AsIs
+                }
+            })
+            .collect();
+        let min_sizes = published.min_sizes.as_ref().map(|(grid, levels)| {
+            let least = |(idx, _): &(usize, _)| levels[level_idx].get(schema.field(*idx).name());
+            (*grid, props.iter().map(|p| least(p).copied()).collect())
+        });
         let names: PropertyNames = props
             .iter()
             .map(|(_, n)| n.clone())
@@ -681,7 +875,65 @@ impl<'a> AttrColumns<'a> {
             names,
             feature_id,
             input_row: input_row_column(schema),
+            text,
+            min_sizes,
+            geom_idx,
+            wide_columns: published.wide_columns.clone(),
+            exact_negatives: published.exact_negatives,
         }
+    }
+
+    /// Column `idx` as the row writer should see it: cast to text when it
+    /// is a `--string-property` (#942). A 64-bit integer column left as a
+    /// number is checked once per batch, and one holding a value past 2^53
+    /// is recorded in [`PublishedNames::wide_integer_columns`]; the export
+    /// reports it once, as a
+    /// [`crate::diagnostics::Diagnostic::WideIntegerProperty`].
+    fn column(&self, batch: &RecordBatch, k: usize) -> Result<arrow_array::ArrayRef, ExportError> {
+        let (idx, name) = &self.props[k];
+        let col = batch.column(*idx);
+        match self.text[k] {
+            TextMode::AsIs => Ok(col.clone()),
+            TextMode::Cast => as_text(col),
+            TextMode::WatchWide => {
+                if exceeds_exact_double(col.as_ref(), self.exact_negatives) {
+                    let mut wide = self
+                        .wide_columns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !wide.contains(&**name) {
+                        wide.insert(name.to_string());
+                    }
+                }
+                Ok(col.clone())
+            }
+        }
+    }
+
+    /// Per entry of `props`, the rows a rule withholds it from: those whose
+    /// size, the diagonal of their box, is below the least the rule keeps.
+    fn withheld(
+        &self,
+        batch: &RecordBatch,
+    ) -> Result<Vec<Option<arrow_array::BooleanArray>>, ExportError> {
+        let Some((grid, least)) = &self.min_sizes else {
+            return Ok(vec![None; self.props.len()]);
+        };
+        let sizes = if least.iter().flatten().any(|least| least.is_finite()) {
+            let packed = batch.column(self.geom_idx).as_binary::<i32>();
+            (0..packed.len())
+                .map(|i| {
+                    let cells = grid.span(packed.value(i)).map_err(file::damaged)?;
+                    Ok(cells.map_or(0.0, |[x0, y0, x1, y1]| {
+                        libm::hypot((x1 - x0) as f64, (y1 - y0) as f64)
+                    }))
+                })
+                .collect::<Result<Vec<_>, ExportError>>()?
+        } else {
+            vec![0.0; batch.num_rows()]
+        };
+        let small = |least: f64| sizes.iter().map(|size| Some(*size < least)).collect();
+        Ok(least.iter().map(|least| least.map(small)).collect())
     }
 
     /// Extract every column of one batch once, for per-row materialization.
@@ -694,25 +946,89 @@ impl<'a> AttrColumns<'a> {
     pub(super) fn extract(&self, batch: &RecordBatch) -> Result<BatchAttributes<'a>, ExportError> {
         Ok(BatchAttributes {
             names: self.names.iter().cloned().collect::<Vec<_>>().into(),
-            rows: packed_props::arrow::extract(
-                self.props
-                    .iter()
-                    .map(|(idx, _)| batch.column(*idx).as_ref()),
-                batch.num_rows(),
-            )?,
+            rows: {
+                let cols = (self.withheld(batch)?.iter().enumerate())
+                    .map(|(k, withheld)| {
+                        let column = self.column(batch, k)?;
+                        Ok(match withheld {
+                            Some(rows) => arrow_select::nullif::nullif(&column, rows)?,
+                            None => column,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ExportError>>()?;
+                packed_props::arrow::extract(cols.iter().map(AsRef::as_ref), batch.num_rows())?
+            },
             ids: self.feature_id.map(|fid| {
                 let ids = feature_id_values(batch.column(fid.idx))
                     .map(|v| v.into_iter().map(Result::ok).collect())
                     .unwrap_or_default();
                 (fid, ids)
             }),
-            input_rows: self
-                .input_row
-                .and_then(|i| batch.column(i).as_primitive_opt::<UInt64Type>().cloned()),
+            input_rows: (self.input_row).map(|i| batch.column(i).as_primitive().clone()),
             #[cfg(debug_assertions)]
             read: vec![false; batch.num_rows()],
         })
     }
+}
+
+/// `col` as `--string-property` text. A whole float has no fraction, as
+/// JavaScript writes it: a cell band's sum is a double, and must read as the
+/// integer column the feature zooms write (#953).
+pub(super) fn as_text(col: &arrow_array::ArrayRef) -> Result<arrow_array::ArrayRef, ExportError> {
+    let text = arrow_cast::cast(col.as_ref(), &DataType::Utf8)?;
+    let value_type = match col.data_type() {
+        DataType::Dictionary(_, values) => values.as_ref(),
+        other => other,
+    };
+    if !value_type.is_floating() {
+        return Ok(text);
+    }
+    let doubles = arrow_cast::cast(col.as_ref(), &DataType::Float64)?;
+    let doubles = doubles.as_primitive::<arrow_array::types::Float64Type>();
+    let whole = |v: f64| v.fract() == 0.0 && v.abs() < 1e21;
+    let written = (doubles.iter().zip(text.as_string::<i32>())).map(|(v, text)| match v {
+        Some(v) if whole(v) => Some((v as i128).to_string()),
+        _ => text.map(str::to_string),
+    });
+    Ok(Arc::new(written.collect::<arrow_array::StringArray>()))
+}
+
+/// Whether an integer column the encoder writes as an int (64-bit, or a
+/// decimal with scale <= 0), plain or dictionary-encoded, holds a value a
+/// JavaScript decoder reads as a rounded double: past 2^53, or below -2^52,
+/// or below -2^53 with `exact_negatives`. MVT writes a negative int
+/// zigzag-encoded, `2|v| - 1`, which the decoder reads as a double before it
+/// restores the sign (pbf's `readSVarint`), so it stays exact only to -2^52.
+/// A dictionary is judged by its values, which can include entries no row
+/// uses: a rare false alarm beats reading the keys.
+fn exceeds_exact_double(col: &dyn arrow_array::Array, exact_negatives: bool) -> bool {
+    use crate::tile_format::MAX_EXACT_DOUBLE_INTEGER;
+    use arrow_arith::aggregate::{max, min};
+    use arrow_array::types::{Decimal128Type, Int64Type, UInt64Type};
+    let least = -MAX_EXACT_DOUBLE_INTEGER / if exact_negatives { 1 } else { 2 };
+    let past = |v: i128| !(least..=MAX_EXACT_DOUBLE_INTEGER).contains(&v);
+    if let Some(dict) = col.as_any_dictionary_opt() {
+        return exceeds_exact_double(dict.values().as_ref(), exact_negatives);
+    }
+    if let Some(a) = col.as_primitive_opt::<Int64Type>() {
+        return [min(a), max(a)]
+            .into_iter()
+            .flatten()
+            .any(|v| past(v.into()));
+    }
+    if let Some(a) = col.as_primitive_opt::<UInt64Type>() {
+        return max(a).is_some_and(|v| past(v.into()));
+    }
+    if let DataType::Decimal128(_, scale @ ..=0) = col.data_type() {
+        // The value is `raw × 10^-scale`; one too large to scale is wide.
+        let unit = 10_i128.checked_pow(u32::from(scale.unsigned_abs()));
+        let a = col.as_primitive::<Decimal128Type>();
+        return [min(a), max(a)]
+            .into_iter()
+            .flatten()
+            .any(|raw| unit.and_then(|m| raw.checked_mul(m)).is_none_or(past));
+    }
+    false
 }
 
 /// One batch's extracted [`AttrColumns`].
@@ -721,7 +1037,7 @@ pub(super) struct BatchAttributes<'a> {
     pub(super) rows: Vec<packed_props::arrow::Row>,
     /// The `--feature-id` column and its per-row ids (`None` = invalid).
     pub(super) ids: Option<(&'a ResolvedFeatureId, Vec<Option<u64>>)>,
-    /// The batch's `input_row` column, when the overview has one.
+    /// The batch's `input_row` column.
     input_rows: Option<arrow_array::UInt64Array>,
     /// Rows [`Self::row`] has already moved out (debug builds only).
     #[cfg(debug_assertions)]
@@ -729,11 +1045,15 @@ pub(super) struct BatchAttributes<'a> {
 }
 
 impl BatchAttributes<'_> {
-    /// Row `row`'s [`point_rank`]: its input row's, or, in an overview
-    /// written before the `input_row` column, its overview row `seq`'s
-    /// (the same, unsharded, for points no convert thinned).
-    pub(super) fn rank(&self, row: usize, seq: u64) -> u64 {
-        point_rank(self.input_rows.as_ref().map_or(seq, |r| r.value(row)))
+    /// Row `row`'s [`point_rank`].
+    pub(super) fn rank(&self, row: usize) -> u64 {
+        point_rank(self.input_row(row))
+    }
+
+    /// Row `row`'s input row: the order of a tile's members, and the row its
+    /// losses are counted under.
+    pub(super) fn input_row(&self, row: usize) -> u64 {
+        self.input_rows.as_ref().expect("always read").value(row)
     }
 
     /// Row `row`'s `--feature-id`, if one is set.
@@ -751,6 +1071,13 @@ impl BatchAttributes<'_> {
                 )))
             })?),
         })
+    }
+
+    /// Row `row`'s properties, to store.
+    pub(super) fn row_bytes(&self, row: usize) -> packed_props::RowBytes<'_> {
+        #[cfg(test)]
+        PROPS_BUILT.with(|n| n.set(n.get() + 1));
+        self.rows[row].checked(&self.names)
     }
 
     /// Row `row`'s properties, shared across its members via `Arc`.
@@ -895,7 +1222,7 @@ pub(super) fn is_temporal_scalar(dt: &DataType) -> bool {
 /// the tz is always `None` or a UTC spelling. Those we normalise to the fixed
 /// offset `+00:00`, which arrow renders identically (`...Z`) with no extra
 /// dependency. A genuine named zone cannot arrive by that route; if one ever
-/// does it is not advertised and not encoded, exactly as before this change.
+/// does it is not advertised and not encoded.
 pub(super) fn utc_equivalent_tz(tz: &str) -> bool {
     matches!(
         tz.trim(),
@@ -924,8 +1251,15 @@ pub(super) fn field_metadata(
     let geom_idx = geom_idx.unwrap_or(usize::MAX);
     candidate_columns(schema, geom_idx, published)
         .filter_map(|(_, f)| {
-            field_type_name(f.data_type())
-                .map(|ty| (published.publish(f.name()).to_string(), ty.to_string()))
+            field_type_name(f.data_type()).map(|ty| {
+                // #942: a `--string-property` reaches every tile as text.
+                let ty = if published.is_stringified(f.name()) {
+                    "String"
+                } else {
+                    ty
+                };
+                (published.publish(f.name()).to_string(), ty.to_string())
+            })
         })
         .collect()
 }
@@ -1376,237 +1710,9 @@ pub(super) fn write_json_str(out: &mut Vec<u8>, s: &str) {
     let _ = serde_json::to_writer(&mut *out, s);
 }
 
-// ============================================================================
-// CRS
-// ============================================================================
-
-/// Detect the overview file's CRS. A null/absent CRS is GeoParquet's default
-/// EPSG:4326. EPSG:3857 is accepted (reprojected on read); anything else errors.
-///
-/// Classification is [`crate::quality::classify_crs_info`], the single shared
-/// classifier — NOT a local substring match (#519). The hand-rolled
-/// `identifier.contains("3857")` this replaces never saw a PROJJSON blob
-/// whose `id` is structured rather than spelled out in the string, which is
-/// exactly what an overview converted from a Web Mercator input now declares.
-#[cfg(test)]
-pub(super) fn detect_crs(
-    path: &Path,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Crs, ExportError> {
-    let file = File::open(path).map_err(crate::Error::Io)?;
-    let metadata = tylertoo_io::read_parquet_metadata(&file).map_err(|e| {
-        crate::Error::from(crate::GeoParquetReadError::Schema {
-            message: e.to_string(),
-        })
-    })?;
-    let descriptor = crate::resolved_schema::ResolvedSchema::from_metadata(&metadata)?;
-    crs_from_descriptor(&descriptor, path, diagnostics)
-}
-
-pub(super) fn crs_from_descriptor(
-    descriptor: &crate::resolved_schema::ResolvedSchema,
-    path: &Path,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Crs, ExportError> {
-    use crate::quality::CrsKind;
-    descriptor.record_diagnostics(diagnostics);
-    let info = descriptor.crs_info().clone();
-    match crate::quality::classify_crs_info(&info) {
-        CrsKind::Wgs84 => Ok(Crs::Epsg4326),
-        CrsKind::WebMercator => Ok(Crs::Epsg3857),
-        // A null CRS (identifier None, name None) is the GeoParquet default
-        // 4326 — the long-standing export default, kept deliberately.
-        CrsKind::Unknown if info.identifier.is_none() && info.name.is_none() => Ok(Crs::Epsg4326),
-        CrsKind::Unknown => Err(ExportError::UnsupportedCrs {
-            crs: info
-                .identifier
-                .or(info.name)
-                .unwrap_or_else(|| "unknown".to_string()),
-            path: path.display().to_string(),
-        }),
-    }
-}
-
 /// Reproject one EPSG:3857 point (meters) to EPSG:4326 (lon/lat degrees).
 #[inline]
 pub(crate) fn webmerc_to_lnglat(x: f64, y: f64) -> (f64, f64) {
     let lng = x / WEBMERC_HALF_M * 180.0;
-    let lat = (2.0 * (y / WEBMERC_HALF_M * std::f64::consts::PI).exp().atan()
-        - std::f64::consts::FRAC_PI_2)
-        .to_degrees();
-    (lng, lat)
-}
-
-/// Reproject a geometry from EPSG:3857 (meters) to EPSG:4326 (lon/lat degrees)
-/// so the geographic tile grid math applies.
-pub(super) fn reproject_3857_to_4326(g: &Geometry<f64>) -> Geometry<f64> {
-    g.map_coords(|c| {
-        let (lng, lat) = webmerc_to_lnglat(c.x, c.y);
-        geo::coord! { x: lng, y: lat }
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use arrow_array::Int64Array;
-    use arrow_schema::Field;
-    use geo::Point;
-    use geoarrow::{array::GeometryBuilder, datatypes::GeometryType};
-
-    use super::super::tests::*;
-    use super::*;
-
-    // ------------------------------------------------------------------
-    // CRS detection (#519)
-    // ------------------------------------------------------------------
-
-    /// Write a minimal GeoParquet file whose geometry column declares
-    /// `crs_metadata`, so [`detect_crs`] has a real footer to read.
-    fn write_crs_fixture(path: &Path, md: Option<geoarrow::datatypes::Metadata>) {
-        use geoparquet::writer::{
-            GeoParquetRecordBatchEncoder, GeoParquetWriterEncoding, GeoParquetWriterOptionsBuilder,
-        };
-        use tylertoo_io::test_support::ArrowWriter;
-
-        let geoms = [Geometry::Point(Point::new(0.0, 0.0))];
-        let arr = match md {
-            Some(md) => {
-                let mut b =
-                    GeometryBuilder::new(GeometryType::new(Arc::new(md))).with_prefer_multi(false);
-                b.extend_from_iter(geoms.iter().map(Some));
-                b.finish()
-            }
-            None => build_geometry_array(&geoms),
-        };
-        let schema = Arc::new(Schema::new(vec![
-            Arc::new(Field::new("id", DataType::Int64, false)),
-            Arc::new(arr.data_type().to_field("geometry", true)),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(vec![0i64])), arr.to_array_ref()],
-        )
-        .unwrap();
-        let opts = GeoParquetWriterOptionsBuilder::default()
-            .set_encoding(GeoParquetWriterEncoding::WKB)
-            .build();
-        let mut encoder = GeoParquetRecordBatchEncoder::try_new(&schema, &opts).unwrap();
-        let target = encoder.target_schema();
-        let mut w =
-            ArrowWriter::try_new(std::fs::File::create(path).unwrap(), target, None).unwrap();
-        w.write(&encoder.encode_record_batch(&batch).unwrap())
-            .unwrap();
-        w.append_key_value_metadata(encoder.into_keyvalue().unwrap());
-        w.close().unwrap();
-    }
-
-    /// #519 S3-A: `detect_crs` used to run its own `identifier.contains("3857")`
-    /// substring match, which is blind to a PROJJSON `crs` whose EPSG code
-    /// lives in a structured `id` — precisely what an overview converted from
-    /// a Web Mercator input now declares. It must go through the shared
-    /// [`crate::quality::classify_crs_info`] classifier instead.
-    #[test]
-    fn detect_crs_classifies_pseudo_mercator_projjson() {
-        let projjson = serde_json::json!({
-            "type": "ProjectedCRS",
-            "name": "WGS 84 / Pseudo-Mercator",
-            "id": { "authority": "EPSG", "code": 3857 }
-        });
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            tmp.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(projjson),
-                None,
-            )),
-        );
-        assert_eq!(
-            detect_crs(tmp.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg3857
-        );
-
-        // The case the substring matcher could not see at all: PROJJSON with
-        // NO structured id, so the identifier falls back to the *name* — no
-        // "3857" anywhere in the string.
-        let no_id = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            no_id.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
-                    "type": "ProjectedCRS",
-                    "name": "WGS 84 / Pseudo-Mercator"
-                })),
-                None,
-            )),
-        );
-        assert_eq!(
-            detect_crs(no_id.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg3857,
-            "a Pseudo-Mercator PROJJSON with no id is still Web Mercator"
-        );
-
-        // ESRI's own Web Mercator code (#519 S4), as PROJJSON — the only
-        // representation `geoparquet`'s default CRS transform writes.
-        let esri = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            esri.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
-                    "type": "ProjectedCRS",
-                    "name": "WGS_1984_Web_Mercator_Auxiliary_Sphere",
-                    "id": { "authority": "ESRI", "code": 102100 }
-                })),
-                None,
-            )),
-        );
-        assert_eq!(
-            detect_crs(esri.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg3857
-        );
-
-        // 4326 PROJJSON is still lon/lat...
-        let tmp4326 = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            tmp4326.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
-                    "type": "GeographicCRS",
-                    "name": "WGS 84",
-                    "id": { "authority": "EPSG", "code": 4326 }
-                })),
-                None,
-            )),
-        );
-        assert_eq!(
-            detect_crs(tmp4326.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg4326
-        );
-
-        // ...a file declaring no CRS at all is the GeoParquet default 4326...
-        let bare = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(bare.path(), None);
-        assert_eq!(
-            detect_crs(bare.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg4326
-        );
-
-        // ...and a genuinely unsupported CRS is still a loud error.
-        let utm = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            utm.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
-                    "type": "ProjectedCRS",
-                    "name": "WGS 84 / UTM zone 33N",
-                    "id": { "authority": "EPSG", "code": 32633 }
-                })),
-                None,
-            )),
-        );
-        let err = detect_crs(utm.path(), &crate::diagnostics::Diagnostics::default()).unwrap_err();
-        assert!(matches!(err, ExportError::UnsupportedCrs { .. }));
-        // #452: and names the file.
-        let msg = err.to_string();
-        assert!(msg.contains(&utm.path().display().to_string()), "{msg}");
-    }
+    (lng, crate::world::mercator_lat(y / WEBMERC_HALF_M))
 }

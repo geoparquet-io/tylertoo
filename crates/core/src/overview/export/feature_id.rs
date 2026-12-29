@@ -7,10 +7,9 @@
 //!    gates its type, rejects the pairings that cannot work, and withholds it
 //!    from the tile properties -- the id is moved, never copied.
 //! 2. [`validate_feature_id_column`] checks **every row of the overview
-//!    file**, all levels, in one column-projected read (row groups whose
-//!    Parquet statistics already prove validity are skipped), so a bad value
-//!    fails the export in seconds, naming its true overview-file row and
-//!    level, instead of after the coarser levels have been exported.
+//!    file**, level by level, in one column-projected read, so a bad value
+//!    fails the export in seconds, naming its input row and level, instead of
+//!    after the coarser levels have been exported.
 //! 3. Pass 2 reads the already-validated column per batch through
 //!    [`feature_id_values`].
 //!
@@ -27,7 +26,7 @@
 //! parsed: a string id column (Overture's GERS ids, for example) has no
 //! lossless `u64` form, and a float column's integrality is a per-value
 //! accident. Cast such a column to an integer first (`gpio`, or DuckDB's
-//! `CAST(col AS UBIGINT)` / a hash) -- see `context/ARCHITECTURE.md`.
+//! `CAST(col AS UBIGINT)` / a hash).
 
 use std::fmt;
 
@@ -36,19 +35,17 @@ use arrow_array::types::{
     Decimal128Type, Decimal256Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type,
     UInt32Type, UInt64Type, UInt8Type,
 };
-use arrow_array::Array;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Schema};
-use tylertoo_io::Statistics;
 
 #[cfg(test)]
 use crate::mvt::PropertyValue;
 
-use super::super::level::OverviewsMeta;
-use super::super::reader::OverviewReader;
-use super::super::writer::LEVEL_COLUMN;
+use super::super::level::ClusteringProvenance;
+use super::super::levels::LEVEL_COLUMN;
 use super::{
-    is_supported_scalar, read_overview, BandRead, ExportError, ExportOptions, FeatureOrder,
-    PublishedNames, ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
+    file, file::OverviewFile, is_supported_scalar, read_overview, BandRead, ExportError,
+    ExportOptions, PublishedNames, ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
 };
 
 /// Why a `--feature-id` column cannot be used at all (#443); carried by
@@ -74,6 +71,9 @@ pub enum FeatureIdColumnProblem {
     /// `--feature-order` names the same column: `--feature-id` removes it
     /// from the tile properties that sort reads.
     ConflictsWithFeatureOrder,
+    /// `--string-property` names the same column: `--feature-id` removes it
+    /// from the tile properties that option writes as text.
+    ConflictsWithStringProperty,
     /// The column was aggregated across clustered points at convert time
     /// (`--accumulate-attribute`), so a cluster's value is a sum/min/max/mean
     /// of several ids -- an id of no feature.
@@ -88,10 +88,9 @@ pub enum FeatureIdColumnProblem {
 impl fmt::Display for FeatureIdColumnProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound { available } => write!(
-                f,
-                "is not a column of the overview file (available: {available})"
-            ),
+            Self::NotFound { available } => {
+                write!(f, "is not a column of the data (available: {available})")
+            }
             Self::NotInteger { data_type } => write!(
                 f,
                 "has type {data_type}, but MVT feature ids are unsigned 64-bit integers: use an \
@@ -101,6 +100,10 @@ impl fmt::Display for FeatureIdColumnProblem {
             Self::ConflictsWithFeatureOrder => f.write_str(
                 "is also the --feature-order column: --feature-id removes it from the tile \
                  properties --feature-order sorts by, so the two cannot share a column",
+            ),
+            Self::ConflictsWithStringProperty => f.write_str(
+                "is also a --string-property: --feature-id removes it from the tile \
+                 properties, so there is no property to write as text",
             ),
             Self::Accumulated { op } => write!(
                 f,
@@ -150,6 +153,9 @@ impl fmt::Display for InvalidFeatureIdReason {
 pub(super) struct ResolvedFeatureId {
     pub(super) idx: usize,
     pub(super) name: String,
+    /// Whether an id is past 2^53, which [`validate_feature_id_column`]
+    /// finds.
+    pub(super) wide: bool,
 }
 
 fn column_error(name: &str, reason: FeatureIdColumnProblem) -> ExportError {
@@ -171,28 +177,25 @@ fn column_error(name: &str, reason: FeatureIdColumnProblem) -> ExportError {
 /// column, mirroring tippecanoe, whose `attribute_for_id` block extracts the
 /// id before its own `-x`/`-y`/`-X` filter is consulted (`serial.cpp`). So
 /// naming the id column in either selection flag is a harmless no-op.
+///
+/// `clustering` is the overview's clustering provenance, which names the
+/// accumulated columns.
 pub(super) fn resolve_feature_id(
     schema: &Schema,
     geom_idx: usize,
-    meta: &OverviewsMeta,
+    clustering: Option<&ClusteringProvenance>,
     options: &ExportOptions,
     published: &mut PublishedNames,
 ) -> Result<Option<ResolvedFeatureId>, ExportError> {
     let Some(name) = &options.feature_id else {
         return Ok(None);
     };
-    if matches!(&options.feature_order, FeatureOrder::Column { name: order, .. } if order == name) {
-        return Err(column_error(
-            name,
-            FeatureIdColumnProblem::ConflictsWithFeatureOrder,
-        ));
-    }
     let candidates = || {
-        schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|&(i, f)| i != geom_idx && !f.name().eq_ignore_ascii_case(LEVEL_COLUMN))
+        schema.fields().iter().enumerate().filter(|&(i, f)| {
+            i != geom_idx
+                && !f.name().eq_ignore_ascii_case(LEVEL_COLUMN)
+                && !super::super::levels::is_input_row_column(f)
+        })
     };
     let Some((idx, field)) = candidates().find(|(_, f)| published.publish(f.name()) == name) else {
         let available = candidates()
@@ -213,15 +216,11 @@ pub(super) fn resolve_feature_id(
             },
         ));
     }
-    let accumulated = meta
-        .generalization
-        .as_ref()
-        .and_then(|g| g.clustering.as_ref())
-        .and_then(|c| {
-            c.accumulated
-                .iter()
-                .find(|a| a.column == *field.name() || a.column == *name)
-        });
+    let accumulated = clustering.and_then(|c| {
+        c.accumulated
+            .iter()
+            .find(|a| a.column == *field.name() || a.column == *name)
+    });
     if let Some(a) = accumulated {
         return Err(column_error(
             name,
@@ -232,6 +231,7 @@ pub(super) fn resolve_feature_id(
     Ok(Some(ResolvedFeatureId {
         idx,
         name: name.clone(),
+        wide: false,
     }))
 }
 
@@ -338,117 +338,63 @@ fn decimal_out_of_range(negative: bool, value: String) -> InvalidFeatureIdReason
     }
 }
 
-/// One row group the up-front check has to read, and where its rows sit.
-struct Span {
-    rg: usize,
-    /// Overview-file row index of the row group's first row.
-    first_row: u64,
-    rows: u64,
-    level: usize,
+/// The ids in the first column of `batch`.
+fn integer_ids(
+    batch: &RecordBatch,
+    fid: &ResolvedFeatureId,
+) -> Result<Vec<Result<u64, InvalidFeatureIdReason>>, ExportError> {
+    let column = batch.column(0);
+    feature_id_values(column).ok_or_else(|| {
+        let data_type = format!("{:?}", column.data_type());
+        column_error(&fid.name, FeatureIdColumnProblem::NotInteger { data_type })
+    })
 }
 
-/// Check every row of the overview file -- every level -- holds a valid
-/// `--feature-id` value, before any tile is clipped.
+/// Check that every feature of every level holds a valid `--feature-id`
+/// value, before any tile is clipped. The first bad value fails with its
+/// input row and the level it was found at. Records on `fid` whether a
+/// JavaScript client would round an id (#953).
 ///
-/// A column-projected read of only the row groups whose Parquet statistics
-/// do not already prove validity (a zero null count, plus a non-negative
-/// minimum for a signed column). The first bad value fails with its
-/// overview-file row index (0-based, the file's own row order -- not the
-/// source file's, which the convert reordered) and the level that owns it.
+/// shortcut: reads the column of every level, about twice its rows, even
+/// where statistics prove it valid; prove the plain columns from their row
+/// groups if a profile shows this read.
 pub(super) fn validate_feature_id_column(
-    (reader, band): (&OverviewReader, BandRead<'_>),
-    fid: &ResolvedFeatureId,
+    (reader, band): (&OverviewFile, BandRead<'_>),
+    fid: &mut ResolvedFeatureId,
     level_zooms: &[u8],
 ) -> Result<(), ExportError> {
-    let md = reader.parquet_metadata();
-    let descr = md.file_metadata().schema_descr();
-    let leaf = (0..descr.num_columns()).find(|&i| descr.get_column_root_idx(i) == fid.idx);
-    let unsigned = matches!(
-        reader.schema().field(fid.idx).data_type(),
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-    );
-    let levels = &reader.meta().levels;
-
-    let mut spans = Vec::new();
-    let mut first_row = 0u64;
-    let mut level = 0usize;
-    for rg in 0..md.num_row_groups() {
-        while level + 1 < levels.len() && rg as i64 > levels[level].row_group_end {
-            level += 1;
-        }
-        let rgm = md.row_group(rg);
-        let rows = rgm.num_rows().max(0) as u64;
-        let proven = leaf.is_some_and(|l| stats_prove_valid(rgm.column(l).statistics(), unsigned));
-        if rows > 0 && !proven {
-            spans.push(Span {
-                rg,
-                first_row,
-                rows,
-                level,
-            });
-        }
-        first_row += rows;
+    let mut wide = false;
+    for (level, &zoom) in level_zooms.iter().enumerate() {
+        read_overview(
+            band,
+            level,
+            &reader.row_groups(level, None),
+            Some(&[fid.idx]),
+            ReadPass::Scan,
+            BAND_READ_AHEAD_BATCHES,
+            |batch, _| {
+                let ids = integer_ids(&batch, fid)?;
+                wide |= (ids.iter().flatten())
+                    .any(|&id| i128::from(id) > crate::tile_format::MAX_EXACT_DOUBLE_INTEGER);
+                let bad = ids
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(i, id)| Some((i, id.err()?)));
+                let Some((i, reason)) = bad else {
+                    return Ok(ReadFlow::Continue);
+                };
+                Err(ExportError::InvalidFeatureId {
+                    column: fid.name.clone(),
+                    level,
+                    zoom,
+                    row: file::input_rows(&batch)[i],
+                    reason,
+                })
+            },
+        )?;
     }
-    if spans.is_empty() {
-        return Ok(());
-    }
-
-    let (mut span, mut in_span) = (0usize, 0u64);
-    read_overview(
-        band,
-        spans.iter().map(|s| s.rg).collect(),
-        Some(&[fid.idx]),
-        ReadPass::Scan,
-        BAND_READ_AHEAD_BATCHES,
-        |batch, _| {
-            let values = feature_id_values(batch.column(0)).ok_or_else(|| {
-                column_error(
-                    &fid.name,
-                    FeatureIdColumnProblem::NotInteger {
-                        data_type: format!("{:?}", batch.column(0).data_type()),
-                    },
-                )
-            })?;
-            for value in values {
-                // Batches may straddle row groups; step to the span holding this row.
-                while in_span == spans[span].rows {
-                    span += 1;
-                    in_span = 0;
-                }
-                if let Err(reason) = value {
-                    let s = &spans[span];
-                    return Err(ExportError::InvalidFeatureId {
-                        column: fid.name.clone(),
-                        level: s.level,
-                        zoom: level_zooms[s.level],
-                        row: s.first_row + in_span,
-                        reason,
-                    });
-                }
-                in_span += 1;
-            }
-            Ok(ReadFlow::Continue)
-        },
-    )
-}
-
-/// Whether a row group's column statistics alone prove every value is a
-/// valid id: no nulls, and (for a signed column) a non-negative minimum.
-fn stats_prove_valid(stats: Option<&Statistics>, unsigned: bool) -> bool {
-    let Some(stats) = stats else {
-        return false;
-    };
-    if stats.null_count_opt() != Some(0) {
-        return false;
-    }
-    if unsigned {
-        return true;
-    }
-    match stats {
-        Statistics::Int32(s) => s.min_opt().is_some_and(|m| *m >= 0),
-        Statistics::Int64(s) => s.min_opt().is_some_and(|m| *m >= 0),
-        _ => false,
-    }
+    fid.wide = wide;
+    Ok(())
 }
 
 /// Test-support: the [`super::encode_level_tiles`] reference path's id, read
@@ -574,14 +520,6 @@ mod tests {
         }
     }
 
-    fn meta() -> OverviewsMeta {
-        serde_json::from_value(serde_json::json!({
-            "version": "0.1.0",
-            "levels": [{"gsd": 1.0, "row_group_end": 0}],
-        }))
-        .unwrap()
-    }
-
     /// Resolution matches by published name, ignores suppression already
     /// recorded (an `--exclude-property` of the id column is a no-op), and
     /// suppresses the column itself.
@@ -589,14 +527,14 @@ mod tests {
     fn resolves_independent_of_suppression_and_suppresses_the_column() {
         let mut published = PublishedNames::identity();
         published.suppress("id");
-        let fid = resolve_feature_id(&schema(), 3, &meta(), &opts("id"), &mut published)
+        let fid = resolve_feature_id(&schema(), 3, None, &opts("id"), &mut published)
             .unwrap()
             .unwrap();
         assert_eq!((fid.idx, fid.name.as_str()), (0, "id"));
         assert!(published.is_suppressed("id"));
 
         let mut published = PublishedNames::identity();
-        resolve_feature_id(&schema(), 3, &meta(), &opts("id"), &mut published).unwrap();
+        resolve_feature_id(&schema(), 3, None, &opts("id"), &mut published).unwrap();
         assert!(published.is_suppressed("id"), "the id is moved, not copied");
     }
 
@@ -607,7 +545,7 @@ mod tests {
         let mut published = PublishedNames::identity();
         published.suppress("name");
         let err =
-            resolve_feature_id(&schema(), 3, &meta(), &opts("nope"), &mut published).unwrap_err();
+            resolve_feature_id(&schema(), 3, None, &opts("nope"), &mut published).unwrap_err();
         match err {
             ExportError::FeatureIdColumn {
                 column,
@@ -622,24 +560,16 @@ mod tests {
 
     #[test]
     fn accumulated_column_is_rejected() {
-        let meta: OverviewsMeta = serde_json::from_value(serde_json::json!({
-            "version": "0.1.0",
-            "levels": [{"gsd": 1.0, "row_group_end": 0}],
-            "generalization": {
-                "engine": "tylertoo",
-                "levels": [],
-                "clustering": {
-                    "enabled": true,
-                    "point_count_column": "point_count",
-                    "accumulated": [{"column": "id", "op": "sum"}],
-                },
-            },
+        let clustering: ClusteringProvenance = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "point_count_column": "point_count",
+            "accumulated": [{"column": "id", "op": "sum"}],
         }))
         .unwrap();
         let err = resolve_feature_id(
             &schema(),
             3,
-            &meta,
+            Some(&clustering),
             &opts("id"),
             &mut PublishedNames::identity(),
         )
@@ -663,7 +593,7 @@ mod tests {
         let r = resolve_feature_id(
             &schema(),
             3,
-            &meta(),
+            None,
             &ExportOptions::default(),
             &mut published,
         )

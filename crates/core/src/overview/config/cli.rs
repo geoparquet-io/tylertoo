@@ -2,7 +2,7 @@
 use super::ConfigError;
 use crate::overview::auto_zoom::MaxZoom;
 use crate::overview::properties::PropertySelection as ExportPropertyArgs;
-use crate::overview::tiles::{TilesError, TilesOptions, TILES_DEFAULT_MAX_ZOOM};
+use crate::overview::tiles::{TilesError, TilesOptions};
 use crate::TilesetMetadata as TilesetMetadataArgs;
 use clap::{Args, FromArgMatches, Parser};
 use std::path::PathBuf;
@@ -10,7 +10,6 @@ type ConvertTuningArgs = ConvertArgs;
 use super::SizeCap;
 use crate::overview::convert::{ConvertError, ConvertOptions, LevelPlan};
 use crate::overview::export::ExportOptions;
-use crate::overview::level::Mode;
 use serde_json::{Map, Value};
 
 /// Why a suffixed size did not parse: only the overflow branch should
@@ -25,8 +24,8 @@ pub enum SizeParseError {
 
 /// Parse `<integer>[K|KB|M|MB|G|GB]` (case-insensitive) to bytes.
 ///
-/// The suffix multiplication is checked (#432): `99999999999999999G` used to
-/// wrap in release builds and be accepted as a small byte count.
+/// The suffix multiplication is checked (#432), so `99999999999999999G` is
+/// refused rather than wrapped to a small byte count.
 ///
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
@@ -64,8 +63,8 @@ pub fn size_ceiling_hint(err: SizeParseError) -> String {
 
 /// Parse a human-readable byte size (e.g., "500K", "1M", "2G") as usize.
 ///
-/// A plain integer with no suffix is interpreted as raw bytes, so callers that
-/// previously passed a byte count (e.g. `--tile-size-limit 500000`) keep working.
+/// A plain integer with no suffix is interpreted as raw bytes (e.g.
+/// `--tile-size-limit 500000`).
 ///
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
@@ -319,16 +318,12 @@ impl<const FULL: bool> ConvertArgs<FULL> {
     /// Panics only if clap supplied values incompatible with the core override types.
     pub fn build_convert_options(
         &self,
-        mode: Mode,
         levels: LevelPlan,
         bbox: Option<[f64; 4]>,
-        cogp_compat: bool,
     ) -> Result<ConvertOptions, ConvertError> {
         let mut options = self.options.clone();
-        options.mode = mode;
         options.levels = levels;
         options.bbox = bbox;
-        options.cogp_compat_key = cogp_compat;
         let mut explicit = Map::new();
         for id in self.matches.ids() {
             if let Ok(Some(value)) = self.matches.try_get_one::<f64>(id.as_str()) {
@@ -387,6 +382,8 @@ fn parse_scoped_options<T: Args + Default>(
 pub struct ExportArgs<const FULL: bool = false> {
     options: ExportOptions,
     matches: clap::ArgMatches,
+    /// Removed: accepted only so the error can name it.
+    coverage_fill: bool,
 }
 impl<const FULL: bool> std::ops::Deref for ExportArgs<FULL> {
     type Target = ExportOptions;
@@ -402,6 +399,12 @@ impl<const FULL: bool> Args for ExportArgs<FULL> {
             FULL,
             "export_only",
         )
+        .arg(
+            clap::Arg::new("coverage_fill")
+                .long("coverage-fill")
+                .action(clap::ArgAction::SetTrue)
+                .hide(true),
+        )
     }
     fn augment_args_for_update(command: clap::Command) -> clap::Command {
         Self::augment_args(command)
@@ -409,8 +412,13 @@ impl<const FULL: bool> Args for ExportArgs<FULL> {
 }
 impl<const FULL: bool> FromArgMatches for ExportArgs<FULL> {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let coverage_fill = matches.get_flag("coverage_fill");
         let (options, matches) = parse_scoped_options(matches, (!FULL).then_some("export_only"))?;
-        Ok(Self { options, matches })
+        Ok(Self {
+            options,
+            matches,
+            coverage_fill,
+        })
     }
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
         *self = Self::from_arg_matches(matches)?;
@@ -420,9 +428,18 @@ impl<const FULL: bool> FromArgMatches for ExportArgs<FULL> {
 impl<const FULL: bool> ExportArgs<FULL> {
     /// Apply explicit export flags over command defaults.
     ///
+    /// # Errors
+    /// Returns the core diagnostic for a removed flag.
+    ///
     /// # Panics
     /// Panics only if clap supplied a value incompatible with its typed parser.
-    pub fn apply(&self, mut base: ExportOptions) -> ExportOptions {
+    pub fn apply(&self, mut base: ExportOptions) -> Result<ExportOptions, ConfigError> {
+        if self.coverage_fill {
+            return Err(ConfigError::OptionRemoved {
+                option: "--coverage-fill",
+                reason: super::NO_COVERAGE_FILL,
+            });
+        }
         let caps = (base.tile_size_limit, base.compressed_tile_size_limit);
         base.update_from_arg_matches(&self.matches)
             .expect("clap parsed typed export values");
@@ -437,7 +454,7 @@ impl<const FULL: bool> ExportArgs<FULL> {
         };
         base.tile_size_limit = cap("tile_size_limit").or(caps.0);
         base.compressed_tile_size_limit = cap("max_compressed_tile_size").or(caps.1);
-        base
+        Ok(base)
     }
 }
 /// Clap fields from a facade's actual option struct, over its core defaults.
@@ -480,8 +497,11 @@ pub struct PyramidArgs {
     /// One zoom band as `LO-HI:[SYSTEM:]INPUT[:LAYER]` or
     /// `LO-HI=[SYSTEM=]INPUT[=LAYER]` (repeatable; layer defaults to file stem).
     /// Omit SYSTEM to tile GeoParquet or reuse PMTiles; grid/h3/s2/a5 aggregate
-    /// GeoParquet centroids into cells:
-    /// <https://geoparquet-io.github.io/tylertoo/OVERVIEW_TUNING/>.
+    /// GeoParquet centroids into cells. Use `SYSTEM@RES` (for example,
+    /// `0-5:h3@4:cells.parquet`) to draw resolution `RES` at every zoom,
+    /// including for raw features; with `--cell-column`, `RES` cannot be finer
+    /// than the input cells:
+    /// <https://geoparquet-io.github.io/tylertoo/reference/tuning/#several-layers>.
     #[arg(
         long = "band",
         required = true,
@@ -503,7 +523,8 @@ pub struct PyramidArgs {
     pub export: ExportArgs,
 
     /// Memory profile, as for tiles, for every GeoParquet band's convert
-    /// and export; changes memory use, not output bytes
+    /// and export; changes only speed and memory use, except for large line
+    /// inputs with default coalescing limits
     #[arg(
         long,
         default_value = ExportOptions::default().profile.as_str(),
@@ -587,6 +608,10 @@ pub struct OverviewArgs {
     /// Input GeoParquet. Pass a file, directory, glob, URL, or `s3://` or
     /// `gs://` prefix, or omit it with `--files-from`.
     ///
+    /// Quote a presigned or SAS URL; logs and saved plans redact its query.
+    /// Directory and prefix walks skip names starting with `.` or `_`;
+    /// `key=value` partition keys do not become columns.
+    ///
     /// EPSG:4326 and EPSG:3857 input is read directly. Other CRSs are
     /// reprojected to EPSG:4326 as they are read when they name an EPSG code
     /// (PROJJSON `id`, `EPSG:n` string, or Parquet `srid:n`) with a usable proj4
@@ -613,12 +638,24 @@ pub struct OverviewArgs {
     #[arg(long, value_name = "PATH")]
     pub files_from: Option<PathBuf>,
 
+    /// Removed with the level-banded file (#840); accepted so the error can
+    /// say so instead of clap's generic message.
+    #[arg(long, num_args = 0..=1, default_missing_value = "", hide = true)]
+    pub mode: Option<String>,
+
+    /// Removed, as `mode`.
+    #[arg(long, hide = true)]
+    pub cogp_compat: bool,
+
     /// Minimum (coarsest) Web Mercator zoom.
     #[arg(long, default_value_t = default_zooms(&ConvertOptions::default()).0)]
     pub min_zoom: u8,
 
-    /// Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a
-    /// sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`.
+    /// Maximum (finest) Web Mercator zoom, or `auto` to choose it from a
+    /// sample of the input. `auto` goes to z10 or deeper, up to z16, so that
+    /// coordinates and shapes are drawn accurately. Deeper zooms can multiply
+    /// the archive size; `auto:14` caps the choice at z14.
+    /// Ignored with `--gsd`.
     #[arg(long, default_value_t = MaxZoom::Fixed(default_zooms(&ConvertOptions::default()).1))]
     pub max_zoom: MaxZoom,
 
@@ -643,6 +680,10 @@ pub struct OverviewArgs {
 pub struct TilesArgs {
     /// Input GeoParquet. Pass a file, directory, glob, URL, or `s3://` or
     /// `gs://` prefix, or omit it with `--files-from`.
+    ///
+    /// Quote a presigned or SAS URL; logs and saved plans redact its query.
+    /// Directory and prefix walks skip names starting with `.` or `_`;
+    /// `key=value` partition keys do not become columns.
     ///
     /// EPSG:4326 and EPSG:3857 input is read directly. Other CRSs are
     /// reprojected to EPSG:4326 as they are read when they name an EPSG code
@@ -678,10 +719,9 @@ pub struct TilesArgs {
     #[arg(long, default_value_t = default_zooms(&TilesOptions::default().convert).0)]
     pub min_zoom: u8,
 
-    /// Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a
-    /// sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`.
-    #[arg(long, default_value_t = MaxZoom::Fixed(TILES_DEFAULT_MAX_ZOOM))]
-    pub max_zoom: MaxZoom,
+    /// `--max-zoom` (#444). Unset: `TilesOptions::settle_max_zoom` decides.
+    #[arg(long, help = format!("Maximum (finest) Web Mercator zoom. Defaults to `auto`, which samples the input and chooses z10 to z16. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. With `--entry-zoom`, `--magnitude-ladder`, `--representation`, `--tile-range`, `--preset tippecanoe`, `--shard` or `--shard-plan`, defaults to {fixed}. With no signal (one location or only empty geometry), warns and uses {fixed}. Ignored with `--gsd`", fixed = crate::overview::tiles::TILES_FIXED_MAX_ZOOM))]
+    pub max_zoom: Option<MaxZoom>,
 
     /// Comma-separated ground sample distances (GSDs) in meters, each
     /// smaller than the last. Overrides `--min-zoom` and `--max-zoom`.
@@ -693,7 +733,7 @@ pub struct TilesArgs {
     /// h3, s2 or a5 for cells in the same layer. Requires contiguous
     /// feature bands. No overlaps. Excludes `--min-zoom`, `--max-zoom`,
     /// `--gsd` and `--representation`. See
-    /// <https://geoparquet-io.github.io/tylertoo/OVERVIEW_TUNING/>.
+    /// <https://geoparquet-io.github.io/tylertoo/reference/tuning/#several-layers>.
     // Exclusive with the zoom flags: clap's rule here, core's
     // (`ConfigError::BandWithZoomOption`) for Python's keywords.
     #[arg(
@@ -716,8 +756,8 @@ pub struct TilesArgs {
 
     /// Build one shard: `I/N` for data shard I of N, or
     /// `coarse` for the zooms below the pivot. Requires `--shard-plan`, and
-    /// data shards also need `--plan`. See
-    /// <https://geoparquet-io.github.io/tylertoo/guides/scaling/#sharded-builds>.
+    /// data shards also need `--plan`. Use `--shards` to run the whole build. See
+    /// <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>.
     #[arg(
         long,
         value_name = "I/N|coarse",
@@ -727,6 +767,10 @@ pub struct TilesArgs {
     pub shard: Option<String>,
 
     /// The shard plan from `tylertoo shard-plan` that every job shares.
+    /// Use `--shards` to prepare and run the whole build.
+    /// Give every job the same inputs and settings. If a saved convert plan
+    /// no longer matches the inputs or selection settings, rebuild it with
+    /// `--plan-only` and `--save-plan` before restarting the data jobs.
     #[arg(long, value_name = "PATH", help_heading = "Sharded builds")]
     pub shard_plan: Option<PathBuf>,
 
@@ -738,10 +782,58 @@ pub struct TilesArgs {
     pub tile_range: Option<String>,
 
     /// Write the convert plan (`--save-plan`) and stop, with no export and
-    /// no OUTPUT. Use it for a coarse job whose tiles the fleet discards.
+    /// no OUTPUT. Requires `--save-plan`. Use it when only the data jobs need
+    /// tiles. The plan still covers the whole input and its selection settings;
+    /// it does not create the separate `--shard-plan`.
     // Needs --save-plan: core's rule (`ConfigError::PlanOnlyWithoutSavePlan`).
     #[arg(long, help_heading = "Sharded builds")]
     pub plan_only: bool,
+
+    /// Build the same tiles as a coarse job, N data shards, then a merge.
+    /// Use it to resume after failure: rerun the same command to keep finished
+    /// jobs and run the rest. An ordinary run is faster on one machine.
+    /// Up to four shards run as separate processes, dividing cores and memory.
+    /// For a cluster, add `--shard-prepare`.
+    /// List signed input URLs in a `--files-from` manifest.
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with_all = ["shard", "shard_plan", "plan_only"],
+        help_heading = "Sharded builds"
+    )]
+    pub shards: Option<usize>,
+
+    /// First zoom of the data shards; the coarse job builds lower zooms and
+    /// the convert plan. Must be above `--min-zoom` and at most the finest zoom.
+    #[arg(
+        long,
+        value_name = "ZOOM",
+        requires = "shards",
+        default_value_t = crate::overview::tiles::sharded::DEFAULT_PIVOT,
+        help_heading = "Sharded builds"
+    )]
+    pub pivot: u8,
+
+    /// Keep build jobs in DIR to resume after failure (otherwise OUTPUT.build).
+    /// Removed after writing the output. Refuses a directory for different
+    /// input, options, or tylertoo version.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "shards",
+        help_heading = "Sharded builds"
+    )]
+    pub shard_dir: Option<PathBuf>,
+
+    /// Prepare a cluster build, print its Slurm commands, and stop.
+    /// Put the build directory, input, and output on storage every job can reach.
+    #[arg(
+        long,
+        requires = "shards",
+        conflicts_with = "report",
+        help_heading = "Sharded builds"
+    )]
+    pub shard_prepare: bool,
 
     /// Print per-level and per-zoom breakdowns.
     #[arg(short, long)]
@@ -848,23 +940,21 @@ pub fn tiles_export_defaults(args: &TilesArgs) -> ExportOptions {
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
 pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
-    use crate::overview::level::Mode;
-
+    let max_zoom = args.max_zoom.unwrap_or(MaxZoom::Auto);
     let (levels, bbox) = level_plan(
         args.gsd.as_deref(),
         args.min_zoom,
-        args.max_zoom,
+        max_zoom,
         args.tuning.options.bbox,
     )?;
-    // Overviews for PMTiles are always duplicating (partitioning can't be
-    // exported to per-tile MVT).
     let mut convert = args
         .tuning
-        .build_convert_options(Mode::Duplicating, levels, bbox, false)
+        .build_convert_options(levels, bbox)
         .map_err(TilesError::Convert)?;
     // LOCKSTEP with the plan's placeholder zoom: see `keywords::convert`.
-    convert.auto_max_zoom = args.max_zoom.is_auto();
-    let export = args.export.apply(tiles_export_defaults(args));
+    convert.auto_max_zoom = max_zoom.is_auto();
+    convert.max_zoom_unset = args.max_zoom.is_none();
+    let export = args.export.apply(tiles_export_defaults(args))?;
     let mut options = TilesOptions {
         export: ExportOptions {
             metadata: args.publication.clone(),
@@ -875,6 +965,13 @@ pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
         convert,
         ..args.facade.options.clone()
     };
+    let syntax = &args.tuning.syntax;
+    options.settle_max_zoom(
+        syntax.preset.is_some()
+            || syntax.representation.is_some()
+            || args.shard.is_some()
+            || args.shard_plan.is_some(),
+    );
     super::apply_bands(&mut options, &args.band, &[])?;
     Ok(options)
 }
@@ -899,18 +996,22 @@ pub fn parse_tile_range(
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
 pub fn overview_options(args: &OverviewArgs) -> Result<ConvertOptions, ConvertError> {
+    for (option, given) in [
+        ("--mode", args.mode.is_some()),
+        ("--cogp-compat", args.cogp_compat),
+    ] {
+        if given {
+            let reason = super::ONE_LAYOUT;
+            return Err(ConfigError::OptionRemoved { option, reason }.into());
+        }
+    }
     let (levels, bbox) = level_plan(
         args.gsd.as_deref(),
         args.min_zoom,
         args.max_zoom,
         args.tuning.options.bbox,
     )?;
-    let mut options = args.tuning.build_convert_options(
-        args.tuning.options.mode,
-        levels,
-        bbox,
-        args.tuning.options.cogp_compat_key,
-    )?;
+    let mut options = args.tuning.build_convert_options(levels, bbox)?;
     // LOCKSTEP with the plan's placeholder zoom: see `keywords::convert`.
     options.auto_max_zoom = args.max_zoom.is_auto();
     Ok(options)
@@ -925,26 +1026,28 @@ pub fn export_options(args: &ExportPmtilesArgs) -> Result<ExportOptions, ConfigE
         metadata: args.publication.clone(),
         ..args
             .export
-            .apply(super::Preset::export(args.preset, ExportOptions::default()))
+            .apply(super::Preset::export(args.preset, ExportOptions::default()))?
     })
 }
 
-pub fn pyramid_options(args: &PyramidArgs) -> crate::pyramid::PyramidOptions {
+/// # Errors
+/// Returns a specific configuration error for invalid syntax or option values.
+pub fn pyramid_options(args: &PyramidArgs) -> Result<crate::pyramid::PyramidOptions, ConfigError> {
     let base = crate::pyramid::PyramidOptions::new(args.generalize);
-    crate::pyramid::PyramidOptions {
+    Ok(crate::pyramid::PyramidOptions {
         export: ExportOptions {
             properties: args.properties.clone(),
             profile: args.profile,
             workers: args.workers,
             memory_limit: args.memory_limit,
-            ..args.export.apply(base.export)
+            ..args.export.apply(base.export)?
         },
         // The final archive's overrides; the band exports write none, so
         // GeoParquet bands contribute no inherited value.
         metadata: args.publication.clone(),
         convert: base.convert,
         ..args.facade.options.clone()
-    }
+    })
 }
 
 impl std::ops::Deref for TilesArgs {

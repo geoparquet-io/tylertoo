@@ -400,7 +400,7 @@ pub fn decode_pmtiles(
     // only once it is complete, so an interrupted decode leaves a previous
     // output intact.
     let (file, pending) = crate::atomic_output::create(output_path.as_ref())?;
-    let mut writer = tylertoo_io::batch_writer(file, encoder.target_schema())?;
+    let mut writer = tylertoo_io::batch_writer(file, encoder.target_schema(), false)?;
 
     // ---- Pass B: decode again, cut the rows into BATCH_SIZE batches in tile
     // order, encode the batches on the pool, write them in order. ----------
@@ -494,6 +494,7 @@ pub fn decode_pmtiles(
             geo_meta
                 .as_ref()
                 .ok_or_else(|| DecodeError::Write("no GeoParquet metadata".into()))?,
+            [],
         )
         .map_err(|e| DecodeError::Write(e.to_string()))?,
     ));
@@ -913,9 +914,8 @@ const TILE_READ_WINDOW: usize = 1 << 20;
 /// A clustered archive stores tile bodies in the order a pass visits them,
 /// so reading a window at a time costs one positioned read per
 /// [`TILE_READ_WINDOW`] instead of one per tile, and a run of tiles sharing
-/// one body is served from the window too. With one read per tile, a full
-/// decode of a 100 MB, 147k-tile archive ran ~3% slower than reading the
-/// whole file. A body behind the window (a deduplicated tile's
+/// one body is served from the window too. A body behind the window (a
+/// deduplicated tile's
 /// back-reference) or larger than it is read on its own. Memory stays
 /// O(window + one tile).
 struct TileReader<'a, S: ?Sized> {
@@ -1381,14 +1381,10 @@ fn assemble_geometry(
 /// outside the tile's geographic bounds, exactly as tippecanoe-decode emits
 /// them.
 pub fn tile_local_to_lonlat(z: u8, tx: u32, ty: u32, extent: u32, px: i64, py: i64) -> (f64, f64) {
-    const WORLD: f64 = 4_294_967_296.0; // 2^32
     let wscale = 2f64.powi(32 - i32::from(z));
     let wx = wscale * f64::from(tx) + (wscale / f64::from(extent)) * px as f64;
     let wy = wscale * f64::from(ty) + (wscale / f64::from(extent)) * py as f64;
-    let lon = wx / WORLD * 360.0 - 180.0;
-    let n = std::f64::consts::PI - 2.0 * std::f64::consts::PI * wy / WORLD;
-    let lat = n.sinh().atan().to_degrees();
-    (lon, lat)
+    crate::world::corner_to_lnglat(wx, wy)
 }
 
 // ============================================================================
@@ -1664,7 +1660,7 @@ mod tests {
     use crate::mvt::{command_encode, encode_geometry, zigzag_encode};
     use crate::tile::MAX_LATITUDE;
     use crate::tile::{tile_bounds, TileBounds};
-    use geo::{MultiLineString, MultiPoint, MultiPolygon};
+    use geo::{MapCoords, MultiLineString, MultiPoint, MultiPolygon};
 
     // ---- Coordinate transform ---------------------------------------------
 
@@ -1736,11 +1732,18 @@ mod tests {
     /// Encode a geometry with the production encoder for the given tile,
     /// then parse + assemble it back and return the decoded geometry.
     fn roundtrip(geom: &Geometry<f64>, z: u8, x: u32, y: u32) -> Option<Geometry<f64>> {
-        let bounds: TileBounds = tile_bounds(x, y, z);
+        // The encoder reads projected coordinates.
+        let mercator = crate::world::from_lnglat;
+        let b = tile_bounds(x, y, z);
+        let (min, max) = (
+            mercator(b.lng_min, b.lat_min),
+            mercator(b.lng_max, b.lat_max),
+        );
+        let bounds = TileBounds::new(min.x, min.y, max.x, max.y);
         // encode_geometry returns the MVT GeomType alongside the commands;
         // feed both straight into the decoder, mirroring decode_tile_features.
         let (commands, geom_type) = encode_geometry(
-            geom,
+            &geom.map_coords(|c| mercator(c.x, c.y)),
             &bounds,
             4096,
             &crate::diagnostics::Diagnostics::default(),
@@ -2182,7 +2185,7 @@ mod tests {
         }
     }
 
-    /// roborev 344: the parallel walk keeps #462's read-ahead. One reader
+    /// The parallel walk keeps #462's read-ahead. One reader
     /// walks the tiles in order however the chunks and threads fall, so 40
     /// small clustered tiles cost one positioned read, not one window each.
     #[test]
@@ -2303,7 +2306,7 @@ mod tests {
         assert_eq!(split.concat(), whole.concat());
     }
 
-    /// roborev 368: a run of empty tile bodies weighs no bytes, so the tile
+    /// A run of empty tile bodies weighs no bytes, so the tile
     /// count caps a chunk too; one entry for 10,000 empty tiles must not
     /// become one 10,000-tile chunk.
     #[test]

@@ -14,14 +14,11 @@ mod untrusted;
 mod writer;
 
 pub use input::RemoteObjectMeta;
-pub use ipc::{
-    IpcCompression, IpcFileWriter, IpcIndexedReader, IpcStreamReader, IpcStreamWriter,
-    IPC_CODEC_SCRATCH_BYTES,
-};
+pub use ipc::IpcFileWriter;
 pub use untrusted::{
     byte_array_limit, check_byte_array_ceiling, concat_delivered, concat_prefix_rows,
     decode_footer, decoded_batch_limit, decoded_input_bytes, footer_key_values, input_error,
-    largest_byte_array_column, load_reader_metadata, open_ipc, open_parquet,
+    interleave_delivered, largest_byte_array_column, load_reader_metadata, open_ipc, open_parquet,
     open_parquet_with_metadata, precheck_footer, read_batch_plan, read_parquet_metadata,
     reader_metadata, schema_without_metadata, ConcurrentChunkReader, FooterKeyValue,
     FooterKeyValues, LargestByteArrayColumn, ParquetSource, ReaderMetadata, UntrustedBatchReader,
@@ -31,6 +28,8 @@ pub use writer::{
     batch_writer, overview_writer, BatchWriter, OverviewCompression, OverviewWriteOptions,
 };
 
+/// The rows of a row group to decode, when a reader wants some of them.
+pub use parquet::arrow::arrow_reader::RowSelection;
 /// Parallel overview encoding maps Arrow arrays to Parquet leaves with this function.
 pub use parquet::arrow::arrow_writer::compute_leaves;
 /// Encoded column chunks cross from parallel encode tasks to the ordered writer.
@@ -70,12 +69,13 @@ pub use parquet::file::writer::SerializedFileWriter;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// One row cannot fit the decoded batch memory bound.
-    #[error("one decoded row needs {bytes} bytes, past the {limit_bytes}-byte read batch memory limit; reduce the property columns or simplify the geometry")]
+    /// One row expands past the memory bound by repeating values. A row that
+    /// is large without repeating is read (#955).
+    #[error("one row of repeated values expands to {bytes} bytes, past the {limit_bytes}-byte limit for its stored size; drop or shorten them")]
     DecodedRowTooLarge {
-        /// Expanded Arrow buffer bytes.
+        /// Bytes the repeated values expand to.
         bytes: u64,
-        /// The read owner's decoded batch bound.
+        /// The bound they pass.
         limit_bytes: u64,
     },
     /// A row cannot fit the byte-offset ceiling even after batch splitting.
@@ -116,8 +116,12 @@ pub enum Error {
 pub mod test_support {
     mod http;
     pub use http::serve_bytes_over_http;
+    /// Fixtures leave out the Arrow schema, as most other writers do.
+    pub use parquet::arrow::arrow_writer::ArrowWriterOptions;
     /// Fixtures need raw encoding to construct deliberately malformed inputs.
     pub use parquet::arrow::ArrowWriter;
+    /// Fixtures compress columns, to exercise what is priced by their ratio.
+    pub use parquet::basic::Compression;
     /// Fixtures construct footer column chunks without allocating huge data pages.
     pub use parquet::file::metadata::ColumnChunkMetaData;
     /// Fixtures mutate offsets in existing footer chunks.

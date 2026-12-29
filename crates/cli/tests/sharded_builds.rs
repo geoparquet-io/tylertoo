@@ -361,7 +361,7 @@ fn a_shard_over_a_plan_with_coalesced_lines_builds() {
 /// and that the plan it writes is still one a data shard accepts.
 #[test]
 fn a_coarse_job_builds_only_the_levels_below_the_pivot() {
-    /// "... → N rows across L levels in ..." from `tiles --verbose`.
+    /// "... → N drawn across L levels in ..." from `tiles --verbose`.
     fn levels_built(out: &str) -> usize {
         out.split_whitespace()
             .zip(out.split_whitespace().skip(1))
@@ -649,10 +649,9 @@ fn export_zoom_ceiling_emits_only_the_coarse_half() {
 /// A shard prunes its input to the row groups within nine pivot tiles
 /// (2,304 px, #768) of its range; a buffer wider than that could pull geometry into one
 /// of its tiles from a row group it never read, and the tile would come out
-/// missing geometry the monolithic run has (#498). Since #433 every export is
-/// capped at one tile width (256 px), which sits inside that margin, so the
-/// one cap covers both: a sharded export past it gets the same refusal as an
-/// unsharded one, and the refusal names the cap that actually applies.
+/// missing geometry the monolithic run has (#498). Every export is capped at
+/// one tile width (256 px), which sits inside that margin, so a sharded export
+/// past it gets the same refusal as an unsharded one.
 #[test]
 fn a_tile_buffer_wider_than_the_cap_is_refused_sharded_or_not() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1657,11 +1656,10 @@ fn plan_only_with_max_zoom_auto_matches_the_coarse_jobs_plan() {
     assert!(ok, "a data shard must accept the auto plan: {out}");
 }
 
-/// A shard plan is bound against `auto`'s placeholder before the estimate
-/// runs, then its pivot is re-checked against the real pick: the uniform
-/// grid resolves to z0, below a pivot-3 plan, which is a clean error.
+/// A capped `auto` can end below the plan's pivot, which is a clean error.
+/// Uncapped it cannot: it picks z10 or deeper, and a pivot is at most z10.
 #[test]
-fn max_zoom_auto_rechecks_the_shard_pivot_after_resolving() {
+fn a_capped_max_zoom_auto_below_the_shard_pivot_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
     let shard_plan = cut_plan(dir.path(), "2", "3");
     let (ok, out) = run(&[
@@ -1669,7 +1667,7 @@ fn max_zoom_auto_rechecks_the_shard_pivot_after_resolving() {
         grid().to_str().unwrap(),
         dir.path().join("coarse.pmtiles").to_str().unwrap(),
         "--max-zoom",
-        "auto",
+        "auto:2",
         "--shard",
         "coarse",
         "--shard-plan",
@@ -1678,7 +1676,7 @@ fn max_zoom_auto_rechecks_the_shard_pivot_after_resolving() {
         dir.path().join("coarse.plan").to_str().unwrap(),
     ]);
     assert!(!ok, "a pivot above the auto pick must be refused: {out}");
-    assert!(out.contains("chose z0") && out.contains("pivot"), "{out}");
+    assert!(out.contains("pivot"), "{out}");
     assert!(!out.contains("panicked"), "{out}");
 }
 

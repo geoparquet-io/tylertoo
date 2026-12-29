@@ -2,9 +2,7 @@
 //!
 //! Runs every candidate clipping engine over the same hostile inputs at three
 //! zooms with export's tile buffer, scores each output with the same oracles,
-//! and writes a markdown scorecard. The committed snapshot and the decision it
-//! led to live in `corpus/HOSTILE_GEOMETRY.md`; the decision record is in
-//! `context/ARCHITECTURE.md` ("Clipping engine (#205)").
+//! and writes a markdown scorecard.
 //!
 //! # Corpora
 //!
@@ -1956,8 +1954,7 @@ fn overview_polygon_is_valid_matches_geo_on_corpus() {
 /// Full tier (nextest slow set): everything the smoke test runs plus the
 /// real clipper-stressing fixtures, more tiles per zoom for the small
 /// corpora and a handful for the 316k-vertex ring. Writes
-/// `target/hostile_geometry_eval/SCORECARD.md`, the file
-/// `corpus/HOSTILE_GEOMETRY.md` snapshots.
+/// `target/hostile_geometry_eval/SCORECARD.md`.
 #[test]
 fn full_scorecard() {
     let (mut fixtures, skipped) = load_corpus();

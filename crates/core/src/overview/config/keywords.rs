@@ -131,6 +131,24 @@ pub(super) fn deserialize<T: Serialize + DeserializeOwned>(
     })
 }
 
+/// Refuse a keyword that an earlier release took, by name.
+///
+/// # Errors
+/// `values` holds one.
+pub fn refuse_removed(values: &Map<String, Value>) -> Result<(), ConfigError> {
+    match [
+        ("mode", super::ONE_LAYOUT),
+        ("cogp_compat", super::ONE_LAYOUT),
+        ("coverage_fill", super::NO_COVERAGE_FILL),
+    ]
+    .into_iter()
+    .find(|(name, _)| values.contains_key(*name))
+    {
+        Some((option, reason)) => Err(ConfigError::OptionRemoved { option, reason }),
+        None => Ok(()),
+    }
+}
+
 /// Parse convert syntax, then deserialize ordinary keywords into core options.
 ///
 /// # Panics
@@ -145,9 +163,6 @@ pub fn convert(
     let verbatim = take::<bool>(&mut values, "verbatim")?;
     let preset: Option<super::Preset> = take(&mut values, "preset")?;
     base = super::Preset::convert(preset, base);
-    if let Some(mode) = values.get("mode") {
-        base.mode = serde_json::from_value(mode.clone()).map_err(|e| error("mode", e))?;
-    }
     if let Some(cluster) = values.get("cluster") {
         base.cluster = serde_json::from_value(cluster.clone()).map_err(|e| error("cluster", e))?;
     }
@@ -328,6 +343,7 @@ fn facade_defaults<T: Serialize>(options: T) -> Map<String, Value> {
 /// # Panics
 /// Panics if a core option struct fails serialization as an object.
 pub fn command_defaults(command: &str) -> Map<String, Value> {
+    use crate::overview::tiles::sharded::DEFAULT_PIVOT;
     use crate::overview::tiles::TilesOptions;
     use crate::pyramid::PyramidOptions;
     let mut out = match command {
@@ -356,8 +372,6 @@ pub fn command_defaults(command: &str) -> Map<String, Value> {
         }
         "convert" => {
             let mut out = command_defaults("overview");
-            out.remove("mode");
-            out.remove("cogp_compat");
             let mut export = command_defaults("export_pmtiles");
             export.remove("min_zoom");
             export.remove("zoom_ceiling");
@@ -366,17 +380,15 @@ pub fn command_defaults(command: &str) -> Map<String, Value> {
                 export.remove(key);
             }
             out.extend(export);
-            let tiles = TilesOptions::default();
-            out.insert(
-                "max_zoom".into(),
-                match &tiles.convert.levels {
-                    LevelPlan::ZoomRange { max_zoom, .. } => (*max_zoom).into(),
-                    LevelPlan::Gsds(_) => unreachable!(),
-                },
-            );
-            out.extend(facade_defaults(tiles));
+            out.insert("max_zoom".into(), "auto".into());
+            out.extend(facade_defaults(TilesOptions::default()));
             // #332: `--band`, as a list of specs.
             out.insert("bands".into(), Value::Null);
+            // #548: how the build runs, not what it builds ([`sharded`]).
+            out.insert("shards".into(), Value::Null);
+            out.insert("pivot".into(), DEFAULT_PIVOT.into());
+            out.insert("shard_dir".into(), Value::Null);
+            out.insert("shard_prepare".into(), false.into());
             out
         }
         "pyramid" => {
@@ -408,6 +420,10 @@ pub fn command_defaults(command: &str) -> Map<String, Value> {
             ("host".into(), "127.0.0.1".into()),
             ("port".into(), 8080.into()),
             ("cors".into(), Value::Array(Vec::new())),
+        ]),
+        "shard_job" => Map::from_iter([
+            ("workers".into(), Value::Null),
+            ("memory_limit".into(), Value::Null),
         ]),
         "decode" => Map::from_iter([
             ("min_zoom".into(), Value::Null),
@@ -443,6 +459,39 @@ fn max_zoom_value(value: Value) -> Result<crate::overview::auto_zoom::MaxZoom, C
         .ok_or_else(|| error("max_zoom", "must be an int between 0 and 255 or \"auto\"").into())
 }
 
+/// Take the keywords of a sharded `convert` (#548) out of its call. The flag
+/// is `shard_prepare`.
+///
+/// # Errors
+/// Returns the core diagnostic for a bad value, or another of the keywords
+/// without `shards`.
+pub fn sharded(
+    values: &mut Map<String, Value>,
+) -> Result<Option<(crate::overview::tiles::sharded::ShardedOptions, bool)>, ConfigError> {
+    use crate::overview::tiles::sharded::{ShardedOptions, DEFAULT_PIVOT};
+    let shards: Option<usize> = take(values, "shards")?;
+    let pivot: Option<u8> = take(values, "pivot")?;
+    let dir: Option<std::path::PathBuf> = take(values, "shard_dir")?;
+    let prepare: bool = take(values, "shard_prepare")?;
+    let Some(shards) = shards else {
+        let alone = [
+            ("pivot", pivot.is_some()),
+            ("shard_dir", dir.is_some()),
+            ("shard_prepare", prepare),
+        ];
+        return match alone.into_iter().find(|(_, given)| *given) {
+            Some((key, _)) => Err(error(key, "needs shards")),
+            None => Ok(None),
+        };
+    };
+    let options = ShardedOptions {
+        shards,
+        pivot_zoom: pivot.unwrap_or(DEFAULT_PIVOT),
+        dir,
+    };
+    Ok(Some((options, prepare)))
+}
+
 /// Build the complete tiles configuration from a flat keyword call.
 ///
 /// # Errors
@@ -469,6 +518,11 @@ pub fn tiles(
         .transpose()
         .map_err(|e| error("preset", e))?
         .flatten();
+    let unset = !values.contains_key("max_zoom");
+    if unset {
+        values.insert("max_zoom".into(), "auto".into());
+    }
+    let fixed = preset.is_some() || zoom_options.contains(&"representation");
     let convert = convert(
         group(&mut values, command_defaults("overview")),
         base.convert,
@@ -510,6 +564,8 @@ pub fn tiles(
     let mut options: TilesOptions =
         serde_json::from_value(Value::Object(values)).map_err(|e| error("convert", e))?;
     options.convert.auto_max_zoom = auto_max_zoom;
+    options.convert.max_zoom_unset = unset;
+    options.settle_max_zoom(fixed);
     options.export.shared_nodes = options.convert.simplify.shared_nodes;
     super::apply_bands(&mut options, &bands, &zoom_options)?;
     Ok(options)
@@ -552,8 +608,8 @@ pub fn pyramid(
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct ConvertSyntax {
     /// Start from another tool's defaults instead of tylertoo's; options you
-    /// pass still override them. `tippecanoe` sets its drop rate, gamma and
-    /// simplification, and with `tiles` its tile buffer, size caps, size
+    /// pass still override them. `tippecanoe` sets its drop rate, gamma, tile
+    /// target and simplification, and with `tiles` its tile buffer, size caps, size
     /// valve, one valve threshold per zoom and max-zoom simplification:
     /// <https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset>.
     #[cfg_attr(
@@ -608,26 +664,25 @@ pub struct ConvertSyntax {
     pub collapse: bool,
     /// Replace polygons too small for a level, and those thinned out at
     /// coarse levels, with small placeholder squares marking their area.
-    /// This is the default in duplicating mode; output remains Polygon.
+    /// This is the default; output remains Polygon.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Generalization"))]
     pub collapse_square: bool,
     /// Drop polygons too small for a level instead of replacing them with
     /// placeholder squares: smaller files, but a polygon coverage shows holes
-    /// at coarse zooms (the default before #745).
+    /// at coarse zooms.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Generalization"))]
     pub no_collapse: bool,
     /// Polygon representation by zoom band: comma-separated
-    /// `LO-HI:KIND`, where `KIND` is `geom`, `point`, or `square`, such as
-    /// `0-7:point,8-14:geom`. Band rules:
-    /// <https://geoparquet-io.github.io/tylertoo/OVERVIEW_TUNING/>.
+    /// `LO-HI:KIND`, where `KIND` is `geom`, `point`, or `square`.
+    /// Ranges are inclusive. Band rules:
+    /// <https://geoparquet-io.github.io/tylertoo/reference/tuning/#collapse-and-representation>.
     #[cfg_attr(
         feature = "cli",
         arg(long, value_name = "SPEC", help_heading = "Generalization")
     )]
     pub representation: Option<String>,
     /// Deprecated no-op: coalescing is now the default. Kept so existing
-    /// invocations keep working; rejected with partitioning mode (where the
-    /// default silently disables instead).
+    /// invocations keep working.
     #[cfg_attr(
         feature = "cli",
         arg(
@@ -656,6 +711,33 @@ impl Default for ConvertSyntax {
             explicit_coalesce_lines: false,
         }
     }
+}
+
+/// Numeric facts used by the generated Python docstrings.
+pub fn doc_constant(name: &str) -> Option<String> {
+    use crate::overview::{assign, auto_zoom, cluster, convert, export, simplify, tiles};
+    Some(match name {
+        "CLUSTER_POINT_THINNING_DEFAULT" => assign::CLUSTER_POINT_THINNING_DEFAULT.to_string(),
+        "DEFAULT_SIMPLIFY_FACTOR" => simplify::DEFAULT_SIMPLIFY_FACTOR.to_string(),
+        "DEFAULT_POLYGON_SIMPLIFY_FACTOR" => simplify::DEFAULT_POLYGON_SIMPLIFY_FACTOR.to_string(),
+        "TILES_FIXED_MAX_ZOOM" => tiles::TILES_FIXED_MAX_ZOOM.to_string(),
+        "AUTO_MAX_ZOOM_CEILING" => auto_zoom::AUTO_MAX_ZOOM_CEILING.to_string(),
+        "MAX_CLUSTER_CATEGORIES" => cluster::MAX_CLUSTER_CATEGORIES.to_string(),
+        "WORKER_THREADS_MAX" => convert::WORKER_THREADS_MAX.to_string(),
+        "READ_WORKERS_MAX" => convert::READ_WORKERS_MAX.to_string(),
+        "MAX_EXACT_DOUBLE_INTEGER" => crate::tile_format::MAX_EXACT_DOUBLE_INTEGER.to_string(),
+        "U32_BITS" => u32::BITS.to_string(),
+        "U64_BITS" => u64::BITS.to_string(),
+        "MAX_TILE_BUFFER_PX" => export::MAX_TILE_BUFFER_PX.to_string(),
+        "DEFAULT_TILE_SIZE_LIMIT" => convert::human_bytes(export::DEFAULT_TILE_SIZE_LIMIT as u64),
+        "DEFAULT_COMPRESSED_TILE_SIZE_LIMIT" => {
+            convert::human_bytes(export::DEFAULT_COMPRESSED_TILE_SIZE_LIMIT as u64)
+        }
+        "DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR" => {
+            export::DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR.to_string()
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -699,6 +781,41 @@ mod auto_max_zoom_tests {
             ConvertOptions::default()
         )
         .is_err());
+    }
+
+    /// #964: `tiles` without a `max_zoom` is `auto`, except where `auto` does
+    /// not serve. An overview keeps z6: past the zoom that tells features
+    /// apart, its levels would be copies of the whole input.
+    #[test]
+    fn no_max_zoom_is_auto_for_tiles_except_with_bands_or_a_preset() {
+        for (keys, auto) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"min_zoom": 15}), true),
+            (serde_json::json!({"gsds": [1000.0, 500.0]}), false),
+            (serde_json::json!({"representation": "0-13:point"}), false),
+            (serde_json::json!({"entry_zoom": "v:0=4,1=12"}), false),
+            (serde_json::json!({"magnitude_ladder": "v"}), false),
+            (serde_json::json!({"tile_range": "1365..1366"}), false),
+            (serde_json::json!({"preset": "tippecanoe"}), false),
+            (serde_json::json!({"bands": ["0-9:geom"]}), false),
+        ] {
+            let tiles = tiles(keywords(keys.clone())).unwrap().convert;
+            assert_eq!(tiles.auto_max_zoom, auto, "{keys}");
+            if let LevelPlan::ZoomRange { max_zoom, .. } = &tiles.levels {
+                let want = if auto {
+                    16
+                } else if keys.get("bands").is_some() {
+                    9
+                } else {
+                    14
+                };
+                assert_eq!(*max_zoom, want, "{keys}");
+            }
+        }
+        let overview = convert(Map::new(), ConvertOptions::default()).unwrap();
+        assert!(!overview.auto_max_zoom);
+        assert_eq!(command_defaults("convert")["max_zoom"], "auto");
+        assert_eq!(command_defaults("overview")["max_zoom"], 6);
     }
 
     #[test]

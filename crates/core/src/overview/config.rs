@@ -40,6 +40,13 @@ use super::simplify::CollapseMode;
 /// The default `--ladder-step`: one zoom between `--magnitude-ladder` rungs.
 pub const DEFAULT_LADDER_STEP: u8 = 1;
 
+/// Why the options that chose the level-banded overview file went.
+const ONE_LAYOUT: &str = "an overview now stores each feature once and still serves every \
+                          level in full, so there is no other layout or footer to ask for";
+/// Why `--coverage-fill` went.
+const NO_COVERAGE_FILL: &str =
+    "it drew shapes a second time, which made them darker, and slowed the export";
+
 /// What an output file is, for [`ConfigError::OutputIsDirectory`]'s message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -155,7 +162,7 @@ pub enum ConfigError {
     #[error("{0}")]
     MetadataTooLarge(String),
     /// A class ranking built without [`ClassRanking::new`] carries a rank
-    /// that is not finite (#428, b8fa58a). A NaN is not ordered, so the
+    /// that is not finite (#428). A NaN is not ordered, so the
     /// incumbent of a contested cell would silently keep it.
     #[error("{}", rank_not_finite_message(class.as_deref(), *rank))]
     #[non_exhaustive]
@@ -202,14 +209,15 @@ pub enum ConfigError {
     /// Both `--magnitude-ladder` and `--entry-zoom` (#364).
     #[error("--magnitude-ladder and --entry-zoom are mutually exclusive; supply at most one")]
     EntryZoomConflict,
-    /// An explicit request to coalesce lines in partitioning mode (Q3).
-    /// Coalescing is on by default and silently inert there; asking for it
-    /// is an error the caller should hear about.
-    #[error(
-        "--coalesce-lines requires --mode duplicating: partitioning places each feature \
-         exactly once with geometry verbatim, which a merged chain cannot satisfy"
-    )]
-    CoalescePartitioningUnsupported,
+    /// An option an earlier release took.
+    #[error("{option} was removed: {reason}. Drop the option")]
+    #[non_exhaustive]
+    OptionRemoved {
+        /// The option, as the caller spells it.
+        option: &'static str,
+        /// Why it went.
+        reason: &'static str,
+    },
     /// A hand-written export tile range alongside a shard job (#498). A data
     /// shard's own range prunes the convert's reads too, so the hand-written
     /// one could only be silently ignored; the coarse job owns every zoom
@@ -323,6 +331,28 @@ pub enum ConfigError {
         /// The excluded property.
         name: String,
     },
+    /// `--string-property` names a property the convert's selection
+    /// excludes (#942): the column would be gone from the intermediate
+    /// before export could write it as text.
+    #[error(
+        "property {name:?} is excluded but --string-property writes it; keep it in the \
+         selection or drop the flag"
+    )]
+    #[non_exhaustive]
+    StringPropertyExcluded {
+        /// The excluded property.
+        name: String,
+    },
+    /// `--feature-id` moves its column out of the tile properties, and
+    /// another option reads the same column there (#443, #949).
+    #[error("--feature-id column {column:?} {reason}")]
+    #[non_exhaustive]
+    FeatureIdColumn {
+        /// The `--feature-id` column, as the caller named it.
+        column: String,
+        /// The option it conflicts with.
+        reason: super::export::FeatureIdColumnProblem,
+    },
     /// `--feature-id` names an accumulated column: a cluster's aggregated
     /// value identifies no single feature (#443).
     #[error(
@@ -391,11 +421,53 @@ pub enum ConfigError {
         /// Why not.
         reason: &'static str,
     },
-    /// A knob reads the `--layer-column` column, which no layer keeps
-    /// (#821).
+    /// One job of a sharded build that would pin the shared borders of the
+    /// maximum zoom, from the rows it reads alone (#548).
+    #[error(
+        "a sharded build cannot keep shared borders at the maximum zoom: a shard does not read \
+         every neighbour of a polygon that reaches past it, so their border could come out \
+         different. Drop --no-simplification-of-shared-nodes, or pass \
+         --max-zoom-simplify-factor 0"
+    )]
+    ShardPinsMaxZoom,
+    /// An option `--shards` cannot be combined with (#548).
+    #[error("--shards cannot be combined with {option}: {reason}")]
+    #[non_exhaustive]
+    ShardsConflict {
+        /// The other option.
+        option: &'static str,
+        /// Why not.
+        reason: &'static str,
+    },
+    /// `--shards` leaves the data shards no zoom.
+    #[error(
+        "--pivot {pivot} is past the finest zoom, z{max_zoom}: the data shards own the zooms \
+         from the pivot. Lower --pivot or raise --max-zoom"
+    )]
+    #[non_exhaustive]
+    PivotPastMaxZoom {
+        /// The pivot.
+        pivot: u8,
+        /// The finest zoom of the build.
+        max_zoom: u8,
+    },
+    /// `--shards` leaves the coarse job no zoom.
+    #[error(
+        "--pivot {pivot} is not past the coarsest zoom, z{min_zoom}: the data shards own the \
+         zooms from the pivot, and the coarse job those below it"
+    )]
+    #[non_exhaustive]
+    PivotAtMinZoom {
+        /// The pivot.
+        pivot: u8,
+        /// The coarsest zoom of the build.
+        min_zoom: u8,
+    },
+    /// A knob reads or writes the `--layer-column` column, which no layer
+    /// keeps (#821).
     #[error(
         "--layer-column {name:?} decides each feature's layer and is not kept as a property, \
-         so {knob} cannot read it"
+         so {knob} cannot use it"
     )]
     #[non_exhaustive]
     LayerColumnReadByKnob {
@@ -911,7 +983,7 @@ mod tests {
     }
 
     /// #279/#745: the three switches resolve to one disposition, and any two
-    /// together are refused (the Python check, formerly lib.rs-only).
+    /// together are refused.
     #[test]
     fn collapse_mode_resolves_one_switch_and_refuses_two() {
         assert_eq!(
@@ -940,8 +1012,7 @@ mod tests {
         }
     }
 
-    /// #364: a ladder from a column or spelled out, never both (formerly a
-    /// clap conflict on the CLI and a separate check in Python).
+    /// #364: a ladder from a column or spelled out, never both.
     #[test]
     fn entry_zoom_takes_one_spelling() {
         assert!(entry_zoom(None, 1, None).unwrap().is_none());
@@ -967,7 +1038,7 @@ mod tests {
         );
     }
 
-    /// #428 (b8fa58a): a NaN rank is refused through every spelling — the
+    /// #428: a NaN rank is refused through every spelling — the
     /// `--class-rank` spec, the structured parts, and a struct literal.
     #[test]
     fn class_ranking_refuses_non_finite_ranks_in_every_spelling() {
@@ -1008,8 +1079,7 @@ mod tests {
     }
 
     /// `--bbox` corners are finite and ordered, as a typed config error so
-    /// every frontend classes it with the other pre-read refusals (the CLI
-    /// bailed on the order itself before #779).
+    /// every frontend classes it with the other pre-read refusals.
     #[test]
     fn bbox_must_be_finite_and_ordered() {
         use crate::overview::convert::{ConvertError, ConvertOptions};
@@ -1036,7 +1106,7 @@ mod tests {
     }
 
     /// The structured spelling pairs its parts, and the two spellings are
-    /// exclusive (the Python rules, formerly lib.rs-only).
+    /// exclusive.
     #[test]
     fn class_ranking_pairs_its_parts() {
         let ranks = || Some(BTreeMap::from([("a".to_string(), 2.0)]));
@@ -1064,67 +1134,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(spec.column, "road");
-    }
-
-    /// Q3: an explicit `--coalesce-lines` in partitioning mode is refused
-    /// (formerly a CLI-only bail; Python's `coalesce_lines=True` was
-    /// silently inert), while the default stays silently inert.
-    #[test]
-    fn explicit_coalescing_is_refused_in_partitioning_mode() {
-        use crate::overview::convert::{ConvertError, ConvertOptions, GeneralizationOverrides};
-        use crate::overview::level::Mode;
-
-        let partitioning = || ConvertOptions {
-            mode: Mode::Partitioning,
-            ..ConvertOptions::default()
-        };
-        let asked = GeneralizationOverrides {
-            coalesce_lines: Some(true),
-            ..GeneralizationOverrides::default()
-        };
-        let err = partitioning()
-            .with_generalization(&asked, false)
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ConvertError::Config(ConfigError::CoalescePartitioningUnsupported)
-            ),
-            "{err:?}"
-        );
-        assert_eq!(
-            crate::error::Classify::kind(&err),
-            crate::error::ErrorKind::Usage
-        );
-        partitioning()
-            .with_generalization(&GeneralizationOverrides::default(), false)
-            .expect("the default is inert, not an error");
-    }
-
-    /// Q4 / verbatim: the mode combinations no pipeline can honour are part
-    /// of `ConvertOptions::validate`, so they fail before any input is read
-    /// (formerly CLI bails and Python checks, and a core check that ran only
-    /// after the input's schema was read).
-    #[test]
-    fn mode_combinations_are_refused_by_validate() {
-        use crate::overview::convert::{ConvertError, ConvertOptions};
-        use crate::overview::level::Mode;
-
-        let err = ConvertOptions {
-            mode: Mode::Partitioning,
-            cluster: true,
-            ..ConvertOptions::default()
-        }
-        .validate()
-        .unwrap_err();
-        assert!(matches!(err, ConvertError::ClusterPartitioningUnsupported));
-        let err = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..ConvertOptions::default().verbatim()
-        }
-        .validate()
-        .unwrap_err();
-        assert!(matches!(err, ConvertError::VerbatimPartitioningUnsupported));
     }
 
     #[test]
@@ -1416,7 +1425,7 @@ pub mod cli;
 pub mod keywords;
 mod preset;
 mod values;
-pub use preset::Preset;
+pub use preset::{Preset, TIPPECANOE_SOURCES, TIPPECANOE_VERSION};
 
 pub(super) fn finite_number(
     name: &'static str,

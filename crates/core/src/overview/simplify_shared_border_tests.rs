@@ -74,7 +74,6 @@ fn run(p: &Polygon<f64>, opts: &SimplifyOptions, pins: Option<&JunctionNodes>) -
     simplify_cascade_pinned(
         &Geometry::Polygon(p.clone()),
         &[5.0, 10.0, 20.0, 40.0].map(CascadeStep::geom),
-        Crs::Epsg3857,
         opts,
         &crate::diagnostics::Diagnostics::default(),
         pins,
@@ -104,7 +103,7 @@ fn jagged_shared_border_simplifies_identically() {
     let b = border(200);
     let (left, right) = neighbours(&b);
     let pins = pins_of(&[&left, &right]);
-    let opts = SimplifyOptions::default();
+    let opts = SimplifyOptions::default().with_factor(Some(1.0));
     // Without pins each side keeps its own vertices: the #802 gap.
     assert_ne!(
         kept_on(&run(&left, &opts, None), &b),
@@ -138,7 +137,7 @@ fn hole_filled_by_island_simplifies_identically() {
     island.reverse();
     let island = Polygon::new(LineString::new(island), vec![]);
     let pins = pins_of(&[&donut, &island]);
-    let opts = SimplifyOptions::default();
+    let opts = SimplifyOptions::default().with_factor(Some(1.0));
     let hole = kept_on(&run(&donut, &opts, Some(&pins)), &ring);
     assert_eq!(hole, kept_on(&run(&island, &opts, Some(&pins)), &ring));
     assert!(
@@ -214,7 +213,7 @@ fn invalid_candidate_keeps_the_shared_border() {
         let opts = SimplifyOptions::default().with_cascade(cascade);
         // Without pins the left's candidate goes invalid and is repaired or
         // retried, which is what this test guards against.
-        let tol = world_tolerance(40.0, Crs::Epsg3857, &opts);
+        let tol = world_tolerance(40.0, &opts, true);
         let candidate = rdp_polygon(&left, tol, Some(&pins));
         invalid |= !polygon_is_valid(&candidate);
         assert_eq!(
@@ -259,9 +258,8 @@ fn vertices_only_keeps_an_island_and_its_hole_alike() {
     assert_eq!(&donut.interiors()[0], island.exterior());
 }
 
-/// Without pins the sliver hole above is thinned as before #802: a hole
-/// keeps its source ring only when its thinned diagonal is under `tol`, so
-/// default max-zoom output (`--preset tippecanoe`) stays main's.
+/// Without pins the sliver hole above is thinned: a hole keeps its source ring
+/// only when its thinned diagonal is under `tol`.
 #[test]
 fn vertices_only_without_pins_keeps_the_hole_diagonal_gate() {
     let diagnostics = crate::diagnostics::Diagnostics::default();

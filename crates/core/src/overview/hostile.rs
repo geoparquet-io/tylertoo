@@ -2,10 +2,9 @@
 //! white-box remainder.
 //!
 //! The bulk of the original H4 suite drove the pipeline only through its
-//! public API (`convert_to_overviews`, `export_pmtiles`, `OverviewReader`,
-//! ...) with real parquet I/O, each case run through both the in-memory and
+//! public API (`convert_to_overviews`, `export_pmtiles`, ...) with real parquet I/O, each case run through both the in-memory and
 //! streaming engines. That bulk moved to
-//! `crates/core/tests/overview_hostile.rs` (#457) so it stops running on
+//! `crates/core/tests/core_suite/overview_hostile.rs` (#457) so it stops running on
 //! every `cargo test --lib`. It is still fast, so nextest's `quick` profile
 //! (and therefore `full`, and plain `cargo test`) covers it.
 //!
@@ -244,7 +243,7 @@ fn out_of_range_warning_diagnoses_a_projected_crs_only_when_the_values_are_big()
     let m3857 =
         out_of_range_warning(2, 2, Crs::Epsg3857, 30_000_000.0, &[]).expect("a warning is due");
     assert!(
-        m3857.contains("EPSG:3857 coordinate range (±20037508.34 m)")
+        m3857.contains("EPSG:3857 coordinate range (±20037508.34 m in x, ±44927335.43 m")
             && m3857.contains("metadata says EPSG:3857")
             && !m3857.contains("CRS84"),
         "a 3857 input must not be told its metadata says CRS84: {m3857}"
@@ -274,7 +273,7 @@ fn unprojectable_warning_names_the_mercator_domain_and_offers_no_reprojection() 
     assert!(msg.contains("2 of 8 feature(s) (25.0%)"), "{msg}");
     assert!(
         msg.contains(
-            "valid lon/lat but lie outside the Web Mercator tiling domain \
+            "valid coordinates but lie outside the Web Mercator tiling domain \
                       (|lat| > 85.05°); these features cannot be tiled"
         ),
         "{msg}"
@@ -299,8 +298,8 @@ fn the_all_lost_gate_fires_at_99_percent_not_only_at_100() {
         ..Default::default()
     };
 
-    // 999,988 of 1,000,000 out of range (99.9988%) — a dozen placeholders no
-    // longer buy a "successful" empty archive.
+    // 999,988 of 1,000,000 out of range (99.9988%): a dozen placeholders must
+    // not buy a "successful" empty archive.
     let err = all_lost_error(&lost(999_988, 0), 1_000_000, Crs::Epsg4326)
         .expect("99.9% lost is a failed conversion");
     let msg = err.to_string();

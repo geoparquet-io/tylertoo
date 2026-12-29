@@ -14,6 +14,7 @@ import types
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 
 import tylertoo
@@ -141,14 +142,6 @@ class TestOverviewApi:
         with pytest.raises(TypeError):
             tylertoo.overview()  # type: ignore[call-arg]
 
-    def test_overview_invalid_mode(self):
-        with pytest.raises(tylertoo.ConfigError, match=r"mode.*bogus"):
-            tylertoo.overview(
-                "/nonexistent.parquet",
-                "/tmp/out.parquet",
-                mode="bogus",  # type: ignore[arg-type]
-            )
-
     def test_overview_invalid_sort_direction(self):
         with pytest.raises(ValueError, match="sort_direction"):
             tylertoo.overview(
@@ -208,15 +201,6 @@ class TestOverviewApi:
                 "/tmp/out.parquet",
                 cluster=True,
                 accumulate_attributes={"population": "median"},  # type: ignore[dict-item]
-            )
-
-    def test_overview_cluster_requires_duplicating(self):
-        with pytest.raises(ValueError, match="duplicating"):
-            tylertoo.overview(
-                "/nonexistent.parquet",
-                "/tmp/out.parquet",
-                mode="partitioning",
-                cluster=True,
             )
 
     @needs_buildings
@@ -317,9 +301,9 @@ class TestOverviewIntegration:
         with tempfile.TemporaryDirectory() as tmpdir:
             out, report = self._overview(tmpdir)
 
-            assert report["mode"] == "duplicating"
+            assert "mode" not in report
             assert report["input_features"] > 0
-            assert report["total_rows"] >= report["input_features"]
+            assert report["drawn_features"] >= report["input_features"]
             assert report["duration_secs"] > 0
             # Local inputs carry no remote fetch counters (#210).
             assert report["remote_fetch"] is None
@@ -436,14 +420,6 @@ class TestOverviewIntegration:
                 40075016.685578488 / 512.0 / 2**3
             )
 
-    def test_overview_partitioning_mode(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out, report = self._overview(tmpdir, mode="partitioning", max_zoom=4)
-            assert report["mode"] == "partitioning"
-            # Partitioning: each feature appears exactly once.
-            assert report["total_rows"] == report["input_features"]
-            assert tylertoo.validate(str(out))["valid"] is True
-
     def test_overview_thinning_and_visibility_knobs(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             _, dense = self._overview(
@@ -464,7 +440,7 @@ class TestOverviewIntegration:
                 polygon_thinning=8.0,
                 polygon_visibility=16.0,
             )
-        assert sparse["total_rows"] < dense["total_rows"]
+        assert sparse["drawn_features"] < dense["drawn_features"]
 
     def test_overview_simplify_factor_and_collapse(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -535,7 +511,7 @@ class TestOverviewIntegration:
             _, budget_off = self._overview(tmpdir, max_zoom=4, density_drop=False)
         with tempfile.TemporaryDirectory() as tmpdir:
             _, hard = self._overview(tmpdir, max_zoom=4, drop_rate=4.0, drop_gamma=2.0)
-        assert hard["total_rows"] <= budget_off["total_rows"]
+        assert hard["drawn_features"] <= budget_off["drawn_features"]
 
     def test_overview_cluster_and_accumulate(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -588,19 +564,12 @@ class TestOverviewIntegration:
             _, small = self._overview(tmpdir, max_zoom=4, read_batch_size=512)
         with tempfile.TemporaryDirectory() as tmpdir:
             _, default = self._overview(tmpdir, max_zoom=4)
-        assert small["total_rows"] == default["total_rows"]
+        assert small["drawn_features"] == default["drawn_features"]
 
     def test_overview_writer_options(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             out, _ = self._overview(
                 tmpdir, max_zoom=4, row_group_size=500, full_column_stats=True
-            )
-            assert tylertoo.validate(str(out))["valid"] is True
-
-    def test_overview_cogp_compat(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out, _ = self._overview(
-                tmpdir, mode="partitioning", max_zoom=4, cogp_compat=True
             )
             assert tylertoo.validate(str(out))["valid"] is True
 
@@ -694,7 +663,7 @@ class TestExportPmtilesIntegration:
             assert pm.exists()
             assert pm.stat().st_size > 0
             assert set(report) == set(tylertoo.ExportReport.__annotations__)
-            assert report["mode"] == "duplicating"
+            assert "mode" not in report
             assert report["min_zoom"] == 11
             assert report["max_zoom"] == 14
             assert report["total_tiles"] > 0
@@ -757,9 +726,9 @@ class TestExportPmtilesIntegration:
             pm = Path(tmpdir) / "out.pmtiles"
             report = tylertoo.export_pmtiles(str(ovr), str(pm), feature_id="s2_id")
             assert report["total_tiles"] > 0
-            with pytest.raises(RuntimeError, match='--feature-id column "nope"'):
+            with pytest.raises(ValueError, match='--feature-id column "nope"'):
                 tylertoo.export_pmtiles(str(ovr), str(pm), feature_id="nope")
-            with pytest.raises(RuntimeError, match="cast a string or float id"):
+            with pytest.raises(ValueError, match="cast a string or float id"):
                 tylertoo.export_pmtiles(str(ovr), str(pm), feature_id="bf_source")
 
     def test_export_rejects_non_overview_input(self):
@@ -814,13 +783,57 @@ class TestFeatureOrder:
             with pytest.raises((ValueError, RuntimeError)):
                 tylertoo.export_pmtiles(str(BUILDINGS), str(out), feature_order=":asc")
 
-    @pytest.mark.parametrize("spec", ["input", "level", "level:asc", "level:desc"])
+    @pytest.mark.parametrize("spec", ["input", "s2_id", "s2_id:asc", "s2_id:desc"])
     def test_accepts_the_documented_spellings(self, spec):
         """Every spelling the docstring advertises must run to completion."""
         with tempfile.TemporaryDirectory() as tmpdir:
             out = Path(tmpdir) / "out.pmtiles"
             tylertoo.convert(str(BUILDINGS), str(out), max_zoom=1, feature_order=spec)
             assert out.stat().st_size > 0
+
+
+@needs_buildings
+class TestMistypedExportColumns:
+    """#949: the name is checked against the input, before the convert."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"feature_id": "s2id"},
+            {"string_properties": ["s2id"]},
+            {"feature_order": "s2id"},
+        ],
+    )
+    def test_convert_raises_value_error_and_writes_nothing(self, tmp_path, kwargs):
+        out = tmp_path / "out.pmtiles"
+        overview = tmp_path / "overview.parquet"
+        with pytest.raises(ValueError, match=r'"s2id".*"s2_id"'):
+            tylertoo.convert(
+                str(BUILDINGS),
+                str(out),
+                max_zoom=1,
+                keep_overview=str(overview),
+                **kwargs,
+            )
+        assert not out.exists()
+        assert not overview.exists(), "the convert ran first"
+
+    def test_export_warns_about_an_absent_order_column(self, tmp_path):
+        overview = tmp_path / "overview.parquet"
+        tylertoo.overview(str(BUILDINGS), str(overview), max_zoom=1)
+        with pytest.warns(UserWarning, match='--feature-order names "s2id"'):
+            tylertoo.export_pmtiles(
+                str(overview), str(tmp_path / "out.pmtiles"), feature_order="s2id"
+            )
+
+    def test_an_id_another_option_reads_is_a_config_error(self, tmp_path):
+        with pytest.raises(tylertoo.ConfigError, match="--string-property"):
+            tylertoo.convert(
+                "never-read.parquet",
+                str(tmp_path / "out.pmtiles"),
+                feature_id="s2_id",
+                string_properties=["s2_id"],
+            )
 
 
 OVERTURE_NAMES = FIXTURES_DIR / "properties" / "overture-names.parquet"
@@ -979,16 +992,30 @@ class TestPublicationMetadata:
 
 
 @needs_buildings
-def test_export_pmtiles_coverage_fill_reaches_the_export():
-    """`coverage_fill=True` draws a fill under coarse tiles (#750); off by
-    default, the report counts none."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        ov = Path(tmpdir) / "overview.parquet"
-        tylertoo.overview(str(BUILDINGS), str(ov), min_zoom=0, max_zoom=12)
-        off = tylertoo.export_pmtiles(str(ov), str(Path(tmpdir) / "off.pmtiles"))
-        on = tylertoo.export_pmtiles(
-            str(ov), str(Path(tmpdir) / "on.pmtiles"), coverage_fill=True
-        )
-        assert sum(z["fill_polygons"] for z in off["zooms"]) == 0
-        assert sum(z["fill_polygons"] for z in on["zooms"]) > 0
-        assert on["zooms"][-1]["fill_polygons"] == 0
+@pytest.mark.parametrize(
+    "command", ["convert", "overview", "pyramid", "export_pmtiles"]
+)
+def test_an_overview_of_the_older_format_is_refused_with_what_to_do(tmp_path, command):
+    """#840: such a file repeats each feature once per level."""
+    old = tmp_path / "old.parquet"
+    table = pq.read_table(BUILDINGS)
+    footer = {
+        "version": "0.2.0",
+        "mode": "duplicating",
+        "canonical_level": 0,
+        "levels": [{"row_group_end": 0, "gsd": 1.0, "zoom": 4}],
+    }
+    pq.write_table(
+        table.replace_schema_metadata(
+            {**table.schema.metadata, b"geo:overviews": json.dumps(footer).encode()}
+        ),
+        old,
+    )
+    source: Any = [f"0-4:{old}"] if command == "pyramid" else str(old)
+    out = tmp_path / "out"
+    with pytest.raises(Exception, match=r"0\.2\.0 is older.*convert the source again"):
+        getattr(tylertoo, command)(source, str(out))
+    assert not out.exists()
+    checks = tylertoo.validate(str(old))["checks"]
+    (failed,) = [c["message"] for c in checks if not c["passed"]]
+    assert "convert the source again" in failed

@@ -9,11 +9,11 @@
 //! meaningless for overview *levels*, which have no tile seams, no pixel
 //! extent, and no per-tile context.
 //!
-//! Overview simplification runs RDP **directly on the source-CRS geometry**
+//! Overview simplification runs RDP **directly on the Web Mercator geometry**
 //! with a world-space tolerance derived from the level's GSD (ground sample
 //! distance, meters). This module therefore *extracts and adapts* the
 //! algorithms from `crate::simplify` (the RDP call itself — originally
-//! `geo`'s [`geo::Simplify`], now the output-identical iterative
+//! `geo`'s [`geo::Simplify`], now the iterative
 //! `rdp_coords`, #575 — plus the ring-validity/degenerate guards) but
 //! couples to none of its tile-space entry points.
 //!
@@ -23,21 +23,21 @@
 //! level GSD:
 //!
 //! ```text
-//! tolerance_world = to_world_units(factor * gsd_meters)
+//! tolerance = factor * gsd_meters
 //! ```
 //!
-//! - `gsd_meters` is the level's GSD in meters (spec §5.2 GSD table; always
-//!   meters regardless of file CRS).
-//! - `factor` is a multiplier (default [`DEFAULT_SIMPLIFY_FACTOR`] = `1.0`):
-//!   one GSD is the smallest ground distance independently meaningful at a
+//! - `gsd_meters` is the level's GSD in Web Mercator meters (spec §5.2 GSD
+//!   table), the units of the geometry.
+//! - `factor` is a multiplier (default [`DEFAULT_SIMPLIFY_FACTOR`] = `1.0`
+//!   for lines and other types, [`DEFAULT_POLYGON_SIMPLIFY_FACTOR`] = `0.5`
+//!   for polygons). An explicit factor applies to every type.
+//!   One GSD is the smallest ground distance independently meaningful at a
 //!   level, so sub-GSD vertex wobble is exactly the detail an overview should
 //!   shed. `factor = 1.0` matches that "collapse anything finer than one
 //!   ground sample" intent; callers may set it lower to preserve more detail
 //!   or higher to thin harder.
-//! - CRS conversion (spec Q3, §7.1): for **EPSG:3857** world units are meters
-//!   so the tolerance is used verbatim; for **EPSG:4326** coordinates are
-//!   degrees, so meters are divided by [`METERS_PER_DEGREE`] (`111_320`, the
-//!   equatorial degree length).
+//! - Convert decodes every input to Web Mercator meters (#870), so the
+//!   tolerance is in the geometry's units as it stands.
 //!
 //! # Visibility gate
 //!
@@ -49,8 +49,8 @@
 //!
 //! # Canonical level (identity path)
 //!
-//! The canonical (finest) level reproduces the source geometry
-//! value-for-value (spec §2.4, Q1). Passing `gsd_meters == 0.0` (or any
+//! The canonical (finest) level draws the source geometry: only the grid
+//! moves its coordinates (spec §2.3). Passing `gsd_meters == 0.0` (or any
 //! `factor * gsd_meters <= 0`) yields a **bit-identical** clone via
 //! [`simplify_for_level`] with no simplification, gating, or dropping — an
 //! explicit, tested identity path rather than an emergent one.
@@ -58,21 +58,25 @@
 use std::sync::Arc;
 
 use geo::{
-    Area, BoundingRect, Centroid, Distance, Geometry, LineString, MultiLineString, MultiPolygon,
-    Point, Polygon, Rect,
+    Area, BoundingRect, Centroid, Geometry, LineString, MultiLineString, MultiPolygon, Point,
+    Polygon, Rect,
 };
 
 use super::junction::JunctionNodes;
 use super::level::{zoom_for_gsd, WEBMERC_CIRCUMFERENCE_M};
-pub use super::level::{Crs, METERS_PER_DEGREE};
 use crate::mvt::{DEFAULT_EXTENT, MIN_SURVIVING_SQUARE_SIDE};
 
-/// Default simplification factor: `tolerance = factor * gsd`.
+/// Default simplification factor of lines: `tolerance = factor * gsd`.
 ///
 /// `1.0` means "simplify away detail finer than one ground sample". One GSD is
 /// the smallest ground distance that is independently meaningful at a level
 /// (spec §1.2), so this is the natural default; see the module docs.
 pub const DEFAULT_SIMPLIFY_FACTOR: f64 = 1.0;
+
+/// Default simplification factor of polygons (#964). Lines keep
+/// [`DEFAULT_SIMPLIFY_FACTOR`]: at half of it, dense contours carry so many
+/// more vertices that full tiles lose lines.
+pub const DEFAULT_POLYGON_SIMPLIFY_FACTOR: f64 = 0.5;
 
 /// Minimum number of coordinates for a closed polygon ring to be valid
 /// (3 distinct vertices + the closing vertex). Mirrors
@@ -86,9 +90,10 @@ const MIN_LINESTRING_POINTS: usize = 2;
 /// Disposition of a polygon / multipolygon that collapses below the level
 /// tolerance (visibility gate, exterior collapse, or sub-tolerance area).
 ///
-/// Three dispositions (#279):
-/// - [`Drop`](CollapseMode::Drop) (default): the feature is omitted.
-/// - [`Point`](CollapseMode::Point) (`--collapse`, spec Q4 opt-in): replaced
+/// Collapse modes:
+/// - [`Auto`](CollapseMode::Auto) (default): acts as [`Square`](CollapseMode::Square).
+/// - [`Drop`](CollapseMode::Drop): the feature is omitted.
+/// - [`Point`](CollapseMode::Point) (`--collapse`, spec §7.5): replaced
 ///   by a representative [`Point`]. Changes the geometry type.
 /// - [`Square`](CollapseMode::Square) (`--collapse-square`): replaced by a
 ///   ~1×tolerance placeholder **square** anchored at the representative
@@ -98,9 +103,9 @@ const MIN_LINESTRING_POINTS: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum CollapseMode {
-    /// Omit the collapsed feature (the default before #745).
+    /// Omit the collapsed feature.
     Drop,
-    /// Replace with a representative point (centroid; spec Q4 opt-in).
+    /// Replace with a representative point (centroid; spec §7.5).
     Point,
     /// Replace with an area-dithered ~1×tolerance placeholder square
     /// (tippecanoe tiny-polygon reduction, #279).
@@ -138,14 +143,21 @@ impl CollapseMode {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SimplifyOptions {
-    /// Tolerance multiplier: `tolerance = factor * gsd`. See
-    /// [`DEFAULT_SIMPLIFY_FACTOR`].
+    /// Tolerance multiplier: `tolerance = factor * gsd`, for every geometry
+    /// type. `None` (default) is [`DEFAULT_SIMPLIFY_FACTOR`] for lines and
+    /// [`DEFAULT_POLYGON_SIMPLIFY_FACTOR`] for polygons.
     #[serde(rename = "simplify_factor")]
-    #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().factor, long = "simplify-factor", id = "simplify_factor", help_heading = "Generalization"))]
-    #[cfg_attr(feature = "cli", arg(hide_default_value = true))]
-    #[cfg_attr(feature = "cli", arg(help = "Simplification tolerance in multiples of each level's GSD (default 1.0, duplicating mode only). Lower values keep more vertices", long_help = None))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long = "simplify-factor",
+            id = "simplify_factor",
+            help_heading = "Generalization"
+        )
+    )]
+    #[cfg_attr(feature = "cli", arg(help = format!("Simplification tolerance in multiples of each level's GSD. Lower values keep more vertices. Unset, lines get {DEFAULT_SIMPLIFY_FACTOR} and polygons {DEFAULT_POLYGON_SIMPLIFY_FACTOR}"), long_help = None))]
     #[cfg_attr(feature = "cli", arg(value_name = "SIMPLIFY_FACTOR"))]
-    pub factor: f64,
+    pub factor: Option<f64>,
     /// Disposition of polygons that collapse below the visibility gate
     /// (default [`CollapseMode::Auto`]; see [`CollapseMode`]).
     #[serde(rename = "collapse_mode")]
@@ -164,7 +176,7 @@ pub struct SimplifyOptions {
     ///   for that feature.
     ///
     /// Output-changing: coarse-level geometry differs from the non-cascaded
-    /// pipeline. `false` reproduces the pre-#218 output byte-for-byte.
+    /// pipeline.
     #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().cascade, action = clap::ArgAction::SetFalse, long = "no-cascade", help_heading = "Generalization"))]
     #[cfg_attr(feature = "cli", arg(help = "Simplify each level from the source instead of from the next finer level. Slower, but each level stays within its own tolerance of the source", long_help = None))]
     pub cascade: bool,
@@ -172,7 +184,7 @@ pub struct SimplifyOptions {
     /// dataset's junction vertices and every level cuts each polygon ring at
     /// them, simplifying each stretch between two in one canonical
     /// direction, so a border two polygons share comes out the same in both.
-    /// Only in duplicating mode with a factor above 0. tippecanoe's `-pn`
+    /// Only with a factor above 0. tippecanoe's `-pn`
     /// (`--no-simplification-of-shared-nodes`), also opt-in there.
     #[serde(rename = "no_simplification_of_shared_nodes")]
     #[cfg_attr(
@@ -187,7 +199,7 @@ pub struct SimplifyOptions {
 }
 
 with_setters!(SimplifyOptions {
-    with_factor => factor: f64,
+    with_factor => factor: Option<f64>,
     with_collapse => collapse: CollapseMode,
     with_cascade => cascade: bool,
     with_shared_nodes => shared_nodes: bool,
@@ -196,12 +208,27 @@ with_setters!(SimplifyOptions {
 impl Default for SimplifyOptions {
     fn default() -> Self {
         Self {
-            factor: DEFAULT_SIMPLIFY_FACTOR,
+            factor: None,
             collapse: CollapseMode::Auto,
             cascade: true,
             shared_nodes: false,
         }
     }
+}
+
+impl SimplifyOptions {
+    /// The factor that applies to polygons, or to everything else.
+    pub(crate) fn factor_for(&self, polygonal: bool) -> f64 {
+        self.factor.unwrap_or(if polygonal {
+            DEFAULT_POLYGON_SIMPLIFY_FACTOR
+        } else {
+            DEFAULT_SIMPLIFY_FACTOR
+        })
+    }
+}
+
+fn is_polygonal(geom: &Geometry<f64>) -> bool {
+    matches!(geom, Geometry::Polygon(_) | Geometry::MultiPolygon(_))
 }
 
 /// Result of simplifying one feature's geometry for a level.
@@ -217,26 +244,26 @@ pub enum Simplified {
     Dropped,
 }
 
-/// The world-space RDP tolerance for a level, in the geometry's coordinate
-/// units.
+/// The world-space RDP tolerance for a level, in Web Mercator meters, for
+/// polygons or for everything else.
 ///
 /// Returns `0.0` for the canonical/identity case (`gsd_meters <= 0` or
 /// `factor <= 0`), which callers and [`simplify_for_level`] treat as "no
 /// simplification".
-pub fn world_tolerance(gsd_meters: f64, crs: Crs, opts: &SimplifyOptions) -> f64 {
-    level_tolerance(gsd_meters, crs, opts.factor)
+pub fn world_tolerance(gsd_meters: f64, opts: &SimplifyOptions, polygonal: bool) -> f64 {
+    level_tolerance(gsd_meters, opts.factor_for(polygonal))
 }
 
-/// `factor × gsd`, in the geometry's coordinate units: the one tolerance
+/// `factor × gsd`, in the unit `gsd_meters` is in: the one tolerance
 /// formula behind [`world_tolerance`] and [`placeholder_side`] (#407).
 ///
 /// `0.0` when `factor × gsd_meters <= 0` (the canonical/identity case).
-pub(crate) fn level_tolerance(gsd_meters: f64, crs: Crs, factor: f64) -> f64 {
-    let meters = factor * gsd_meters;
-    if meters <= 0.0 {
+pub(crate) fn level_tolerance(gsd_meters: f64, factor: f64) -> f64 {
+    let tolerance = factor * gsd_meters;
+    if tolerance <= 0.0 {
         return 0.0;
     }
-    crs.meters_to_units(meters)
+    tolerance
 }
 
 /// The Web Mercator zoom the exporter renders a level at: the level's
@@ -263,7 +290,7 @@ pub(crate) fn export_zoom(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// smaller extent draws it under one unit, where the cleaner keeps it with
 /// probability `side²` as it did before the floor.
 pub(crate) fn tile_unit_meters(gsd_meters: f64, zoom: Option<u8>) -> f64 {
-    WEBMERC_CIRCUMFERENCE_M / export_zoom(gsd_meters, zoom).exp2() / f64::from(DEFAULT_EXTENT)
+    WEBMERC_CIRCUMFERENCE_M / libm::exp2(export_zoom(gsd_meters, zoom)) / f64::from(DEFAULT_EXTENT)
 }
 
 /// Side of a level's placeholder square in coordinate units: one GSD (a
@@ -274,10 +301,8 @@ pub(crate) fn tile_unit_meters(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// interchangeable (#407). The floor binds only when a level's GSD is
 /// under one tile unit, as at a large `--gsd-base`.
 ///
-/// `--simplify-factor` does not size it (#745). It used to (`factor ×
-/// gsd`): a quarter-size square at 0.25 stood in for a quarter of the
-/// area, and at 0 there was no square at all, so lowering the factor to
-/// close slivers emptied dense areas at middle zooms.
+/// `--simplify-factor` does not size it (#745). If it did, lowering the factor
+/// would shrink the square and empty dense areas at middle zooms.
 ///
 /// `0.0` only for a non-positive GSD.
 ///
@@ -285,19 +310,19 @@ pub(crate) fn tile_unit_meters(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// `tiny_polygon_size` in tile units (clip.cpp, `reduce_tiny_poly`); ours is
 /// a fixed one GSD with this one-unit floor. Both ignore the simplification
 /// setting.
-pub(crate) fn placeholder_side(gsd_meters: f64, zoom: Option<u8>, crs: Crs) -> f64 {
-    let gsd = level_tolerance(gsd_meters, crs, 1.0);
+pub(crate) fn placeholder_side(gsd_meters: f64, zoom: Option<u8>) -> f64 {
+    let gsd = level_tolerance(gsd_meters, 1.0);
     if gsd <= 0.0 {
         return 0.0;
     }
-    let floor = crs.meters_to_units(MIN_SURVIVING_SQUARE_SIDE * tile_unit_meters(gsd_meters, zoom));
+    let floor = MIN_SURVIVING_SQUARE_SIDE * tile_unit_meters(gsd_meters, zoom);
     gsd.max(floor)
 }
 
 /// Simplify one feature's geometry for a level of the given GSD.
 ///
 /// See the module documentation for the full tolerance / gate / identity
-/// model. Summary of per-kind rules (spec §2.1, §7.5):
+/// model. Summary of per-kind rules (spec §7.5):
 ///
 /// - **Point / MultiPoint**: passed through untouched.
 /// - **LineString**: simplified; dropped if degenerate (`< 2` distinct
@@ -316,22 +341,10 @@ pub(crate) fn placeholder_side(gsd_meters: f64, zoom: Option<u8>, crs: Crs) -> f
 pub fn simplify_for_level(
     geom: &Geometry<f64>,
     gsd_meters: f64,
-    crs: Crs,
     opts: &SimplifyOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Simplified {
-    simplify_for_level_checked(
-        geom,
-        gsd_meters,
-        None,
-        crs,
-        opts,
-        diagnostics,
-        geom,
-        None,
-        None,
-    )
-    .0
+    simplify_for_level_checked(geom, gsd_meters, None, opts, diagnostics, geom, None, None).0
 }
 
 /// Like [`simplify_for_level`], but also reports whether the returned
@@ -343,7 +356,7 @@ pub fn simplify_for_level(
 /// allocation sharing ([`polygon_unchanged`], [`simplify_linestring_checked`]).
 ///
 /// Callers that fold a geometry through several levels (the cascade fold,
-/// [`super::stream::process_batch_cascade`]) use `unchanged == true` to skip
+/// [`CascadeFold`]) use `unchanged == true` to skip
 /// retaining a fresh allocation and instead share (`Arc::clone`) the input
 /// they fed in — for FTW-like small polygons at minimum vertex count,
 /// adjacent ladder levels often produce identical output, so this turns an
@@ -361,23 +374,22 @@ pub(super) fn simplify_for_level_checked(
     geom: &Geometry<f64>,
     gsd_meters: f64,
     zoom: Option<u8>,
-    crs: Crs,
     opts: &SimplifyOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
     source: &Geometry<f64>,
     mut part_sources: Option<&mut Vec<usize>>,
     pins: Option<&JunctionNodes>,
 ) -> (Simplified, bool) {
-    let tol = world_tolerance(gsd_meters, crs, opts);
+    let tol = world_tolerance(gsd_meters, opts, is_polygonal(geom));
     // The placeholder side only matters to the square disposition; skip the
     // zoom arithmetic otherwise.
     let side = if opts.collapse.is_square() {
-        placeholder_side(gsd_meters, zoom, crs)
+        placeholder_side(gsd_meters, zoom)
     } else {
         tol
     };
 
-    // Canonical / identity path (spec §2.4, Q1): a zero tolerance means "this
+    // Canonical / identity path (spec §2.3): a zero tolerance means "this
     // is the canonical level" — return the geometry bit-identical, with no
     // simplification, gating, or dropping.
     if tol <= 0.0 {
@@ -385,7 +397,7 @@ pub(super) fn simplify_for_level_checked(
     }
 
     match geom {
-        // Points carry no reducible vertices and are never gated (spec §2.1).
+        // Points carry no reducible vertices and are never gated.
         Geometry::Point(_) | Geometry::MultiPoint(_) => (Simplified::Keep(geom.clone()), true),
 
         Geometry::LineString(ls) => match simplify_linestring_checked(ls, tol) {
@@ -583,8 +595,7 @@ impl Representation {
 /// which polygonal features are replaced by their representative point
 /// instead of being simplified.
 ///
-/// `#[non_exhaustive]` since #407 added [`zoom`](Self::zoom): build steps
-/// with [`geom`](Self::geom) / [`point`](Self::point) /
+/// Build steps with [`geom`](Self::geom) / [`point`](Self::point) /
 /// [`square`](Self::square) and [`with_zoom`](Self::with_zoom).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -598,6 +609,10 @@ pub struct CascadeStep {
     /// square is floored at (#407); `None` derives the zoom from the GSD the
     /// way the exporter does.
     pub zoom: Option<u8>,
+    /// Remove vertices only ([`simplify_vertices_only`]): set for levels from
+    /// the one thinning counts from down. A point or square band still
+    /// represents polygons its own way.
+    pub(crate) keep_all: bool,
 }
 
 impl CascadeStep {
@@ -607,6 +622,7 @@ impl CascadeStep {
             gsd_meters,
             repr: Representation::Geometry,
             zoom: None,
+            keep_all: false,
         }
     }
 
@@ -616,6 +632,7 @@ impl CascadeStep {
             gsd_meters,
             repr: Representation::Point,
             zoom: None,
+            keep_all: false,
         }
     }
 
@@ -625,6 +642,7 @@ impl CascadeStep {
             gsd_meters,
             repr: Representation::Square,
             zoom: None,
+            keep_all: false,
         }
     }
 
@@ -655,9 +673,7 @@ impl CascadeStep {
 /// `tile-join`. Overview levels are tile-free (a level is a parquet row
 /// band), so a per-tile point is not representable here — we emit one
 /// deterministic per-feature centroid, and the zoom band replaces the
-/// two-archive merge. Planetiler exposes centroid / point-on-surface /
-/// innermost-point per layer; centroid is its cheapest default and matches
-/// our existing collapse flavor.
+/// two-archive merge.
 fn polygonal_representative_point(geom: &Geometry<f64>) -> Option<Simplified> {
     match geom {
         Geometry::Polygon(poly) => Some(collapse_polygon(poly, CollapseMode::Point, 0.0)),
@@ -694,26 +710,20 @@ fn polygonal_representative_point(geom: &Geometry<f64>) -> Option<Simplified> {
 pub fn simplify_step(
     geom: &Geometry<f64>,
     gsd_meters: f64,
-    crs: Crs,
     opts: &SimplifyOptions,
     repr: Representation,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Simplified {
-    simplify_step_at(geom, gsd_meters, None, crs, opts, repr, diagnostics, None)
+    simplify_step_at(geom, gsd_meters, None, opts, repr, diagnostics, None)
 }
 
 /// [`simplify_step`] for a level whose recorded zoom is known: the engines'
 /// entry point, so the placeholder square is floored at the tile unit of
 /// the zoom the level is exported at (#407).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "#802: the junction pins ride with the level parameters"
-)]
 pub(crate) fn simplify_step_at(
     geom: &Geometry<f64>,
     gsd_meters: f64,
     zoom: Option<u8>,
-    crs: Crs,
     opts: &SimplifyOptions,
     repr: Representation,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -723,7 +733,6 @@ pub(crate) fn simplify_step_at(
         geom,
         gsd_meters,
         zoom,
-        crs,
         opts,
         repr,
         diagnostics,
@@ -752,7 +761,6 @@ pub(super) fn simplify_step_checked(
     geom: &Geometry<f64>,
     gsd_meters: f64,
     zoom: Option<u8>,
-    crs: Crs,
     opts: &SimplifyOptions,
     repr: Representation,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -765,7 +773,6 @@ pub(super) fn simplify_step_checked(
             geom,
             gsd_meters,
             zoom,
-            crs,
             opts,
             diagnostics,
             source,
@@ -780,7 +787,6 @@ pub(super) fn simplify_step_checked(
                 geom,
                 gsd_meters,
                 zoom,
-                crs,
                 opts,
                 diagnostics,
                 source,
@@ -800,7 +806,6 @@ pub(super) fn simplify_step_checked(
                 geom,
                 gsd_meters,
                 zoom,
-                crs,
                 &opts,
                 diagnostics,
                 source,
@@ -819,7 +824,7 @@ pub(super) fn simplify_step_checked(
 /// `steps_fine_to_coarse` lists every non-canonical level from the finest
 /// (first) down to the target level (last), each with its GSD and
 /// representation ([`CascadeStep`]). The fold is a pure function of
-/// `(geom, chain, crs, opts)` — independent of engine, batch boundaries, and
+/// `(geom, chain, opts)` — independent of engine, batch boundaries, and
 /// neighboring features — so every conversion path (in-memory, serial
 /// streaming, pipelined) computes identical results for identical inputs.
 ///
@@ -850,25 +855,21 @@ pub(super) fn simplify_step_checked(
 /// An empty chain is the identity (bit-identical clone), matching
 /// [`simplify_for_level`]'s canonical path at zero tolerance.
 ///
-/// The step rules live in `CascadeFold`, which the pipelined engine's
-/// incremental fold (`overview::stream::process_batch_cascade`) drives too;
-/// equivalence is enforced by
-/// `overview::convert::tests::pipelined_matches_serial`.
+/// The step rules live in `CascadeFold`, which pass 2 drives a
+/// step at a time.
 pub fn simplify_cascade(
     geom: &Geometry<f64>,
     steps_fine_to_coarse: &[CascadeStep],
-    crs: Crs,
     opts: &SimplifyOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Simplified {
-    simplify_cascade_pinned(geom, steps_fine_to_coarse, crs, opts, diagnostics, None)
+    simplify_cascade_pinned(geom, steps_fine_to_coarse, opts, diagnostics, None)
 }
 
 /// [`simplify_cascade`] that keeps the dataset's junction pins (#802).
 pub(crate) fn simplify_cascade_pinned(
     geom: &Geometry<f64>,
     steps_fine_to_coarse: &[CascadeStep],
-    crs: Crs,
     opts: &SimplifyOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
     pins: Option<&JunctionNodes>,
@@ -880,7 +881,7 @@ pub(crate) fn simplify_cascade_pinned(
     let mut fold = CascadeFold::new(pins);
     let mut last = FoldStep::Dropped;
     for step in steps_fine_to_coarse {
-        last = fold.step(&canonical, step, crs, opts, diagnostics);
+        last = fold.step(&canonical, step, opts, diagnostics);
     }
     // Release every other handle first, so the common case (the result is a
     // fresh step output, uniquely owned) unwraps without a copy.
@@ -897,9 +898,8 @@ pub(crate) fn simplify_cascade_pinned(
 /// The cascade's per-feature state machine (#218), shared by every fold in
 /// the crate (#541 review): [`simplify_cascade`] (the Serial and in-memory
 /// engines), the pipelined engine's incremental fold, and its #541 prefix
-/// over unmaterialized fine levels. Keeping ONE copy of the step rules is
-/// what keeps those paths byte-identical; they used to be three hand-synced
-/// loops.
+/// over unmaterialized fine levels. Keeping ONE copy of the step rules is what
+/// keeps those paths byte-identical.
 ///
 /// Rules, per [`step`](Self::step):
 /// - a [`Representation::Geometry`] step after a drop stays dropped (dropping
@@ -944,18 +944,12 @@ impl<'p> CascadeFold<'p> {
         }
     }
 
-    /// Whether the working geometry survived the last step.
-    pub(crate) fn is_alive(&self) -> bool {
-        self.alive
-    }
-
     /// Apply one fine→coarse step. `canonical` is both the starting geometry
     /// and the revival source; it must be the same value on every call.
     pub(crate) fn step(
         &mut self,
         canonical: &Arc<Geometry<f64>>,
         step: &CascadeStep,
-        crs: Crs,
         opts: &SimplifyOptions,
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> FoldStep {
@@ -975,11 +969,35 @@ impl<'p> CascadeFold<'p> {
                 self.part_sources = (0..parts.0.len()).collect();
             }
         }
+        let polygonal = is_polygonal(canonical);
+        // Bands represent polygons only: lines keep all in any of them.
+        if step.keep_all && (step.repr == Representation::Geometry || !polygonal) {
+            let tol = world_tolerance(step.gsd_meters, opts, polygonal);
+            // A polygon of a few tile units is drawn from the source: its few
+            // simplified vertices can all round into a line.
+            // shortcut: a hole it fills keeps its simplified border, even
+            // under pins, so a gap under one GSD² can open below the finest
+            // zoom; restore matching rings together if that ever shows.
+            let gsd = level_tolerance(step.gsd_meters, 1.0);
+            if polygonal && canonical.unsigned_area() < gsd * gsd {
+                self.current = Some(Arc::clone(canonical));
+                return FoldStep::Keep {
+                    geom: Arc::clone(canonical),
+                    shared: true,
+                };
+            }
+            let thinned = simplify_vertices_only(base, tol, self.pins, diagnostics);
+            let (geom, shared) = match thinned.filter(|g| g != base.as_ref()) {
+                Some(g) => (Arc::new(g), false),
+                None => (Arc::clone(base), true),
+            };
+            self.current = Some(Arc::clone(&geom));
+            return FoldStep::Keep { geom, shared };
+        }
         let (out, unchanged) = simplify_step_checked(
             base.as_ref(),
             step.gsd_meters,
             step.zoom,
-            crs,
             opts,
             step.repr,
             diagnostics,
@@ -1016,16 +1034,16 @@ impl<'p> CascadeFold<'p> {
 // Internal helpers (world-space, tile-free).
 //
 // These adapt the algorithms from `crate::simplify` — the RDP call itself
-// (`rdp_coords`, output-identical to `geo`'s `Simplify` but iterative,
+// (`rdp_coords`, `geo`'s `Simplify` but for near ties, and iterative,
 // #575), the ring-closure/degenerate guards, and the multi
-// dispatch — but run directly on source-CRS coordinates with a world-space
+// dispatch — but run directly on Web Mercator coordinates with a world-space
 // tolerance instead of transforming into tile-local pixel space.
 // ============================================================================
 
 /// Bounding-box diagonal of a `Rect` in coordinate units.
 #[inline]
 fn rect_diag(r: Rect<f64>) -> f64 {
-    r.width().hypot(r.height())
+    libm::hypot(r.width(), r.height())
 }
 
 /// Minimum retained vertices RDP will not cull below, for an open LineString
@@ -1035,6 +1053,11 @@ const RDP_MIN_LINE: usize = 2;
 /// Minimum retained vertices RDP will not cull below, for a Polygon ring
 /// (`geo`'s `POLYGON_INITIAL_MIN`).
 const RDP_MIN_RING: usize = 4;
+
+/// Distances within one step of `epsilon / 1024` tie. Outlines traced from a
+/// raster are full of equal distances, which the last bit of a projected
+/// coordinate would otherwise order.
+const RDP_TIE_STEPS: f64 = 1024.0;
 
 #[cfg(test)]
 thread_local! {
@@ -1062,13 +1085,13 @@ thread_local! {
 ///
 /// # Output identity
 ///
-/// Bit-for-bit `geo`'s result, deliberately:
+/// `geo`'s result but for ties:
 ///
 /// - the farthest-vertex scan runs over the same half-open interior range and
-///   keeps the LAST maximum (`>=`), seeded at distance `0.0`;
-/// - distances come from **`geo`'s own** point-to-segment
-///   `Euclidean.distance`, so no comparison can land differently through a
-///   re-derived formula;
+///   keeps the LAST maximum (`>=`), seeded at distance `0.0`, but compares
+///   distances in steps of [`RDP_TIE_STEPS`] (#870);
+/// - distances are `geo`'s point-to-segment `Euclidean.distance`
+///   ([`segment_distance`]);
 /// - the `> epsilon` split test is strict, as there;
 /// - `initial_min` reproduces geo's `INITIAL_MIN` floor, including that it is
 ///   threaded through a single running length in depth-first, left-to-right
@@ -1076,20 +1099,18 @@ thread_local! {
 ///   which makes the pop order a pre-order DFS and visits leaves left to
 ///   right, exactly as the recursion did.
 ///
-/// A differential test (`rdp_matches_geo_*`) pins all of this against
-/// `geo::Simplify` over random and adversarial shapes.
+/// A differential test (`rdp_matches_the_recursion_*`) pins all of this against
+/// `geo`'s recursion over random and adversarial shapes.
 //
 // DIVERGENCE FROM TIPPECANOE: tippecanoe's `douglas_peucker` (clip.cpp) is
 // itself iterative (an explicit `std::stack`), so running on the heap
-// matches it. Its split rules differ, and this keeps `geo`'s because it must
-// reproduce the pre-#575 output byte for byte. Tippecanoe measures distance
+// matches it. Its split rules differ, and this keeps `geo`'s. Tippecanoe measures distance
 // on integer tile coordinates rounded to 1/16 (`distance_from_line`), breaks
 // distance ties toward the lexicographically smallest vertex, scanning from
 // the smaller endpoint so the result does not depend on winding, and keeps a
 // minimum through its `retain` count rather than `geo`'s `INITIAL_MIN` floor.
 // We keep the last maximum in index order and the `INITIAL_MIN` floor. Both
-// use a strict `> epsilon` split test. Recorded in context/ARCHITECTURE.md
-// (Known Divergences, Simplification row).
+// use a strict `> epsilon` split test.
 fn rdp_coords(
     coords: &[geo::Coord<f64>],
     epsilon: f64,
@@ -1106,6 +1127,7 @@ fn rdp_coords(
         let (visits, pushes) = work.get();
         work.set((visits, pushes + 1));
     });
+    let steps = RDP_TIE_STEPS / epsilon;
     let mut keep = vec![true; coords.len()];
     let mut retained = coords.len();
     let mut stack: Vec<(usize, usize)> = vec![(0, coords.len() - 1)];
@@ -1118,16 +1140,19 @@ fn rdp_coords(
             let (visits, pushes) = work.get();
             work.set((visits + (b - a - 1) as u64, pushes));
         });
-        let chord = geo::Line::new(coords[a], coords[b]);
-        // Seeded exactly as geo's fold: index `a` ("local 0"), distance 0.
+        let distance = segment_distance(coords[a], coords[b]);
+        // Seeded as geo's fold: index `a` ("local 0"), distance 0.
         let mut farthest = a;
         let mut farthest_dist = 0.0_f64;
+        let mut farthest_step = 0_i64;
         // `take(b).skip(a + 1)`: geo's own interior range, ascending.
         for (i, c) in coords.iter().enumerate().take(b).skip(a + 1) {
-            let d = geo::Euclidean.distance(*c, &chord);
-            if d >= farthest_dist {
+            let d = distance(*c);
+            let step = (d * steps) as i64;
+            if step >= farthest_step {
                 farthest = i;
-                farthest_dist = d;
+                farthest_dist = farthest_dist.max(d);
+                farthest_step = step;
             }
         }
         debug_assert_ne!(farthest, a, "an interior vertex is always the farthest");
@@ -1168,6 +1193,37 @@ fn rdp_coords(
             .map(|(c, _)| *c),
     );
     out
+}
+
+/// `geo`'s `Euclidean.distance` from a point to the segment `start`-`end`, the
+/// same operations in the same order, but for a square root in place of
+/// `hypot`, whose last bit depends on the platform. PERF: the segment's
+/// length is taken once and not for every point.
+fn segment_distance(
+    start: geo::Coord<f64>,
+    end: geo::Coord<f64>,
+) -> impl Fn(geo::Coord<f64>) -> f64 {
+    let (dx, dy) = (end.x - start.x, end.y - start.y);
+    let d_squared = dx * dx + dy * dy;
+    let length = d_squared.sqrt();
+    let to = |p: geo::Coord<f64>, q: geo::Coord<f64>| {
+        let (dx, dy) = (q.x - p.x, q.y - p.y);
+        (dx * dx + dy * dy).sqrt()
+    };
+    move |p| {
+        if start == end {
+            return to(p, start);
+        }
+        let r = ((p.x - start.x) * dx + (p.y - start.y) * dy) / d_squared;
+        if r <= 0.0 {
+            return to(p, start);
+        }
+        if r >= 1.0 {
+            return to(p, end);
+        }
+        let s = ((start.y - p.y) * dx - (start.x - p.x) * dy) / d_squared;
+        s.abs() * length
+    }
 }
 
 /// [`rdp_coords`] over a LineString — the drop-in for `geo`'s
@@ -1303,16 +1359,11 @@ const INVALID_RETRY_HALVINGS: u32 = 3;
 ///
 /// # Why (issue #242)
 ///
-/// `geo::algorithm::validation`'s per-ring simplicity test is **O(V²)** in
-/// ring vertex count. A fine-GSD cascade step over a continental admin
-/// polygon hands it a candidate with hundreds of thousands of vertices —
-/// gdb sampling showed a single rayon worker pinned inside
-/// `linestring_has_self_intersection` for the entire "convert wall" (~450 s
-/// per level per feature at 300 K vertices, × every fine level), which is
-/// exactly the export-side pathology capped in `clip.rs`
-/// (`MAX_SELF_INTERSECT_VERTS`, issue #237).
+/// `geo::algorithm::validation`'s per-ring simplicity test is **O(V²)** in ring
+/// vertex count, and a fine-GSD cascade step over a continental admin polygon
+/// hands it a candidate with hundreds of thousands of vertices.
 ///
-/// [`polygon_is_valid`] no longer pays O(V²) on ordinary rings, but the cap
+/// [`polygon_is_valid`] does not pay O(V²) on ordinary rings, but the cap
 /// stays: lifting it would change which candidates are kept, so the output.
 ///
 /// # Why assuming valid is the right default above the cap
@@ -1322,13 +1373,11 @@ const INVALID_RETRY_HALVINGS: u32 = 3;
 /// we already assume valid — the *least* likely candidate to have acquired a
 /// crossing. The expensive-to-check case and the low-risk case coincide.
 /// A giant candidate that *did* acquire a crossing is stored in the level
-/// as is, which the overviews spec explicitly permits (geometry validity is
-/// not a conformance requirement, `OVERVIEWS_SPEC` § "validity") and matches
+/// as is, which the overviews spec explicitly permits and matches
 /// tippecanoe, which never validates simplification output. It does not
 /// reach a tile invalid: every polygon is checked and repaired again in
 /// tile space after quantization (`mvt::tile_polygon`, #748), so this check
-/// is only a fast path that picks a tolerance needing no repair. Everything
-/// at or below the cap is validated exactly as before.
+/// is only a fast path that picks a tolerance needing no repair.
 const MAX_VALIDATION_VERTS: usize = 2_048;
 
 /// Total vertices across the polygon's exterior and interior rings.
@@ -1376,7 +1425,7 @@ fn count_validity_work(relate: bool) {
 /// `p.is_valid()` (geo 0.33 `Validation for Polygon`), verdict for verdict.
 ///
 /// geo runs its exact segment predicate on every ordered pair of edges in a
-/// ring (O(V²), 22% of convert cycles on FTW Mato Grosso) and a `relate` for
+/// ring (O(V²)) and a `relate` for
 /// each hole against the exterior and against every other hole. Here only
 /// edge pairs whose bounding boxes overlap reach the same predicate, and
 /// `relate` runs only for a hole whose boundary touches the other ring's (see
@@ -1411,6 +1460,125 @@ pub fn polygon_is_valid(p: &Polygon<f64>) -> bool {
     holes_valid(p)
 }
 
+/// How two rings with area that passed the ring checks lie, for
+/// [`holes_valid`].
+#[derive(Clone, Copy, PartialEq)]
+enum Meet {
+    /// No edge meets one of the other ring.
+    Apart,
+    /// They touch at points, each as a hole may.
+    Touch,
+    /// They cross, share a length, or touch from the wrong side.
+    Invalid,
+    /// They touch where a ring repeats a vertex.
+    Unknown,
+}
+
+/// A ring's neighbours of `p`, a point on its edge `k`: the edge's own ends
+/// when `p` is inside it. `None` where a vertex repeats.
+fn around(ring: &[geo::Coord<f64>], k: usize, p: geo::Coord<f64>) -> Option<[geo::Coord<f64>; 2]> {
+    let n = ring.len() - 1;
+    let [prev, next] = if p == ring[k] {
+        [ring[(k + n - 1) % n], ring[k + 1]]
+    } else if p == ring[k + 1] {
+        [ring[k], ring[(k + 2) % n]]
+    } else {
+        [ring[k], ring[k + 1]]
+    };
+    (prev != p && next != p).then_some([prev, next])
+}
+
+/// Whether a ring's inside at `p`, between its neighbours `prev` and `next`
+/// there, holds the direction to `d`, which is along neither. Exact.
+fn inside_at(
+    ccw: bool,
+    [prev, next]: [geo::Coord<f64>; 2],
+    p: geo::Coord<f64>,
+    d: geo::Coord<f64>,
+) -> bool {
+    use geo::kernels::{Kernel, Orientation, RobustKernel};
+    let (prev, next) = if ccw { (prev, next) } else { (next, prev) };
+    let left = |a, b, c| RobustKernel::orient2d(a, b, c) == Orientation::CounterClockwise;
+    let (first, second) = (left(prev, p, d), left(p, next, d));
+    if left(prev, p, next) {
+        first && second
+    } else {
+        first || second
+    }
+}
+
+/// How the hole `b`, whose box is `b_box`, lies to `a`: the exterior if
+/// `within`, else another hole. `b_box` limits the edges of `a` paired.
+///
+/// Two simple rings that share no length and cross at no point, neither
+/// between vertices nor at one, lie on one side of each other. Where they
+/// touch, the neighbours of the touching point say which.
+fn meet(a: &LineString<f64>, b: &LineString<f64>, b_box: geo::Rect<f64>, within: bool) -> Meet {
+    use geo::Intersects;
+    let mut lines: Vec<(usize, geo::Line<f64>)> = a
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.bounding_rect().intersects(&b_box))
+        .collect();
+    let from_a = lines.len();
+    if from_a == 0 {
+        return Meet::Apart;
+    }
+    lines.extend(b.lines().enumerate());
+    let boxes: Vec<_> = lines
+        .iter()
+        .map(|(_, l)| {
+            let r = l.bounding_rect();
+            (r.min().x, r.min().y, r.max().x, r.max().y)
+        })
+        .collect();
+    let mut found = Meet::Apart;
+    let mut ccw: Option<[bool; 2]> = None;
+    let invalid = crate::box_pairs::any_box_pair(&boxes, |i, j| {
+        if (i < from_a) == (j < from_a) {
+            return false;
+        }
+        let ((ka, l), (kb, m)) = (lines[i.min(j)], lines[i.max(j)]);
+        count_validity_work(false);
+        if !l.intersects(&m) {
+            return false;
+        }
+        let ends = [(l.start, &m), (l.end, &m), (m.start, &l), (m.end, &l)];
+        let mut at = ends
+            .into_iter()
+            .filter_map(|(p, other)| other.intersects(&p).then_some(p));
+        // No end on the other edge: they cross.
+        let Some(p) = at.next() else {
+            return true;
+        };
+        if at.any(|q| q != p) {
+            return true;
+        }
+        let (Some(near_a), Some(near_b)) = (around(&a.0, ka, p), around(&b.0, kb, p)) else {
+            found = Meet::Unknown;
+            return false;
+        };
+        if found == Meet::Apart {
+            found = Meet::Touch;
+        }
+        let [a_ccw, b_ccw] = *ccw.get_or_insert_with(|| {
+            use geo::winding_order::{Winding, WindingOrder};
+            [a, b].map(|r| r.winding_order() == Some(WindingOrder::CounterClockwise))
+        });
+        let in_a = near_b.map(|d| inside_at(a_ccw, near_a, p, d));
+        if within {
+            in_a != [true, true]
+        } else {
+            in_a != [false, false] || near_a.iter().any(|&d| inside_at(b_ccw, near_b, p, d))
+        }
+    });
+    if invalid {
+        Meet::Invalid
+    } else {
+        found
+    }
+}
+
 /// geo 0.33's hole checks for a polygon whose rings passed: each hole lies
 /// inside the exterior touching it at points only, and no two holes overlap
 /// in an area or touch along a line.
@@ -1419,8 +1587,9 @@ pub fn polygon_is_valid(p: &Polygon<f64>) -> bool {
 /// edges meets, by the exact predicate), the `relate` matrix is decided by
 /// whether one ring's vertex lies inside the other: a hole inside the
 /// exterior is contained with no shared boundary, and two holes neither of
-/// which holds the other's vertex are disjoint. Every other case runs geo's
-/// `relate` exactly as geo does.
+/// which holds the other's vertex are disjoint. Rings that cross, share a
+/// length or touch at points are decided by [`meet`]. Every other case runs
+/// geo's `relate` exactly as geo does.
 fn holes_valid(p: &Polygon<f64>) -> bool {
     use geo::coordinate_position::{coord_pos_relative_to_ring, CoordPos};
     use geo::dimensions::Dimensions;
@@ -1429,39 +1598,14 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
     if p.interiors().iter().all(|r| r.0.is_empty()) {
         return true;
     }
-    // Whether some edge of `a` meets some edge of `b` (whose box is `b_box`):
-    // the edges of `a` that reach `b_box`, then all of `b`'s, paired across
-    // the two rings by the crate's one box-pair sweep.
-    let touch = |a: &LineString<f64>, b: &LineString<f64>, b_box: Rect<f64>| {
-        let mut lines: Vec<geo::Line<f64>> = a
-            .lines()
-            .filter(|l| l.bounding_rect().intersects(&b_box))
-            .collect();
-        let from_a = lines.len();
-        if from_a == 0 {
-            return false;
-        }
-        lines.extend(b.lines());
-        let boxes: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                let r = l.bounding_rect();
-                (r.min().x, r.min().y, r.max().x, r.max().y)
-            })
-            .collect();
-        crate::box_pairs::any_box_pair(&boxes, |i, j| {
-            (i < from_a) != (j < from_a) && {
-                let (l, m) = if i < from_a { (i, j) } else { (j, i) };
-                count_validity_work(false);
-                lines[l].intersects(&lines[m])
-            }
-        })
-    };
     // Some vertex off the line through the first two: the ring has area.
     let has_area = |r: &LineString<f64>| {
         let c = &r.0;
-        c.iter()
-            .any(|&q| RobustKernel::orient2d(c[0], c[1], q) != Orientation::Collinear)
+        let next = c.iter().find(|&&q| q != c[0]);
+        next.is_some_and(|&next| {
+            c.iter()
+                .any(|&q| RobustKernel::orient2d(c[0], next, q) != Orientation::Collinear)
+        })
     };
     let boxes: Vec<Option<Rect<f64>>> = p.interiors().iter().map(|r| r.bounding_rect()).collect();
     let exterior = Polygon::new(p.exterior().clone(), vec![]);
@@ -1473,11 +1617,19 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
             continue;
         };
         let hole_area = has_area(hole);
-        if exterior_area && hole_area && !touch(p.exterior(), hole, hole_box) {
+        let met = if exterior_area && hole_area {
+            meet(p.exterior(), hole, hole_box, true)
+        } else {
+            Meet::Unknown
+        };
+        if met == Meet::Invalid {
+            return false;
+        }
+        if met == Meet::Apart {
             if coord_pos_relative_to_ring(hole.0[0], p.exterior()) != CoordPos::Inside {
                 return false;
             }
-        } else {
+        } else if met == Meet::Unknown {
             count_validity_work(true);
             let prepared =
                 prepared_exterior.get_or_insert_with(|| PreparedGeometry::from(&exterior));
@@ -1495,14 +1647,28 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
             let Some(other_box) = *other_box else {
                 continue;
             };
-            if !hole_box.intersects(&other_box)
-                || (hole_area
-                    && has_area(other)
-                    && !touch(hole, other, other_box)
-                    && coord_pos_relative_to_ring(hole.0[0], other) == CoordPos::Outside
-                    && coord_pos_relative_to_ring(other.0[0], hole) == CoordPos::Outside)
-            {
+            if !hole_box.intersects(&other_box) {
                 continue;
+            }
+            let met = if hole_area && has_area(other) {
+                meet(hole, other, other_box, false)
+            } else {
+                Meet::Unknown
+            };
+            if met == Meet::Invalid {
+                return false;
+            }
+            if met == Meet::Touch {
+                continue;
+            }
+            if met == Meet::Apart {
+                // Apart, or one inside the other.
+                if coord_pos_relative_to_ring(hole.0[0], other) == CoordPos::Outside
+                    && coord_pos_relative_to_ring(other.0[0], hole) == CoordPos::Outside
+                {
+                    continue;
+                }
+                return false;
             }
             count_validity_work(true);
             let other = Polygon::new(other.clone(), vec![]);
@@ -1545,7 +1711,7 @@ fn polygon_unchanged(candidate: &Polygon<f64>, original: &Polygon<f64>) -> bool 
 /// - If the exterior collapses (too few points or sub-tolerance area) ⇒
 ///   collapse.
 /// - If RDP introduces an invalid (self-intersecting) polygon:
-///   - `repair` **off** (pre-#218 behavior): retry with a progressively
+///   - `repair` **off**: retry with a progressively
 ///     halved epsilon ([`INVALID_RETRY_HALVINGS`] retries): a smaller
 ///     tolerance keeps more vertices and usually restores validity while
 ///     still shedding sub-tolerance detail. Only when every retry fails is
@@ -1555,16 +1721,12 @@ fn polygon_unchanged(candidate: &Polygon<f64>, original: &Polygon<f64>) -> bool 
 ///     self-crossings are resolved into their valid even-odd interpretation
 ///     ([`repair_polygon_ioverlay`]), with repaired parts re-gated. A
 ///     full-resolution fallback here would poison every coarser cascade step
-///     for the feature, and the epsilon retries were the profiled waste
-///     (4× RDP + `is_valid` on near-full-resolution rings).
+///     for the feature.
 ///
-/// Validation-cost notes (H3(c) profile, lever 3): the candidate skips
-/// `is_valid()` entirely when RDP removed no vertices (identical to the
-/// assumed-valid input), and the original is **never** re-validated — the old
-/// code ran a full-resolution `is_valid()` on the fallback path, which was
-/// ~96% of coarse-level simplification cost. A consequence: an *invalid
-/// source* polygon whose candidates all fail validation is now kept verbatim
-/// (like the canonical level does) instead of being collapsed/dropped.
+/// The candidate skips `is_valid()` entirely when RDP removed no vertices
+/// (identical to the assumed-valid input), and the original is **never**
+/// re-validated. A consequence: an *invalid source* polygon whose candidates
+/// all fail validation is kept verbatim (like the canonical level does).
 ///
 /// Only [`simplify_polygon_impl_checked`] is used outside tests now (#499);
 /// this thin wrapper is kept for the tests below that don't care about the
@@ -1594,8 +1756,7 @@ fn simplify_polygon_impl(
 /// RDP-removed-nothing candidate ([`polygon_unchanged`]) and the
 /// full-resolution fallback (both literally the same rings as `poly`);
 /// `false` for every collapse, repair, or vertex-removing candidate. Feeds
-/// the cascade fold's Arc-sharing decision in
-/// [`super::stream::process_batch_cascade`].
+/// the cascade fold's Arc-sharing decision ([`CascadeFold`]).
 ///
 /// `side` is the placeholder side a collapse under
 /// [`CollapseMode::Square`] emits ([`placeholder_side`]); the RDP epsilon and
@@ -1697,6 +1858,34 @@ fn simplify_polygon_impl_checked(
     (Simplified::Keep(Geometry::Polygon(poly.clone())), true)
 }
 
+/// Remove vertices and nothing else, part by part and ring by ring: a part or
+/// ring under `tol` keeps its own geometry, since it can still span tile
+/// units. `None` when there is nothing to simplify: a zero tolerance, points,
+/// or a collection, which keeps its members.
+pub(crate) fn simplify_vertices_only(
+    geom: &Geometry<f64>,
+    tol: f64,
+    pins: Option<&JunctionNodes>,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Option<Geometry<f64>> {
+    if tol <= 0.0 {
+        return None;
+    }
+    let line = |ls| simplify_line_vertices_only(ls, tol);
+    let polygon = |p| simplify_polygon_vertices_only(p, tol, pins, diagnostics);
+    match geom {
+        Geometry::LineString(ls) => Some(Geometry::LineString(line(ls))),
+        Geometry::MultiLineString(m) => Some(Geometry::MultiLineString(MultiLineString::new(
+            m.0.iter().map(line).collect(),
+        ))),
+        Geometry::Polygon(p) => Some(Geometry::Polygon(polygon(p))),
+        Geometry::MultiPolygon(m) => Some(Geometry::MultiPolygon(MultiPolygon::new(
+            m.0.iter().map(polygon).collect(),
+        ))),
+        _ => None,
+    }
+}
+
 /// The finest level's line simplification (#814): RDP, keeping the original
 /// line where [`simplify_for_level`] would drop it as under the tolerance or
 /// degenerate.
@@ -1793,11 +1982,12 @@ fn polygon_anchor(poly: &Polygon<f64>) -> Option<Point<f64>> {
 }
 
 /// Deterministic per-feature dither value, uniform in `[0, 1)`, keyed on the
-/// anchor point's coordinate bit patterns (splitmix64 finalizer).
+/// world cell of the anchor, in meters (splitmix64 finalizer): hashing the
+/// coordinate's bits would re-roll on a flipped last bit.
 ///
 /// # Why a per-feature hash instead of tippecanoe's accumulator
 ///
-/// (Since #384 the write-time dither below is only half the story: polygons
+/// (The write-time dither below is only half the story: polygons
 /// a level does not carry at all go through a deterministic per-patch
 /// accumulator in `overview::accumulate`, run once on the pass-1 feature
 /// table. The dither remains for members that collapse under the tolerance
@@ -1824,7 +2014,8 @@ fn polygon_anchor(poly: &Polygon<f64>) -> Option<Point<f64>> {
 /// so `u` stays fixed while `a/T` shrinks 4× per zoom — survival is
 /// monotone fine→coarse, matching the cascade's drop monotonicity.
 pub(super) fn dither_u01(x: f64, y: f64) -> f64 {
-    let mut z = x.to_bits() ^ y.to_bits().rotate_left(32);
+    let at = crate::world::from_metres(x, y);
+    let mut z = (at.x.floor() as i64 ^ (at.y.floor() as i64).rotate_left(32)) as u64;
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -1897,7 +2088,6 @@ pub(super) fn carrier_square(
     geom: &Geometry<f64>,
     gsd_meters: f64,
     zoom: Option<u8>,
-    crs: Crs,
 ) -> Option<Geometry<f64>> {
     let anchor = match geom {
         Geometry::Polygon(p) => polygon_anchor(p),
@@ -1910,12 +2100,12 @@ pub(super) fn carrier_square(
     }?;
     Some(Geometry::Polygon(placeholder_square(
         anchor,
-        placeholder_side(gsd_meters, zoom, crs),
+        placeholder_side(gsd_meters, zoom),
     )))
 }
 
 /// Resolve a collapsed polygon per the [`CollapseMode`] (#279): drop by
-/// default, a representative [`Point`] at the polygon centroid (spec Q4,
+/// default, a representative [`Point`] at the polygon centroid (spec §7.5,
 /// `--collapse`), or an area-dithered placeholder square
 /// (`--collapse-square`, [`squarify_polygon`] with the placeholder `side`).
 fn collapse_polygon(poly: &Polygon<f64>, mode: CollapseMode, side: f64) -> Simplified {
@@ -1989,6 +2179,42 @@ mod tests {
         );
     }
 
+    /// A keep-all step draws a polygon of a few tile units from its source:
+    /// its few simplified vertices can round to nothing in the tile.
+    #[test]
+    fn keep_all_draws_tiny_polygons_from_the_source() {
+        let zigzag = |size: f64| {
+            let edge = (0..=20).map(|k| {
+                let k = f64::from(k);
+                (k * size / 20.0, (k % 2.0) * size / 100.0)
+            });
+            Arc::new(Geometry::Polygon(Polygon::new(
+                edge.chain([(size, size), (0.0, size), (0.0, 0.0)])
+                    .collect(),
+                vec![],
+            )))
+        };
+        let step = |gsd_meters| CascadeStep {
+            keep_all: true,
+            ..CascadeStep::geom(gsd_meters)
+        };
+        let run = |source: &Arc<Geometry<f64>>| {
+            let mut fold = CascadeFold::new(None);
+            let diagnostics = crate::diagnostics::Diagnostics::default();
+            let opts = SimplifyOptions::default();
+            [5.0, 10.0].map(
+                |gsd| match fold.step(source, &step(gsd), &opts, &diagnostics) {
+                    FoldStep::Keep { geom, .. } => geom,
+                    FoldStep::Dropped => panic!("dropped at {gsd}"),
+                },
+            )
+        };
+        let tiny = zigzag(9.0);
+        let [fine, coarse] = run(&tiny);
+        assert_ne!(fine, tiny, "above one GSD squared: simplified");
+        assert_eq!(coarse, tiny, "under it: the source, not the finer level");
+    }
+
     // ---- helpers -----------------------------------------------------------
 
     /// A long, gently wiggling line in a projected (meter-like) frame.
@@ -2038,29 +2264,64 @@ mod tests {
         )
     }
 
-    // ---- tolerance / CRS conversion ---------------------------------------
-
+    /// #964: without a factor, polygons keep detail down to half a GSD, while
+    /// lines keep today's one: at half, dense contours fill up their tiles.
     #[test]
-    fn test_tolerance_crs_conversion() {
-        let opts = SimplifyOptions::default();
-        // 3857: meters verbatim.
-        assert_eq!(world_tolerance(1000.0, Crs::Epsg3857, &opts), 1000.0);
-        // 4326: meters / 111320.
-        let deg = world_tolerance(1000.0, Crs::Epsg4326, &opts);
-        assert!((deg - 1000.0 / METERS_PER_DEGREE).abs() < 1e-12);
-        // The two differ by the degree factor.
-        assert!(deg < 1.0 && deg > 0.0);
+    fn the_default_factor_halves_the_tolerance_for_polygons_only() {
+        use geo::CoordsIter;
+        let keeps_bump = |polygonal, opts: &SimplifyOptions| {
+            // One bump, 700 m off a 100 km edge, at a 1000 m GSD.
+            let mut path = vec![(0.0, 0.0), (50_000.0, 700.0), (100_000.0, 0.0)];
+            let geom: Geometry<f64> = if polygonal {
+                path.extend([(100_000.0, 90_000.0), (0.0, 90_000.0), (0.0, 0.0)]);
+                Polygon::new(path.into(), vec![]).into()
+            } else {
+                LineString::from(path).into()
+            };
+            let before = geom.coords_count();
+            let diagnostics = crate::diagnostics::Diagnostics::silent();
+            let out = simplify_for_level(&geom, 1000.0, opts, &diagnostics);
+            let Simplified::Keep(out) = out else {
+                panic!("kept")
+            };
+            let mut fold = CascadeFold::new(None);
+            let step = CascadeStep {
+                gsd_meters: 1000.0,
+                zoom: None,
+                repr: Representation::Geometry,
+                keep_all: true,
+            };
+            let step = fold.step(&Arc::new(geom), &step, opts, &diagnostics);
+            let FoldStep::Keep { geom: thinned, .. } = step else {
+                panic!("kept")
+            };
+            assert_eq!(out.coords_count(), thinned.coords_count(), "both paths");
+            out.coords_count() == before
+        };
+        let defaults = SimplifyOptions::default();
+        assert!(keeps_bump(true, &defaults), "a polygon keeps the bump");
+        assert!(!keeps_bump(false, &defaults), "a line drops it");
+        let one = defaults.with_factor(Some(1.0));
+        assert!(
+            !keeps_bump(true, &one),
+            "an explicit factor is every type's"
+        );
+        let half = defaults.with_factor(Some(0.5));
+        assert!(
+            keeps_bump(false, &half),
+            "an explicit factor is every type's"
+        );
     }
 
     #[test]
     fn test_tolerance_zero_is_canonical() {
         let opts = SimplifyOptions::default();
-        assert_eq!(world_tolerance(0.0, Crs::Epsg3857, &opts), 0.0);
+        assert_eq!(world_tolerance(0.0, &opts, false), 0.0);
         let zero_factor = SimplifyOptions {
-            factor: 0.0,
+            factor: Some(0.0),
             ..opts
         };
-        assert_eq!(world_tolerance(500.0, Crs::Epsg3857, &zero_factor), 0.0);
+        assert_eq!(world_tolerance(500.0, &zero_factor, false), 0.0);
     }
 
     // ---- #407: placeholder side floored at one tile unit -------------------
@@ -2081,6 +2342,15 @@ mod tests {
         assert_eq!(export_zoom(1e9, None), 0.0, "floored at z0");
     }
 
+    /// The dither reads the anchor's world cell, not its bits (#870).
+    #[test]
+    fn a_last_bit_does_not_reroll_the_dither() {
+        let (x, y) = (3_211_987.123, 5_912_345.678);
+        let u = dither_u01(x, y);
+        assert_eq!(dither_u01(x.next_up(), y.next_down()), u);
+        assert_ne!(dither_u01(x, y + 1.0), u);
+    }
+
     /// The `--collapse-square` dither emits one-GSD squares whatever the
     /// factor (#745): at factor 0.1 on a z5 level (GSD 1000 m) a collapsing
     /// 50 m field survives as a 1000 m square with probability
@@ -2089,7 +2359,7 @@ mod tests {
     #[test]
     fn square_dither_uses_the_one_gsd_side() {
         let opts = SimplifyOptions {
-            factor: 0.1,
+            factor: Some(0.1),
             collapse: CollapseMode::Square,
             ..SimplifyOptions::default()
         };
@@ -2102,7 +2372,6 @@ mod tests {
                 &poly,
                 1000.0,
                 None,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Geometry,
                 &crate::diagnostics::Diagnostics::default(),
@@ -2127,13 +2396,12 @@ mod tests {
         // The same GSD recorded at z2 (a `--gsd-base` near 10,000): one unit
         // there is ~2,446 m, wider than the GSD, so that is the side.
         let poly = Geometry::Polygon(square(0.0, 0.0, 25.0));
-        let side = placeholder_side(1000.0, Some(2), Crs::Epsg3857);
+        let side = placeholder_side(1000.0, Some(2));
         assert!((side - WEBMERC_CIRCUMFERENCE_M / 4.0 / 4096.0).abs() < 1e-9);
         if let Simplified::Keep(g) = simplify_step_at(
             &poly,
             1000.0,
             Some(2),
-            Crs::Epsg3857,
             &opts,
             Representation::Geometry,
             &crate::diagnostics::Diagnostics::default(),
@@ -2156,7 +2424,6 @@ mod tests {
                 line_len(&simplify_for_level(
                     &line,
                     *g,
-                    Crs::Epsg3857,
                     &opts,
                     &crate::diagnostics::Diagnostics::default(),
                 ))
@@ -2176,51 +2443,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_4326_and_3857_scale_comparably() {
-        // Same geometric shape expressed at equator: a 3857 line in meters and
-        // a 4326 line in the equivalent degrees should simplify to the same
-        // vertex count for the same GSD, because tolerance is CRS-converted.
-        let n = 120;
-        let wobble_m = 40.0;
-        let line_m = Geometry::LineString(LineString::new(
-            (0..n)
-                .map(|i| Coord {
-                    x: i as f64 * 200.0,
-                    y: (i as f64 * 0.6).sin() * wobble_m,
-                })
-                .collect(),
-        ));
-        let line_deg = Geometry::LineString(LineString::new(
-            (0..n)
-                .map(|i| Coord {
-                    x: i as f64 * 200.0 / METERS_PER_DEGREE,
-                    y: (i as f64 * 0.6).sin() * wobble_m / METERS_PER_DEGREE,
-                })
-                .collect(),
-        ));
-        let opts = SimplifyOptions::default();
-        let gsd = 100.0;
-        let c_m = line_len(&simplify_for_level(
-            &line_m,
-            gsd,
-            Crs::Epsg3857,
-            &opts,
-            &crate::diagnostics::Diagnostics::default(),
-        ));
-        let c_deg = line_len(&simplify_for_level(
-            &line_deg,
-            gsd,
-            Crs::Epsg4326,
-            &opts,
-            &crate::diagnostics::Diagnostics::default(),
-        ));
-        assert_eq!(
-            c_m, c_deg,
-            "CRS-converted tolerance should simplify identical shapes equally: {c_m} vs {c_deg}"
-        );
-    }
-
     // ---- points pass through ----------------------------------------------
 
     #[test]
@@ -2231,7 +2453,6 @@ mod tests {
             simplify_for_level(
                 &p,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2245,7 +2466,6 @@ mod tests {
             simplify_for_level(
                 &mp,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2263,7 +2483,6 @@ mod tests {
         match simplify_for_level(
             &line,
             0.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2274,7 +2493,6 @@ mod tests {
         match simplify_for_level(
             &poly,
             0.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2297,7 +2515,6 @@ mod tests {
             simplify_for_level(
                 &tiny,
                 1000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2308,7 +2525,6 @@ mod tests {
             simplify_for_level(
                 &tiny,
                 1.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2324,7 +2540,6 @@ mod tests {
             simplify_for_level(
                 &degen,
                 1.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2339,7 +2554,6 @@ mod tests {
             simplify_for_level(
                 &dup,
                 1.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2355,7 +2569,6 @@ mod tests {
             simplify_for_level(
                 &empty,
                 1.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2382,7 +2595,6 @@ mod tests {
         match simplify_for_level(
             &poly,
             500.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2429,7 +2641,6 @@ mod tests {
         match simplify_for_level(
             &poly,
             1000.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2452,7 +2663,6 @@ mod tests {
             simplify_for_level(
                 &poly,
                 5000.0,
-                Crs::Epsg3857,
                 &drop_opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2467,7 +2677,6 @@ mod tests {
         match simplify_for_level(
             &poly,
             5000.0,
-            Crs::Epsg3857,
             &collapse_opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2496,7 +2705,6 @@ mod tests {
             simplify_for_level(
                 &Geometry::Polygon(sliver),
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2549,7 +2757,7 @@ mod tests {
         );
 
         // gsd 4 m in EPSG:3857 (meters) with factor 1.0 => tol = 4.0.
-        // cascade off pins the pre-#218 epsilon-retry behavior.
+        // cascade off pins the epsilon-retry behavior.
         let opts = SimplifyOptions {
             cascade: false,
             ..SimplifyOptions::default()
@@ -2557,7 +2765,6 @@ mod tests {
         match simplify_for_level(
             &Geometry::Polygon(poly),
             4.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2594,13 +2801,7 @@ mod tests {
         let opts = SimplifyOptions::default();
         let fallbacks_before =
             diagnostics.count(&crate::diagnostics::Diagnostic::FullResolutionFallback { count: 0 });
-        match simplify_for_level(
-            &Geometry::Polygon(poly),
-            4.0,
-            Crs::Epsg3857,
-            &opts,
-            &diagnostics,
-        ) {
+        match simplify_for_level(&Geometry::Polygon(poly), 4.0, &opts, &diagnostics) {
             Simplified::Keep(g) => {
                 assert!(g.is_valid(), "repaired output must be valid, got {g:?}");
                 let out_len: usize = match &g {
@@ -2642,7 +2843,6 @@ mod tests {
             simplify_cascade(
                 &g,
                 &[],
-                Crs::Epsg3857,
                 &SimplifyOptions::default(),
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2658,14 +2858,12 @@ mod tests {
             simplify_cascade(
                 &g,
                 &geom_steps(&[100.0]),
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
             simplify_for_level(
                 &g,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -2683,7 +2881,6 @@ mod tests {
         match simplify_cascade(
             &g,
             &geom_steps(&[25.0, 50.0, 100.0]),
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2713,7 +2910,6 @@ mod tests {
             simplify_cascade(
                 &tiny,
                 &geom_steps(&[1000.0, 5000.0]),
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2733,7 +2929,6 @@ mod tests {
         match simplify_step(
             &poly,
             100.0,
-            Crs::Epsg3857,
             &opts,
             Representation::Point,
             &crate::diagnostics::Diagnostics::default(),
@@ -2749,7 +2944,6 @@ mod tests {
             simplify_step(
                 &poly,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Geometry,
                 &crate::diagnostics::Diagnostics::default()
@@ -2757,7 +2951,6 @@ mod tests {
             simplify_for_level(
                 &poly,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -2774,7 +2967,6 @@ mod tests {
         match simplify_step(
             &mp,
             100.0,
-            Crs::Epsg3857,
             &opts,
             Representation::Point,
             &crate::diagnostics::Diagnostics::default(),
@@ -2798,7 +2990,6 @@ mod tests {
             simplify_for_level(
                 &tiny,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2808,7 +2999,6 @@ mod tests {
             simplify_step(
                 &tiny,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Point,
                 &crate::diagnostics::Diagnostics::default()
@@ -2827,7 +3017,6 @@ mod tests {
             simplify_step(
                 &line,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Point,
                 &crate::diagnostics::Diagnostics::default()
@@ -2835,7 +3024,6 @@ mod tests {
             simplify_for_level(
                 &line,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -2846,7 +3034,6 @@ mod tests {
             simplify_step(
                 &p,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Point,
                 &crate::diagnostics::Diagnostics::default()
@@ -2871,14 +3058,12 @@ mod tests {
         let at_boundary = simplify_cascade(
             &poly,
             &steps[..3],
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         );
         let at_coarser = simplify_cascade(
             &poly,
             &steps,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         );
@@ -2908,7 +3093,6 @@ mod tests {
             simplify_cascade(
                 &poly,
                 &steps[..1],
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2919,7 +3103,6 @@ mod tests {
             match simplify_cascade(
                 &poly,
                 chain,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             ) {
@@ -2939,7 +3122,7 @@ mod tests {
         // The geometry step must drop, so not the square default (#745).
         let opts = SimplifyOptions {
             collapse: CollapseMode::Drop,
-            ..SimplifyOptions::default()
+            ..SimplifyOptions::default().with_factor(Some(1.0))
         };
         // Scan anchors for one the dither keeps (deterministic per anchor).
         let mut revived = 0;
@@ -2951,7 +3134,6 @@ mod tests {
                 simplify_cascade(
                     &poly,
                     &steps[..1],
-                    Crs::Epsg3857,
                     &opts,
                     &crate::diagnostics::Diagnostics::default()
                 ),
@@ -2961,7 +3143,6 @@ mod tests {
             match simplify_cascade(
                 &poly,
                 &steps,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             ) {
@@ -2999,7 +3180,6 @@ mod tests {
             match simplify_for_level(
                 &poly,
                 tol,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             ) {
@@ -3034,14 +3214,12 @@ mod tests {
             let a = simplify_for_level(
                 &poly,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             );
             let b = simplify_for_level(
                 &poly,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             );
@@ -3071,7 +3249,6 @@ mod tests {
             if let Simplified::Keep(Geometry::Polygon(sq)) = simplify_for_level(
                 &Geometry::Polygon(poly),
                 tol,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             ) {
@@ -3098,14 +3275,12 @@ mod tests {
             simplify_for_level(
                 &big,
                 1000.0,
-                Crs::Epsg3857,
                 &square_opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
             simplify_for_level(
                 &big,
                 1000.0,
-                Crs::Epsg3857,
                 &drop_opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -3120,20 +3295,14 @@ mod tests {
         let tol = 5000.0;
         let opts = SimplifyOptions {
             collapse: CollapseMode::Square,
-            ..Default::default()
+            ..SimplifyOptions::default().with_factor(Some(1.0))
         };
         // 40 tiny parts of p ≈ 0.64 each: expect several survivors.
         let parts: Vec<Polygon<f64>> = (0..40)
             .map(|i| square(i as f64 * 40_000.0, i as f64 * 23_000.0, 2000.0))
             .collect();
         let mp = Geometry::MultiPolygon(MultiPolygon::new(parts));
-        match simplify_for_level(
-            &mp,
-            tol,
-            Crs::Epsg3857,
-            &opts,
-            &crate::diagnostics::Diagnostics::default(),
-        ) {
+        match simplify_for_level(&mp, tol, &opts, &crate::diagnostics::Diagnostics::default()) {
             Simplified::Keep(Geometry::MultiPolygon(out)) => {
                 assert!(out.0.len() > 1, "several parts should dither through");
                 assert!(out.0.len() < 40, "some parts should dither out");
@@ -3158,7 +3327,6 @@ mod tests {
         let direct = simplify_step(
             &poly,
             5000.0,
-            Crs::Epsg3857,
             &opts,
             Representation::Square,
             &crate::diagnostics::Diagnostics::default(),
@@ -3169,7 +3337,6 @@ mod tests {
             simplify_cascade(
                 &poly,
                 &steps,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -3180,7 +3347,6 @@ mod tests {
         let coarser = simplify_cascade(
             &poly,
             &chain,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         );
@@ -3201,7 +3367,6 @@ mod tests {
         match simplify_for_level(
             &mp,
             1000.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -3224,7 +3389,6 @@ mod tests {
             simplify_for_level(
                 &mp,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -3241,7 +3405,6 @@ mod tests {
         match simplify_for_level(
             &mls,
             1000.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -3263,7 +3426,6 @@ mod tests {
             simplify_for_level(
                 &mls,
                 1000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -3383,8 +3545,7 @@ mod tests {
     // ---- `simplify_step_checked` (#499 compute-side: cascade Arc-sharing) --
     //
     // `unchanged == true` means the returned geometry is value-identical to
-    // the input — the sharing decision the cascade fold makes in
-    // `process_batch_cascade`.
+    // the input — the cascade fold's sharing decision.
 
     #[test]
     fn simplify_step_checked_reports_no_removal_for_minimal_geometry() {
@@ -3397,7 +3558,6 @@ mod tests {
             &poly,
             10.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Geometry,
             &crate::diagnostics::Diagnostics::default(),
@@ -3422,7 +3582,6 @@ mod tests {
             &line,
             500.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Geometry,
             &crate::diagnostics::Diagnostics::default(),
@@ -3444,7 +3603,6 @@ mod tests {
             &line,
             0.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Geometry,
             &crate::diagnostics::Diagnostics::default(),
@@ -3469,7 +3627,6 @@ mod tests {
             &poly,
             100.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Point,
             &crate::diagnostics::Diagnostics::default(),
@@ -3488,7 +3645,6 @@ mod tests {
             &point_geom,
             200.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Point,
             &crate::diagnostics::Diagnostics::default(),
@@ -3509,6 +3665,62 @@ mod rdp_tests {
     use super::*;
     use geo::{Coord, Simplify};
     use std::time::Instant;
+
+    /// `geo`'s recursive RDP with [`rdp_coords`]' distance and tie rule.
+    fn recursive_rdp(coords: &[Coord<f64>], epsilon: f64, min: usize) -> Vec<Coord<f64>> {
+        fn split(c: &[Coord<f64>], epsilon: f64, min: usize, len: &mut usize) -> Vec<Coord<f64>> {
+            if c.len() < 3 {
+                return c.to_vec();
+            }
+            let last = c.len() - 1;
+            let distance = segment_distance(c[0], c[last]);
+            let step = |i: usize| (distance(c[i]) * (RDP_TIE_STEPS / epsilon)) as i64;
+            let far = (1..last).max_by_key(|&i| step(i)).unwrap();
+            if (1..last).any(|i| distance(c[i]) > epsilon) {
+                let mut out = split(&c[..=far], epsilon, min, len);
+                out.pop();
+                out.extend(split(&c[far..], epsilon, min, len));
+                return out;
+            }
+            if *len - (last - 1) < min {
+                return c.to_vec();
+            }
+            *len -= last - 1;
+            vec![c[0], c[last]]
+        }
+        if epsilon <= 0.0 {
+            return coords.to_vec();
+        }
+        split(coords, epsilon, min, &mut coords.len())
+    }
+
+    fn recursive_polygon(poly: &Polygon<f64>, epsilon: f64) -> Polygon<f64> {
+        let ring =
+            |r: &LineString<f64>| LineString::new(recursive_rdp(&r.0, epsilon, RDP_MIN_RING));
+        Polygon::new(
+            ring(poly.exterior()),
+            poly.interiors().iter().map(ring).collect(),
+        )
+    }
+
+    /// Vertices whose distances differ by less than a projected coordinate's
+    /// last bit give one result, whichever of them that bit favours (#870).
+    #[test]
+    fn a_last_bit_does_not_choose_the_farthest_vertex() {
+        let run = |a: f64, b: f64| {
+            let ys = [0.0, a, 0.0, b, 0.0];
+            let line = (0..5).map(|i| Coord {
+                x: f64::from(i) * 10.0,
+                y: 5.0e6 + ys[i as usize],
+            });
+            let kept = rdp_coords(&line.collect::<Vec<_>>(), 6.0, RDP_MIN_LINE);
+            kept.iter().map(|c| c.x).collect::<Vec<_>>()
+        };
+        let bit = 5.0e6f64.next_up() - 5.0e6;
+        assert_eq!(run(8.0, 8.0), [0.0, 30.0, 40.0]);
+        assert_eq!(run(8.0 + bit, 8.0), run(8.0, 8.0));
+        assert_eq!(run(8.0, 8.0 + bit), run(8.0, 8.0));
+    }
 
     /// The #575 shape: a regular zigzag of amplitude `amp`, the worst case for
     /// RDP's split depth (the farthest vertex is always next to an end, so
@@ -3546,11 +3758,11 @@ mod rdp_tests {
         )
     }
 
-    /// The contract [`rdp_coords`] rests on: identical output to `geo`'s
-    /// recursive RDP, over shapes that exercise culling, the `INITIAL_MIN`
+    /// The contract [`rdp_coords`] rests on: the output of `geo`'s
+    /// recursion under its tie rule, over shapes that exercise culling, the `INITIAL_MIN`
     /// floor, and the pathological split depth.
     #[test]
-    fn rdp_matches_geo_on_lines() {
+    fn rdp_matches_the_recursion_on_lines() {
         let mut cases: Vec<LineString<f64>> = vec![
             LineString::new(vec![]),
             LineString::new(vec![Coord { x: 0.0, y: 0.0 }]),
@@ -3591,8 +3803,8 @@ mod rdp_tests {
             ] {
                 assert_eq!(
                     rdp_linestring(ls, tol),
-                    ls.simplify(tol),
-                    "case {c} (n={}) diverged from geo at tol {tol}",
+                    LineString::new(recursive_rdp(&ls.0, tol, RDP_MIN_LINE)),
+                    "case {c} (n={}) diverged from the recursion at tol {tol}",
                     ls.0.len()
                 );
             }
@@ -3604,7 +3816,7 @@ mod rdp_tests {
     /// depth-first leaf order, so this is the case an iterative rewrite is
     /// most likely to get wrong.
     #[test]
-    fn rdp_matches_geo_on_polygons() {
+    fn rdp_matches_the_recursion_on_polygons() {
         let ring = |coords: Vec<Coord<f64>>| LineString::new(coords);
         let mut cases: Vec<Polygon<f64>> = vec![
             Polygon::new(
@@ -3653,8 +3865,8 @@ mod rdp_tests {
             for &tol in &[0.0, 1e-9, 0.01, 0.04, 0.05, 0.06, 0.5, 2.0, 100.0] {
                 assert_eq!(
                     rdp_polygon(poly, tol, None),
-                    poly.simplify(tol),
-                    "polygon case {c} diverged from geo at tol {tol}"
+                    recursive_polygon(poly, tol),
+                    "polygon case {c} diverged from the recursion at tol {tol}"
                 );
             }
         }
@@ -3740,7 +3952,7 @@ mod rdp_tests {
                 let ours = rdp_linestring(&ls, tol);
                 let ms_ours = t.elapsed().as_secs_f64() * 1e3;
                 let t = Instant::now();
-                let theirs = ls.simplify(tol);
+                let theirs = LineString::new(recursive_rdp(&ls.0, tol, RDP_MIN_LINE));
                 let ms_geo = t.elapsed().as_secs_f64() * 1e3;
                 assert_eq!(ours, theirs);
                 println!(
@@ -3762,38 +3974,36 @@ mod rdp_tests {
                 .all(|(p, q)| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits())
     }
 
-    /// Run `f` and capture a panic as `None`. `geo` and [`rdp_coords`] both
-    /// carry the same `debug_assert` on an all-NaN interior (no distance is
-    /// `>= 0.0`), so in a debug build "both panic" is agreement too.
+    /// Run `f` and capture a panic as `None`.
     fn outcome<F: FnOnce() -> Vec<Coord<f64>>>(f: F) -> Option<Vec<Coord<f64>>> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
     }
 
     /// Differential check of both floors: the open-line floor against
-    /// `LineString::simplify`, the ring floor against `Polygon::simplify`
+    /// [`recursive_rdp`], the ring floor against [`recursive_polygon`]
     /// (whose exterior is the same coordinates, closed by `Polygon::new` on
     /// both sides).
-    fn assert_matches_geo(coords: &[Coord<f64>], tol: f64) -> Result<(), String> {
+    fn assert_matches_recursion(coords: &[Coord<f64>], tol: f64) -> Result<(), String> {
         let ls = LineString::new(coords.to_vec());
         let ours = outcome(|| rdp_linestring(&ls, tol).0);
-        let geo_out = outcome(|| ls.simplify(tol).0);
-        match (&ours, &geo_out) {
+        let recursive = outcome(|| recursive_rdp(&ls.0, tol, RDP_MIN_LINE));
+        match (&ours, &recursive) {
             (Some(a), Some(b)) if same_bits(a, b) => {}
             (None, None) => {}
             _ => {
                 return Err(format!(
-                    "line floor diverged at tol {tol} on {coords:?}: ours {ours:?}, geo {geo_out:?}"
+                    "line floor diverged at tol {tol} on {coords:?}: ours {ours:?}, recursion {recursive:?}"
                 ))
             }
         }
         let poly = Polygon::new(ls.clone(), vec![]);
         let ours = outcome(|| rdp_polygon(&poly, tol, None).exterior().0.clone());
-        let geo_out = outcome(|| poly.simplify(tol).exterior().0.clone());
-        match (&ours, &geo_out) {
+        let recursive = outcome(|| recursive_polygon(&poly, tol).exterior().0.clone());
+        match (&ours, &recursive) {
             (Some(a), Some(b)) if same_bits(a, b) => Ok(()),
             (None, None) => Ok(()),
             _ => Err(format!(
-                "ring floor diverged at tol {tol} on {coords:?}: ours {ours:?}, geo {geo_out:?}"
+                "ring floor diverged at tol {tol} on {coords:?}: ours {ours:?}, recursion {recursive:?}"
             )),
         }
     }
@@ -3818,7 +4028,7 @@ mod rdp_tests {
         /// and duplicate-consecutive vertices, collinear runs and closed
         /// rings — where a changed tie-break or floor order would show.
         #[test]
-        fn rdp_matches_geo_on_integer_grids(
+        fn rdp_matches_the_recursion_on_integer_grids(
             pts in proptest::collection::vec((-3i8..=3, -3i8..=3), 0..40),
             dup_every in 0usize..4,
             close in proptest::bool::ANY,
@@ -3837,7 +4047,7 @@ mod rdp_tests {
                     coords.push(first);
                 }
             }
-            if let Err(e) = assert_matches_geo(&coords, tol) {
+            if let Err(e) = assert_matches_recursion(&coords, tol) {
                 return Err(proptest::test_runner::TestCaseError::fail(e));
             }
         }
@@ -3845,7 +4055,7 @@ mod rdp_tests {
         /// Arbitrary finite and non-finite coordinates: NaN and ±inf
         /// vertices and endpoints, huge magnitudes, signed zeros.
         #[test]
-        fn rdp_matches_geo_on_non_finite_coords(
+        fn rdp_matches_the_recursion_on_non_finite_coords(
             pts in proptest::collection::vec(
                 (
                     proptest::prop_oneof![
@@ -3864,7 +4074,7 @@ mod rdp_tests {
         ) {
             let coords: Vec<Coord<f64>> =
                 pts.iter().map(|&(x, y)| Coord { x, y }).collect();
-            if let Err(e) = assert_matches_geo(&coords, tol) {
+            if let Err(e) = assert_matches_recursion(&coords, tol) {
                 return Err(proptest::test_runner::TestCaseError::fail(e));
             }
         }
@@ -3872,7 +4082,7 @@ mod rdp_tests {
 
     /// Deterministic edge shapes the property tests may not land on.
     #[test]
-    fn rdp_matches_geo_on_edge_shapes() {
+    fn rdp_matches_the_recursion_on_edge_shapes() {
         let c = |x: f64, y: f64| Coord { x, y };
         let shapes: Vec<Vec<Coord<f64>>> = vec![
             vec![],
@@ -3905,7 +4115,7 @@ mod rdp_tests {
         ];
         for s in &shapes {
             for &tol in &[-1.0, 0.0, 0.5, 1.0, 1.5, f64::NAN, f64::INFINITY] {
-                assert_matches_geo(s, tol).unwrap();
+                assert_matches_recursion(s, tol).unwrap();
             }
         }
     }
@@ -3916,7 +4126,7 @@ mod rdp_tests {
     /// zigzag at a tolerance above its amplitude (one scan culls it all),
     /// and a jittered straight line (culled everywhere but the floor).
     #[test]
-    fn rdp_matches_geo_on_million_vertex_strokes() {
+    fn rdp_matches_the_recursion_on_million_vertex_strokes() {
         let big = std::thread::Builder::new()
             .stack_size(1 << 30)
             .spawn(|| {
@@ -3926,7 +4136,7 @@ mod rdp_tests {
                 let flat = noisy_line(n, 99, 1e-9);
                 for (ls, tol) in [(&walk, 2.0), (&walk, 50.0), (&zig, 0.00021), (&flat, 1e-3)] {
                     let ours = rdp_linestring(ls, tol);
-                    let theirs = ls.simplify(tol);
+                    let theirs = LineString::new(recursive_rdp(&ls.0, tol, RDP_MIN_LINE));
                     assert!(
                         same_bits(&ours.0, &theirs.0),
                         "diverged on an n={} stroke at tol {tol}",
@@ -3966,14 +4176,12 @@ mod rdp_tests {
                 let l = simplify_for_level(
                     &line,
                     gsd,
-                    Crs::Epsg3857,
                     &opts,
                     &crate::diagnostics::Diagnostics::default(),
                 );
                 let p = simplify_for_level(
                     &poly,
                     gsd,
-                    Crs::Epsg3857,
                     &opts,
                     &crate::diagnostics::Diagnostics::default(),
                 );
@@ -4029,17 +4237,12 @@ mod source_area_regression {
                 part_sources: vec![1, 1],
             };
             for side in [8.0, 16.0] {
-                let actual = match fold.step(
-                    &source,
-                    &CascadeStep::geom(side),
-                    Crs::Epsg3857,
-                    &opts,
-                    &diagnostics,
-                ) {
+                let actual = match fold.step(&source, &CascadeStep::geom(side), &opts, &diagnostics)
+                {
                     FoldStep::Keep { geom, .. } => Simplified::Keep((*geom).clone()),
                     FoldStep::Dropped => Simplified::Dropped,
                 };
-                let direct = simplify_for_level(&source, side, Crs::Epsg3857, &opts, &diagnostics);
+                let direct = simplify_for_level(&source, side, &opts, &diagnostics);
                 kept += usize::from(matches!(direct, Simplified::Keep(_)));
                 assert_eq!(actual, direct, "anchor {anchor:?}, side {side}");
             }
@@ -4056,7 +4259,7 @@ mod source_area_regression {
             placeholder_square(Point::new(100.0, 0.0), 20.0),
         ]));
         let source = Geometry::MultiPolygon(MultiPolygon::new(Vec::new()));
-        let expected = simplify_for_level(&working, 1.0, Crs::Epsg3857, &opts, &diagnostics);
+        let expected = simplify_for_level(&working, 1.0, &opts, &diagnostics);
         for (mut indices, expected_indices) in [
             (vec![], vec![0, 1]),
             (vec![1], vec![0, 1]),
@@ -4066,7 +4269,6 @@ mod source_area_regression {
                 &working,
                 1.0,
                 None,
-                Crs::Epsg3857,
                 &opts,
                 &diagnostics,
                 &source,
@@ -4095,7 +4297,7 @@ mod source_area_regression {
         };
         let diagnostics = crate::diagnostics::Diagnostics::default();
         let profiler = dhat::Profiler::builder().testing().build();
-        let result = simplify_for_level(&source, 1.0, Crs::Epsg3857, &opts, &diagnostics);
+        let result = simplify_for_level(&source, 1.0, &opts, &diagnostics);
         let bytes = dhat::HeapStats::get().total_bytes;
         drop(profiler);
         assert_eq!(result, Simplified::Dropped);
@@ -4123,55 +4325,35 @@ mod source_area_regression {
                 placeholder_square(Point::new(i as f64 * 100.0, 0.0), 0.1),
                 placeholder_square(Point::new(i as f64 * 100.0, 20.0), 2.0),
             ]));
-            let Simplified::Keep(working) =
-                simplify_cascade(&source, &[fine], Crs::Epsg3857, &opts, &diagnostics)
+            let Simplified::Keep(working) = simplify_cascade(&source, &[fine], &opts, &diagnostics)
             else {
                 panic!("large part must survive")
             };
             // A live point band keeps the point of the surviving part.
-            let direct = simplify_cascade(
-                &working,
-                &[point, coarse],
-                Crs::Epsg3857,
-                &opts,
-                &diagnostics,
-            );
-            let cascaded = simplify_cascade(
-                &source,
-                &[fine, point, coarse],
-                Crs::Epsg3857,
-                &opts,
-                &diagnostics,
-            );
+            let direct = simplify_cascade(&working, &[point, coarse], &opts, &diagnostics);
+            let cascaded = simplify_cascade(&source, &[fine, point, coarse], &opts, &diagnostics);
             assert_eq!(cascaded, direct);
 
             // After the entire working geometry dies, the point band revives
             // from canonical, including the part lost at the fine step.
             let canonical = Arc::new(source.clone());
             let mut fold = CascadeFold::new(None);
-            fold.step(&canonical, &fine, Crs::Epsg3857, &opts, &diagnostics);
+            fold.step(&canonical, &fine, &opts, &diagnostics);
             assert_eq!(fold.part_sources, vec![1]);
             assert!(matches!(
-                fold.step(&canonical, &drop_all, Crs::Epsg3857, &opts, &diagnostics),
+                fold.step(&canonical, &drop_all, &opts, &diagnostics),
                 FoldStep::Dropped
             ));
-            fold.step(&canonical, &point, Crs::Epsg3857, &opts, &diagnostics);
+            fold.step(&canonical, &point, &opts, &diagnostics);
             assert_eq!(
                 fold.part_sources,
                 vec![0, 1],
                 "revival resets canonical provenance"
             );
-            let direct = simplify_cascade(
-                &source,
-                &[point, coarse],
-                Crs::Epsg3857,
-                &opts,
-                &diagnostics,
-            );
+            let direct = simplify_cascade(&source, &[point, coarse], &opts, &diagnostics);
             let cascaded = simplify_cascade(
                 &source,
                 &[fine, drop_all, point, coarse],
-                Crs::Epsg3857,
                 &opts,
                 &diagnostics,
             );
@@ -4199,7 +4381,7 @@ mod source_area_regression {
                     placeholder_square(Point::new(i as f64 * 100.0, 20.0), 2.0),
                 ]));
                 let Simplified::Keep(Geometry::MultiPolygon(out)) =
-                    simplify_cascade(&source, &[fine], Crs::Epsg3857, &opts, &diagnostics)
+                    simplify_cascade(&source, &[fine], &opts, &diagnostics)
                 else {
                     panic!("large part must survive");
                 };
@@ -4207,10 +4389,8 @@ mod source_area_regression {
                     continue;
                 }
                 checked += 1;
-                let direct =
-                    simplify_cascade(&source, &[coarse], Crs::Epsg3857, &opts, &diagnostics);
-                let cascaded =
-                    simplify_cascade(&source, &[fine, coarse], Crs::Epsg3857, &opts, &diagnostics);
+                let direct = simplify_cascade(&source, &[coarse], &opts, &diagnostics);
+                let cascaded = simplify_cascade(&source, &[fine, coarse], &opts, &diagnostics);
                 assert_eq!(cascaded, direct, "{repr:?}, source {source:?}");
             }
             assert!(
@@ -4251,15 +4431,13 @@ mod source_area_regression {
             for i in 0..2000 {
                 let anchor = Point::new(i as f64 * 10.0, 0.0);
                 let geom = Geometry::Polygon(placeholder_square(anchor, 1.0));
-                let Simplified::Keep(_) =
-                    simplify_cascade(&geom, &[fine], Crs::Epsg3857, &opts, &diagnostics)
+                let Simplified::Keep(_) = simplify_cascade(&geom, &[fine], &opts, &diagnostics)
                 else {
                     continue;
                 };
                 checked += 1;
-                let cascaded =
-                    simplify_cascade(&geom, &[fine, coarse], Crs::Epsg3857, &opts, &diagnostics);
-                let direct = simplify_cascade(&geom, &[coarse], Crs::Epsg3857, &opts, &diagnostics);
+                let cascaded = simplify_cascade(&geom, &[fine, coarse], &opts, &diagnostics);
+                let direct = simplify_cascade(&geom, &[coarse], &opts, &diagnostics);
                 assert_eq!(
                     cascaded, direct,
                     "{repr:?}: cascade must dither on the original area, anchor {anchor:?}"
@@ -4292,14 +4470,13 @@ mod source_area_regression {
                 &working,
                 8.0,
                 None,
-                Crs::Epsg3857,
                 &opts,
                 &diagnostics,
                 &source,
                 None,
                 None,
             );
-            let direct = simplify_for_level(&source, 8.0, Crs::Epsg3857, &opts, &diagnostics);
+            let direct = simplify_for_level(&source, 8.0, &opts, &diagnostics);
             kept += usize::from(matches!(direct, Simplified::Keep(_)));
             assert_eq!(cascaded, direct, "anchor {anchor:?}");
         }
@@ -4374,8 +4551,7 @@ mod phase1_cost_tests {
 #[cfg(test)]
 mod validity_tests {
     use super::*;
-    use geo::Coord;
-    use geo::Validation;
+    use geo::{Coord, Intersects, Validation};
 
     struct Lcg(u64);
     impl Lcg {
@@ -4491,13 +4667,120 @@ mod validity_tests {
         assert!(valid && p.is_valid());
         assert_eq!(relates, 0);
 
-        // A hole touching the exterior along an edge still goes to `relate`,
-        // and is invalid as in geo.
+        // A hole touching the exterior along an edge is invalid as in geo.
         let touching = Polygon::new(square(0.0, 0.0, 100.0), vec![square(0.0, 10.0, 5.0)]);
         let (valid, (_, relates)) = validate_counted(&touching);
         assert_eq!(valid, touching.is_valid());
         assert!(!valid);
-        assert_eq!(relates, 1);
+        assert_eq!(relates, 0);
+    }
+
+    #[test]
+    fn segment_distance_is_geos_but_for_the_last_bits() {
+        use geo::Distance;
+        let mut r = Lcg(41);
+        for i in 0..200_000 {
+            // Small integers, so points on, before and past the segment and
+            // segments of no length are common; then uneven ones.
+            let k = if i % 2 == 0 { 1.0 } else { 1.0 / 7.3 };
+            let mut c = || geo::Coord {
+                x: (r.next(9) - 4.0) * k,
+                y: (r.next(9) - 4.0) * k,
+            };
+            let (p, a, b) = (c(), c(), c());
+            let want: f64 = geo::Euclidean.distance(p, &geo::Line::new(a, b));
+            let got = segment_distance(a, b)(p);
+            assert!((got - want).abs() <= want * 4e-16, "{got} against {want}");
+        }
+    }
+
+    /// Holes that cross each other or the exterior, one with a repeated
+    /// vertex, are invalid without a `relate`.
+    #[test]
+    fn crossing_holes_need_no_relate() {
+        // Holes that touch the exterior and each other at a vertex, or at a
+        // point inside an edge, are valid without one.
+        let diamond = |x: f64, y: f64| {
+            LineString::from(vec![(x - 5.0, y), (x, y - 5.0), (x + 5.0, y), (x, y + 5.0)])
+        };
+        let holes = vec![diamond(5.0, 50.0), diamond(15.0, 50.0), diamond(12.5, 57.5)];
+        let mut p = Polygon::new(square(0.0, 0.0, 100.0), holes);
+        // The last shares half an edge with the second.
+        assert_eq!(
+            validate_counted(&p),
+            (p.is_valid(), (validate_counted(&p).1 .0, 0))
+        );
+        assert!(!p.is_valid());
+        p.interiors_mut(|holes| holes[2] = square(5.0, 55.0, 5.0));
+        assert_eq!(validate_counted(&p).1 .1, 0);
+        assert!(polygon_is_valid(&p) && p.is_valid());
+
+        let mut repeated = square(25.0, 25.0, 10.0);
+        repeated.0.insert(1, repeated.0[0]);
+        for holes in [
+            vec![square(-5.0, 20.0, 10.0)],
+            vec![square(20.0, 20.0, 10.0), repeated],
+        ] {
+            let p = Polygon::new(square(0.0, 0.0, 100.0), holes);
+            let (valid, (_, relates)) = validate_counted(&p);
+            assert_eq!((valid, relates), (false, 0));
+            assert!(!p.is_valid());
+        }
+    }
+
+    /// Concave and convex rings of either winding on a grid so small that
+    /// they touch at corners of every kind, in edges and along them.
+    #[test]
+    fn touching_rings_are_decided_as_geo_does() {
+        const SHAPES: [&[(f64, f64)]; 6] = [
+            &[(0., 0.), (2., 0.), (2., 2.), (0., 2.)],
+            &[(0., 0.), (4., 0.), (4., 2.), (2., 2.), (2., 4.), (0., 4.)],
+            &[(0., 0.), (4., 2.), (0., 4.), (1., 2.)],
+            &[(1., 0.), (2., 1.), (1., 2.), (0., 1.)],
+            &[(0., 0.), (3., 0.), (0., 3.)],
+            &[(0., 0.), (4., 0.), (4., 4.), (2., 1.), (0., 4.)],
+        ];
+        let mut r = Lcg(802);
+        let mut ring = |k: f64, room: u64| {
+            let shape = SHAPES[r.next(6) as usize];
+            let (dx, dy, turn) = (r.next(room), r.next(room), r.next(4));
+            let mut c: Vec<(f64, f64)> = shape
+                .iter()
+                .map(|&(x, y)| {
+                    let (x, y) = (x * k, y * k);
+                    let (x, y) = if turn >= 2.0 {
+                        (4.0 * k - x, y)
+                    } else {
+                        (x, y)
+                    };
+                    (x + dx, y + dy)
+                })
+                .collect();
+            if turn % 2.0 == 1.0 {
+                c.reverse();
+            }
+            let start = r.next(c.len() as u64) as usize;
+            c.rotate_left(start);
+            c.push(c[0]);
+            LineString::from(c)
+        };
+        let mut touching = [0; 2];
+        for i in 0..30_000 {
+            let mut holes = vec![ring(1.0, 11), ring(0.5, 13)];
+            // Either may hold the other.
+            holes.rotate_left(i % 2);
+            let p = Polygon::new(ring(3.0, 1), holes);
+            let want = p.is_valid();
+            let (valid, (_, relates)) = validate_counted(&p);
+            assert_eq!(valid, want, "{p:?}");
+            assert_eq!(relates, 0, "{p:?}");
+            let [e, a, b] = [p.exterior(), &p.interiors()[0], &p.interiors()[1]];
+            if valid {
+                touching[0] += usize::from(e.intersects(a) || e.intersects(b));
+                touching[1] += usize::from(a.intersects(b));
+            }
+        }
+        assert!(touching.iter().all(|&n| n > 50), "{touching:?}");
     }
 
     #[test]

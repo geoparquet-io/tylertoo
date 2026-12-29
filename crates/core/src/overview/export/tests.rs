@@ -1,14 +1,94 @@
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{Field, Schema};
 use geo::{Geometry, LineString, Point};
-use geoarrow::{array::GeometryBuilder, datatypes::GeometryType};
+use geoarrow::{
+    array::{from_arrow_array, GeometryBuilder},
+    datatypes::GeometryType,
+};
+use geoarrow_array::GeoArrowArray;
 
+use super::plane::lonlat::{boxed, buffer_deg, placed, plane};
 use super::*;
+
+mod valve_properties;
+
+// The tests write their geometry and boxes in lon/lat: these shadow the
+// export's functions and place it on the plane first.
+
+fn feature_tile_members(
+    geom: &Geometry<f64>,
+    zoom: u8,
+    opts: &ExportOptions,
+    key_lo: u64,
+    key_hi: u64,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Vec<(u64, Geometry<f64>)> {
+    super::feature_tile_members(&placed(geom), zoom, opts, key_lo, key_hi, diagnostics)
+}
+
+fn size_bboxes(
+    bboxes: &[Option<TileBounds>],
+    zoom: u8,
+    opts: &ExportOptions,
+    counts: bool,
+) -> (Option<TileBounds>, HashMap<u64, usize>) {
+    let bboxes: Vec<_> = bboxes
+        .iter()
+        .map(|b| b.map(|b| boxed(b.lng_min, b.lat_min, b.lng_max, b.lat_max)))
+        .collect();
+    super::size_bboxes(&bboxes, zoom, opts, counts)
+}
+
+#[test]
+fn tile_memory_message_reports_its_estimate_and_remedies() {
+    let (level, zoom, x, y, members) = (2, 9, 17, 21, 12345);
+    let (estimate_bytes, available_bytes) = (8 << 30, 4 << 30);
+    let text = ExportError::TileExceedsMemory {
+        level,
+        zoom,
+        x,
+        y,
+        members,
+        estimate_bytes,
+        available_bytes,
+        limit_source: "test memory limit",
+    }
+    .to_string();
+    let numbers: Vec<f64> = text
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .map(|s| s.trim_matches('.'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(
+        numbers,
+        [
+            level as f64,
+            zoom as f64,
+            zoom as f64,
+            x as f64,
+            y as f64,
+            members as f64,
+            estimate_bytes as f64 / (1_u64 << 30) as f64,
+            available_bytes as f64 / (1_u64 << 30) as f64,
+            zoom as f64
+        ]
+    );
+    assert!(text.contains(&format!("{SKIP_MEMORY_PREFLIGHT_ENV}=true")));
+    assert!(text.contains(super::super::convert::MEMORY_SIZING_DOC));
+    assert!(!text.contains("the defaults"));
+}
 use crate::{
     mvt::{command_decode, zigzag_decode},
     overview::{
-        level::{gsd, ClusteringProvenance, CoalescingProvenance, Generalization, Level, Mode},
-        writer::{LevelSpec, LevelWriteOutcome, OverviewWriter, OverviewWriterOptions},
+        convert::convert_to_overviews_shape,
+        level::{gsd, ClusteringProvenance, CoalescingProvenance, Generalization},
+        levels::{
+            writer::{GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions},
+            FileLevel, LevelsMeta,
+        },
+        stream::FileShape,
+        writer::{OverviewCodec, RowGroupSizePolicy},
     },
     vector_tile::{tile::GeomType, Tile},
 };
@@ -47,64 +127,167 @@ fn batch(schema: &Arc<Schema>, ids: &[i64], geoms: &[Geometry<f64>]) -> RecordBa
     .unwrap()
 }
 
-fn write_mode_batches(
-    path: &Path,
-    mode: Mode,
-    max_row_group_size: usize,
-    batches: impl ExactSizeIterator<Item = RecordBatch>,
-) -> OverviewsMeta {
-    let specs = (0..batches.len())
-        .map(|k| LevelSpec::new(gsd((2 + 2 * k) as u8), Some((2 + 2 * k) as u8)))
-        .collect();
-    let mut opts = OverviewWriterOptions::new(mode, specs);
-    opts.max_row_group_size = max_row_group_size;
-    let mut writer = OverviewWriter::create(path, &Arc::new(source_schema()), opts).unwrap();
-    for (k, batch) in batches.enumerate() {
-        assert_eq!(
-            writer
-                .write_level(k, Some(batch.num_rows()), std::iter::once(batch))
-                .unwrap(),
-            LevelWriteOutcome::Written
-        );
-    }
-    writer.finish().unwrap()
+/// How [`write_levels`] writes its file.
+pub(super) struct Levels<'a> {
+    /// Each level's `gsd` and zoom.
+    pub(super) levels: Vec<(f64, Option<u8>)>,
+    /// The columns of the batches that hold a value per level, as a counter does.
+    pub(super) per_level: &'a [&'a str],
+    pub(super) row_group_rows: usize,
+    pub(super) generalization: Option<Generalization>,
 }
 
-/// Write a 2-level duplicating overview fixture. `level_geoms[k]` are the
-/// geometries (and ids) at level k. Levels use z = 2 + 2k.
-/// Write a one-batch-per-level overview file and return its metadata.
-///
-/// `write_fixture` and `write_partitioning_fixture` are the two modes
-/// callers want; both delegate here so the level-spec ladder and the
-/// write loop exist once.
-fn write_mode_fixture(
+impl Levels<'_> {
+    /// `n` levels at z2, z4, ...
+    pub(super) fn every_other(n: usize) -> Self {
+        Self {
+            levels: (0..n as u8)
+                .map(|k| (gsd(2 + 2 * k), Some(2 + 2 * k)))
+                .collect(),
+            per_level: &[],
+            row_group_rows: 10_000,
+            generalization: None,
+        }
+    }
+}
+
+/// Write an overview whose level `k` draws the rows of `batches[k]`, whose
+/// geometry is lon/lat, and no others: a row's input row is its place among
+/// all of them.
+pub(super) fn write_levels(
+    path: &Path,
+    file: Levels<'_>,
+    batches: impl IntoIterator<Item = RecordBatch>,
+) {
+    use crate::overview::convert::with_member;
+    let mut batches = batches.into_iter().peekable();
+    let schema = batches.peek().unwrap().schema();
+    let finest = file.levels.iter().filter_map(|l| l.1).max().unwrap_or(4);
+    let grid = Grid::for_tiles(finest.min(MAX_ZOOM), DEFAULT_EXTENT);
+    let levels = file.levels.len();
+    let column = |name: &str| schema.index_of(name).unwrap();
+    let mut writer = LevelsWriter::create(
+        path,
+        &schema,
+        LevelsWriterOptions {
+            layout: Layout::Working,
+            grid,
+            levels: file
+                .levels
+                .iter()
+                .zip(0..)
+                .map(|(&(gsd, zoom), index)| FileLevel {
+                    index,
+                    gsd,
+                    zoom,
+                    features: 0,
+                })
+                .collect(),
+            attributes: file
+                .per_level
+                .iter()
+                .map(|n| schema.field(column(n)).clone())
+                .collect(),
+            generalization: file.generalization,
+            codec: OverviewCodec::Zstd,
+            zstd_level: 3,
+            full_column_stats: false,
+            primary_column: Some("geometry".into()),
+            other_geometries: Vec::new(),
+            encode_concurrency: 1,
+            row_group_size_policy: RowGroupSizePolicy::Constant,
+            row_group: GroupCap {
+                rows: file.row_group_rows,
+                bytes: u64::MAX,
+            },
+        },
+    )
+    .unwrap();
+    let mut next = 0;
+    for (k, batch) in batches.enumerate() {
+        let geometry = column("geometry");
+        let array = from_arrow_array(batch.column(geometry), schema.field(geometry)).unwrap();
+        let mut geoms = Vec::new();
+        crate::batch_processor::extract_geometries_opt_from_array(
+            array.as_ref(),
+            &mut geoms,
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap();
+        let mut extents = Vec::new();
+        let drawn: arrow_array::BinaryArray = geoms
+            .iter()
+            .map(|g| {
+                let mut packed = Vec::new();
+                let extent = g.as_ref().and_then(|g| {
+                    with_member(g, |g| {
+                        let world = g.map_coords(|c| crate::world::from_lnglat(c.x, c.y));
+                        let r = world.bounding_rect()?;
+                        grid.pack(&mut packed, &world);
+                        let (x0, y0) = grid.cell(geo::coord! { x: r.min().x, y: r.max().y });
+                        let (x1, y1) = grid.cell(geo::coord! { x: r.max().x, y: r.min().y });
+                        Some([x0, y0, x1, y1])
+                    })
+                });
+                extents.push(extent);
+                extent.map(|_| packed)
+            })
+            .collect();
+        let n = batch.num_rows();
+        let rows = writer
+            .shaper()
+            .shape(LevelsBatch {
+                input_rows: (next..next + n as u64).collect(),
+                geometry: (0..levels)
+                    .map(|l| match l == k {
+                        true => drawn.clone(),
+                        false => arrow_array::BinaryArray::new_null(n),
+                    })
+                    .collect(),
+                attributes: file
+                    .per_level
+                    .iter()
+                    .map(|name| vec![batch.column(column(name)).clone(); levels])
+                    .collect(),
+                extents,
+                rows: batch,
+            })
+            .unwrap();
+        writer.write(rows).unwrap();
+        next += n as u64;
+    }
+    writer.finish().unwrap();
+}
+
+/// Write an overview of `level_geoms`, the ids and geometries of each level
+/// (z2, z4, ...), in row groups of `row_group_rows`.
+fn write_grouped_fixture(
     path: &Path,
     level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)],
-    mode: Mode,
-    max_row_group_size: usize,
-) -> OverviewsMeta {
+    row_group_rows: usize,
+) {
     let schema = Arc::new(source_schema());
-    write_mode_batches(
-        path,
-        mode,
-        max_row_group_size,
-        level_geoms
-            .iter()
-            .map(|(ids, geoms)| batch(&schema, ids, geoms)),
-    )
+    let file = Levels {
+        row_group_rows,
+        ..Levels::every_other(level_geoms.len())
+    };
+    let batches = level_geoms
+        .iter()
+        .map(|(ids, geoms)| batch(&schema, ids, geoms));
+    write_levels(path, file, batches);
 }
 
-fn write_fixture(path: &Path, level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)]) -> OverviewsMeta {
-    write_mode_fixture(path, level_geoms, Mode::Duplicating, 10_000)
+pub(super) fn write_fixture(path: &Path, level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)]) {
+    write_grouped_fixture(path, level_geoms, 10_000)
 }
 
 /// Decode all (`geom_type`, coords, keys) of a raw MVT tile's single layer.
-fn decode_tile(bytes: &[u8]) -> Tile {
+pub(super) fn decode_tile(bytes: &[u8]) -> Tile {
     Tile::decode(bytes).unwrap()
 }
 
 /// Decode a feature's absolute tile-local coordinates from its command stream.
-fn decode_coords(geom: &[u32]) -> Vec<(i32, i32)> {
+pub(super) fn decode_coords(geom: &[u32]) -> Vec<(i32, i32)> {
     let mut coords = Vec::new();
     let (mut cx, mut cy) = (0i32, 0i32);
     let mut i = 0;
@@ -170,72 +353,9 @@ fn equivalence_fixture(path: &Path) {
     );
 }
 
-/// Byte-level anchor for the H3(b) export restructure: the whole archive
-/// (header + directory + metadata + tile data) must hash to the value
-/// produced by the pre-refactor per-zoom `BTreeMap` implementation. The
-/// reference hash was captured from that implementation (commit b8a1635)
-/// on this exact fixture before the partitioned-streaming rewrite.
-///
-/// REPIN (issue #112): the MVT winding fix (`orient_polygon_for_mvt` now
-/// emits spec-compliant positive-area exterior rings) intentionally
-/// changed polygon command bytes; the hash was re-captured from the
-/// fixed encoder. The anchor still guards the export restructure — the
-/// partition-invariance test alongside it is unchanged.
-///
-/// REPIN (rename gpq-tiles → tylertoo): the archive metadata embeds
-/// `"generator":"tylertoo"` (was `"gpq-tiles"`) — the only output-bound
-/// byte change from the rename, so the hash was re-captured on the same
-/// fixture. The export logic is unchanged.
-///
-/// REPIN (clustered header flag honesty): the header's `clustered` byte
-/// (offset 96) now reflects the directory's actual offset layout instead
-/// of a hardcoded `true` — this fixture's 13-tile export adds tiles
-/// zoom-by-zoom in row-major order, which is not tile-id order, so the
-/// byte flips `1` -> `0`. Verified this is the *only* byte that moved:
-/// flipping byte 96 of the new archive back to `1` reproduces the prior
-/// hash (`0dfdf8a0bb941a0c`) exactly. No tile data, directory entry, or
-/// metadata byte changed.
-///
-/// REPIN (#506, tile-id-ordered export): tiles are now added to the
-/// writer in ascending PMTiles tile-id (Hilbert) order per zoom instead
-/// of row-major `(x, y)` order, so the on-disk directory and tile-data
-/// layout changes even though the tile *set* does not — hence a new
-/// archive hash. Verified before re-blessing (both checks below already
-/// assert `total_tiles == 13` and every counted tile has features > 0,
-/// so this note only adds the two checks those don't cover):
-/// * `verify_clustered(path)` and `header.clustered` are both now
-///   `true` for this archive (they were both honestly `false` before
-///   #506, per the REPIN note above and `pmtiles_clustered.rs`).
-/// * Per-tile MVT **content** is unchanged: dumping
-///   `z/x/y -> hash(decompressed tile bytes)` for all 13 tiles on this
-///   exact fixture, on the pre-#506 tree and on this tree, produces the
-///   same 13 `(z, x, y)` keys with the same 13 content hashes in both
-///   dumps — the only difference between the two runs is
-///   `clustered: false -> true`. Only the ORDER tiles were written in
-///   (and therefore their byte offsets) changed, not what any tile
-///   contains.
-///
-/// REPIN (#459, tail-directory layout): export now writes the archive in
-/// the tail layout — `header | root | zero padding | tile data @16384 |
-/// metadata | leaves` — so that a checkpoint rewrites only the prefix and
-/// the tail instead of re-copying every tile byte. The *sections* moved;
-/// nothing inside them did. Verified before re-blessing by dumping both
-/// trees on this exact fixture (pre-change `ce11a1d5f51410d2`, this tree
-/// `16b372437283d228`):
-/// * All 13 `z/x/y -> hash(decompressed tile bytes)` pairs are identical,
-///   same 13 keys, same 13 hashes, same lengths.
-/// * The whole **tile-data section** hashes the same on both trees
-///   (`68c6b75f056eb29f`, 1303 bytes) — byte-for-byte, in the same order.
-/// * The root directory (`4e367810b90b24df`) and the compressed metadata
-///   (`4c71bb05cb6e3e99`) are unchanged too; directory entry offsets are
-///   relative to `tile_data_offset`, so moving the section does not
-///   rewrite them.
-/// * `clustered` and `verify_clustered()` are both still `true`.
-///
-/// The only differences: `tile_data_offset` 348 -> 16384, and the file
-/// grows by the 16,201 zero bytes of prefix padding (1651 -> 17852). That
-/// padding is the one slack go-pmtiles' `verify` accepts (verify.go
-/// L84-89) — `pmtiles verify` passes on the new archive.
+/// Byte-level anchor for the export: the whole archive (header + directory +
+/// metadata + tile data) must hash to the pinned value. Re-pin it only for an
+/// intended output change, and say why in the PR.
 #[test]
 fn export_archive_matches_pre_refactor_reference() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -250,24 +370,11 @@ fn export_archive_matches_pre_refactor_reference() {
         ..Default::default()
     };
     let report = export_pmtiles(tin.path(), tout.path(), &opts).unwrap();
-    // 12 before the tile-buffer fix. The buffer is now the tile pixels it
-    // always claimed to be (8 px = 128 MVT units, not 8), and membership
-    // comes from the buffer-expanded bbox, so one more tile carries seam
-    // overlap and every seam-adjacent tile's bytes change. Re-blessed
-    // deliberately -- this reference guards against UNINTENDED byte drift.
     assert_eq!(report.total_tiles, 13);
     let bytes = std::fs::read(tout.path()).unwrap();
     assert_eq!(
         format!("{:016x}", crate::dedup::TileHasher::hash(&bytes)),
-        // RE-BLESSED (#459): the archive's SECTIONS moved (tail layout),
-        // its contents did not -- the tile-data section, root directory
-        // and metadata all hash the same as before. See the REPIN note
-        // above this test for the full before/after evidence.
-        // #443: default features no longer carry tile-local ids.
-        // RE-BLESSED: gzip moved from zlib-rs to libdeflate (level 6).
-        // The compressed bytes changed; the tiles under them did not
-        // (the same tree with zlib-rs still hashes caf04e1922c86b7b).
-        "6184eb9615bf50b8",
+        "acc594045c7350e7",
         "archive bytes diverged from the pre-refactor reference"
     );
 
@@ -337,14 +444,9 @@ fn export_archive_matches_pre_refactor_reference() {
 /// same file-side re-derivation the header's own `clustered` byte is
 /// checked against.
 ///
-/// Since #516 landed, `verify_clustered` *is* the strict walk — every
-/// first-seen offset must equal the running end of the data written so
-/// far, and a repeated offset must name a whole prior tile — so this
-/// test pins the tool's rule through the shared
-/// [`crate::pmtiles_writer::offsets_are_clustered`] predicate rather
-/// than re-implementing it. What remains to check separately is byte
-/// accounting: the predicate proves no entry lands in a gap, not that
-/// the section has no trailing bytes nothing references.
+/// `verify_clustered` proves no entry lands in a gap (#516). What remains to
+/// check separately is byte accounting: that the section has no trailing bytes
+/// nothing references.
 #[test]
 fn export_emits_tiles_in_ascending_tile_id() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -408,12 +510,8 @@ fn export_emits_tiles_in_ascending_tile_id() {
          it is not"
     );
 
-    // ...and the same rule go-pmtiles `verify` is written to express,
-    // pinned through the shared predicate rather than a third hand-rolled
-    // walk (#516 review). Before #516 this test re-implemented the strict
-    // walk because `verify_clustered` was laxer than the tool; #516 made
-    // the library-side helper strict, so the hand-rolled copy would only
-    // drift from the thing it is meant to pin.
+    // ...and the same rule go-pmtiles `verify` is written to express, through
+    // the shared predicate (#516).
     assert!(
         offsets_are_clustered(entries.iter().map(|e| (e.offset, u64::from(e.length)))),
         "out-of-order entry in clustered archive (first tile id {}, z/x/y {:?}): \
@@ -468,7 +566,7 @@ fn export_header_clustered_is_true() {
     );
 }
 
-/// The archive must be byte-identical regardless of partitioning:
+/// The archive must be byte-identical however it is partitioned:
 /// `target=1` forces (roughly) one partition per tile — the maximum
 /// partition count and maximal per-partition band re-reads — and must
 /// produce exactly the bytes of the default (large-target) export. With
@@ -501,7 +599,7 @@ fn partitioned_export_is_partition_invariant() {
 }
 
 /// The auto memory preflight (#303): pure decision function, exercised
-/// across the RAM/core grid the way #294's `auto_backing` tests are.
+/// across the RAM/core grid.
 #[test]
 fn auto_partition_wave_memory_preflight() {
     const MIB: u64 = 1024 * 1024;
@@ -547,8 +645,7 @@ fn auto_partition_wave_memory_preflight() {
     );
     // 1 GiB avail → 512 MiB budget → 8 slots.
     assert_eq!(auto_partition_wave(64, MemoryProfile::Auto, &avail(GIB)), 8);
-    // Very tight RAM floors at MIN, never below (historical width; its
-    // worst-case transient is small and known-safe).
+    // Very tight RAM floors at MIN, never below.
     assert_eq!(
         auto_partition_wave(
             16,
@@ -623,24 +720,23 @@ fn partitions_with_members(counts: &[usize]) -> Vec<Partition> {
 fn memory_safe_wave_members_prices_one_member() {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-    let dense_bytes = Some(member_resident_bytes(600, 0));
+    let dense = Some(MemberPrice::flat(member_resident_bytes(600, 0)));
     let budget = MemoryBudget::with_available(Some(54 * GIB));
-    let cap = memory_safe_wave_members(dense_bytes, MemoryProfile::Auto, &budget);
+    let cap = memory_safe_wave_members(dense, 0, MemoryProfile::Auto, &budget);
     // 0.5 × 54 GiB at ~1424 B/member ≈ 20M members: the Brazil level
     // that OOM'd at wave 16 (one 6.5M-member partition) fits 3 of them.
     assert_eq!(cap / 6_500_000, 3, "cap {cap}");
 
-    // Fallbacks keep prior behaviour: unknown or zero member size, and
-    // speed, put no member cap on a wave.
-    for bytes in [None, Some(0)] {
-        assert_eq!(
-            memory_safe_wave_members(bytes, MemoryProfile::Auto, &budget),
-            usize::MAX
-        );
-    }
+    // Fallbacks keep prior behaviour: an unknown member size, and speed,
+    // put no member cap on a wave.
+    assert_eq!(
+        memory_safe_wave_members(None, 0, MemoryProfile::Auto, &budget),
+        usize::MAX
+    );
     assert_eq!(
         memory_safe_wave_members(
-            dense_bytes,
+            dense,
+            0,
             MemoryProfile::Auto,
             &MemoryBudget::with_available(Some(8))
         ),
@@ -649,7 +745,8 @@ fn memory_safe_wave_members_prices_one_member() {
     );
     assert_eq!(
         memory_safe_wave_members(
-            dense_bytes,
+            dense,
+            0,
             MemoryProfile::Speed,
             &MemoryBudget::with_available(Some(1 << 20))
         ),
@@ -657,7 +754,8 @@ fn memory_safe_wave_members_prices_one_member() {
         "speed keeps the ceiling: no memory cap (#788)"
     );
     let unprobed = memory_safe_wave_members(
-        dense_bytes,
+        dense,
+        0,
         MemoryProfile::Auto,
         &MemoryBudget::with_available(None),
     );
@@ -665,6 +763,38 @@ fn memory_safe_wave_members_prices_one_member() {
         unprobed < cap,
         "unprobeable RAM is priced by the budget's 4 GiB fallback allowance, not uncapped: {unprobed}"
     );
+}
+
+/// #870: a wave is charged the packed members it holds, and the encode's
+/// workspace only for the tiles that can encode at once.
+#[test]
+fn a_member_cap_charges_the_encode_for_the_densest_tiles_only() {
+    let member = MemberPrice {
+        held: 1_000,
+        encode: 3_000,
+        measured: 0,
+    };
+    let budget = MemoryBudget::with_available(Some(80_000_000));
+    let bytes = export_collect_bytes(MemoryProfile::Auto, &budget);
+    let cap =
+        |encoding| memory_safe_wave_members(Some(member), encoding, MemoryProfile::Auto, &budget);
+    // One tile at a time, or every member encoding: the all-in price.
+    assert_eq!(cap(usize::MAX), 10_000);
+    assert_eq!(cap(10_000), 10_000);
+    assert_eq!(cap(2_000), 34_000);
+    assert_eq!(cap(0), 40_000);
+    // The most that fit, whichever term binds.
+    for encoding in [0, 1, 777, 9_999, 10_000, 10_001, 50_000] {
+        let cost = |m: usize| m as u64 * member.held + m.min(encoding) as u64 * member.encode;
+        assert!(cost(cap(encoding)) <= bytes && cost(cap(encoding) + 1) > bytes);
+        let mean = member.mean(cap(encoding), encoding);
+        assert!(mean * cap(encoding) as u64 >= cost(cap(encoding)));
+    }
+    let cores = crate::overview::convert::run_cores().unwrap();
+    let open = cores + cores.div_ceil(4);
+    let counts = (0..open + 5).map(|i| if i < 5 { 1 } else { 10 });
+    assert_eq!(encoding_members(counts), 10 * open);
+    assert_eq!(encoding_members([3, 4]), 7);
 }
 
 /// #876: a wave is cut by the members actually in it, so one dense
@@ -824,10 +954,9 @@ fn densest_tile_over_limit_refuses_only_what_no_wave_fits() {
         "z0/0/0",
         "GiB",
         "MemAvailable",
-        "--partition-wave",
         "Rebuild the overview",
         "--verbatim",
-        "--point-thinning 4",
+        "--point-thinning",
         "--min-zoom",
         SKIP_MEMORY_PREFLIGHT_ENV,
     ] {
@@ -974,57 +1103,52 @@ fn check_levels_fit_refuses_only_hard_figures() {
 /// override the same file exports.
 #[test]
 fn dense_tile_refusal_writes_nothing() {
-    for mode in [Mode::Duplicating, Mode::Partitioning] {
-        let input = tempfile::NamedTempFile::new().unwrap();
-        level_group_fixture(input.path(), mode);
-        let opts = ExportOptions {
-            layer_name: "dense".to_string(),
-            ..Default::default()
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let run = |name: &str, source| {
-            let out = dir.path().join(name);
-            let res = export_pmtiles_run(
-                input.path(),
-                &out,
-                &opts,
-                DEFAULT_PARTITION_TARGET,
-                &Pass2Knobs {
-                    memory_limit: Some(limit(1, source)),
-                    ..knobs(false, None, true)
-                },
-            );
-            (res, out)
-        };
+    let input = tempfile::NamedTempFile::new().unwrap();
+    level_group_fixture(input.path());
+    let opts = ExportOptions {
+        layer_name: "dense".to_string(),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let run = |name: &str, source| {
+        let out = dir.path().join(name);
+        let res = export_pmtiles_run(
+            input.path(),
+            &out,
+            &opts,
+            DEFAULT_PARTITION_TARGET,
+            &Pass2Knobs {
+                memory_limit: Some(limit(1, source)),
+                ..knobs(false, None, true)
+            },
+        );
+        (res, out)
+    };
 
-        let (res, out) = run("refused.pmtiles", MemoryLimitSource::MemAvailable);
-        let err = res.err().expect("no tile fits in 1 byte");
-        let ExportError::TileExceedsMemory {
-            members,
-            estimate_bytes,
-            ..
-        } = err
-        else {
-            panic!("{mode:?}: wrong error: {err}");
-        };
-        // Each member is priced at its stored bytes on top of the base.
-        assert!(
-            estimate_bytes > members as u64 * MEMBER_BASE_BYTES,
-            "{mode:?}: {estimate_bytes} B for {members} members"
-        );
-        assert!(
-            !out.exists(),
-            "{mode:?}: a refused export writes no archive"
-        );
-        assert!(
-            !out.with_extension("pmtiles.partial").exists(),
-            "{mode:?}: a refused export leaves no .partial"
-        );
+    let (res, out) = run("refused.pmtiles", MemoryLimitSource::MemAvailable);
+    let err = res.err().expect("no tile fits in 1 byte");
+    let ExportError::TileExceedsMemory {
+        members,
+        estimate_bytes,
+        ..
+    } = err
+    else {
+        panic!("wrong error: {err}");
+    };
+    // Each member is priced at its stored bytes on top of the base.
+    assert!(
+        estimate_bytes > members as u64 * MEMBER_BASE_BYTES,
+        "{estimate_bytes} B for {members} members"
+    );
+    assert!(!out.exists(), "a refused export writes no archive");
+    assert!(
+        !out.with_extension("pmtiles.partial").exists(),
+        "a refused export leaves no .partial"
+    );
 
-        let (res, out) = run("override.pmtiles", MemoryLimitSource::Override);
-        res.unwrap_or_else(|e| panic!("{mode:?}: the override only warns: {e}"));
-        assert!(out.exists(), "{mode:?}");
-    }
+    let (res, out) = run("override.pmtiles", MemoryLimitSource::Override);
+    res.unwrap_or_else(|e| panic!("the override only warns: {e}"));
+    assert!(out.exists());
 }
 
 #[test]
@@ -1087,45 +1211,52 @@ fn export_wave_width_is_byte_invariant() {
 
 /// #876: the auto guard cuts waves by the members in them, so a tight
 /// budget gives a level waves of different widths. The archive must
-/// still be the bytes of an explicit one-partition wave, in both the
-/// duplicating (per-wave reads) and partitioning (#235 store) modes, RAM
-/// or spill.
+/// still be the bytes of an explicit one-partition wave.
 #[test]
 fn uneven_auto_waves_are_byte_invariant() {
     let mut uneven = 0;
-    let fixtures: [fn(&Path); 2] = [equivalence_fixture, partitioning_equivalence_fixture];
-    for fixture in fixtures {
-        let input = tempfile::NamedTempFile::new().unwrap();
-        fixture(input.path());
-        let run = |partition_wave: usize, available: Option<u64>| {
-            let opts = ExportOptions {
-                layer_name: "ref".to_string(),
-                partition_wave,
-                ..Default::default()
-            };
-            let out = tempfile::NamedTempFile::new().unwrap();
-            let run = export_pmtiles_run(
-                input.path(),
-                out.path(),
-                &opts,
-                1,
-                &Pass2Knobs {
-                    budget_available: available,
-                    ..knobs(false, None, true)
-                },
-            )
-            .unwrap();
-            (std::fs::read(out.path()).unwrap(), run.wave_starts)
+    let input = tempfile::NamedTempFile::new().unwrap();
+    // One dense tile among single points.
+    let points = |n: usize| -> Vec<Geometry<f64>> {
+        let dense = std::iter::repeat_n((-120.0, 40.0), n);
+        let lone = (0..12).map(|i| (f64::from(i) * 28.0 - 165.0, -30.0));
+        (dense.chain(lone).map(|p| Geometry::Point(p.into()))).collect()
+    };
+    write_fixture(
+        input.path(),
+        &[
+            ((0..13).collect(), points(1)),
+            ((0..212).collect(), points(200)),
+        ],
+    );
+    let run = |partition_wave: usize, available: Option<u64>| {
+        let opts = ExportOptions {
+            layer_name: "ref".to_string(),
+            partition_wave,
+            ..Default::default()
         };
-        let (reference, _) = run(1, Some(100 << 30));
-        for shift in 10..=34 {
-            let (bytes, starts) = run(PARTITION_WAVE_AUTO, Some(1 << shift));
-            assert_eq!(bytes, reference, "budget 2^{shift}");
-            uneven += starts
-                .iter()
-                .filter(|s| s.windows(3).any(|w| w[1] - w[0] != w[2] - w[1]))
-                .count();
-        }
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let run = export_pmtiles_run(
+            input.path(),
+            out.path(),
+            &opts,
+            1,
+            &Pass2Knobs {
+                budget_available: available,
+                ..knobs(false, None, true)
+            },
+        )
+        .unwrap();
+        (std::fs::read(out.path()).unwrap(), run.wave_starts)
+    };
+    let (reference, _) = run(1, Some(100 << 30));
+    for shift in 10..=34 {
+        let (bytes, starts) = run(PARTITION_WAVE_AUTO, Some(1 << shift));
+        assert_eq!(bytes, reference, "budget 2^{shift}");
+        uneven += starts
+            .iter()
+            .filter(|s| s.windows(3).any(|w| w[1] - w[0] != w[2] - w[1]))
+            .count();
     }
     assert!(uneven > 0, "no budget cut a level into uneven waves");
 }
@@ -1162,7 +1293,6 @@ proptest::proptest! {
             encode_quantized: 0,
             oversized: false,
             valve: ValveTally::default(),
-            fill: FillTally::default(),
         };
         let gate = InFlight {
             queue: QueueCharge::new(overlap, price),
@@ -1177,8 +1307,8 @@ proptest::proptest! {
             for &(members, tiles, bytes) in wave {
                 let tiles: Vec<EncodedTile> = (0..tiles).map(|_| tile(bytes)).collect();
                 let before = held();
-                admitted.encoded(members, &tiles);
                 let kept = gate.queued_share(members, &tiles);
+                proptest::prop_assert_eq!(admitted.encoded(members, &tiles), kept);
                 if overlap && price.unwrap_or(0) == 0 && !tiles.is_empty() {
                     proptest::prop_assert_eq!(kept, members);
                 }
@@ -1191,10 +1321,10 @@ proptest::proptest! {
             if k == failed {
                 let before = held();
                 drop(admitted);
+                gate.release(share);
                 proptest::prop_assert_eq!(held(), before - share);
             } else {
-                queued.push(admitted.take_queued());
-                proptest::prop_assert_eq!(*queued.last().unwrap(), share);
+                queued.push(share);
                 drop(admitted);
             }
         }
@@ -1361,18 +1491,22 @@ fn a_single_wave_level_joins_the_open_group_when_it_alone_fits_the_cap() {
     assert_eq!(plan_level_groups(&over, 40, (true, true)), vec![0..2, 2..3]);
 }
 
-/// #817: a group's members in flight never exceed the export's largest
-/// wave, or the narrowest wave of full partitions when that is larger,
-/// plus the slack, and never the member cap.
+/// #817: under `bounded` a group's members in flight never exceed the
+/// export's largest wave plus the slack, and never the member cap. `auto`
+/// and `speed` hold up to the member cap, however small the waves are.
 #[test]
-fn the_in_flight_cap_is_the_largest_wave() {
+fn the_in_flight_cap_is_the_largest_wave_under_bounded() {
     let plans = vec![
         plan_with_members(3, &[10], 6),
         plan_with_members(4, &[20], 6),
         plan_with_members(5, &[30], 6),
     ];
     let cap = |member_cap, plans: &[LevelPlan], target| {
-        group_schedule(member_cap, plans, target, MemoryProfile::Auto)
+        for profile in [MemoryProfile::Auto, MemoryProfile::Speed] {
+            let gate = group_schedule(member_cap, plans, target, profile).1;
+            assert_eq!((gate.cap, gate.single_wave_cap), (member_cap, member_cap));
+        }
+        group_schedule(member_cap, plans, target, MemoryProfile::Bounded)
             .1
             .cap
     };
@@ -1385,12 +1519,7 @@ fn the_in_flight_cap_is_the_largest_wave() {
         plan_with_members(5, &[3; 12], 6),
     ];
     assert_eq!(cap(100, &multi, 1), with_wave_slack(18));
-    // The narrowest wave of full partitions is the floor, and the serial
-    // cap stays 0.
-    assert_eq!(
-        cap(1_000, &plans, 64),
-        with_wave_slack(64 * PARTITION_WAVE_MIN)
-    );
+    // The serial cap stays 0.
     assert_eq!(cap(0, &plans, 64), 0);
 }
 
@@ -1437,12 +1566,7 @@ fn bounded_admits_the_next_wave_beside_the_last_partitions_of_the_one_before() {
     let narrowed = vec![plan_with_members(5, &[4; 16], 2)];
     let (_, gate) = group_schedule(1_000, &narrowed, 100, MemoryProfile::Bounded);
     assert_eq!(gate.cap, with_wave_slack(8));
-    // Auto takes the same slack; a member cap below the wave still
-    // bounds it.
-    assert_eq!(
-        group_schedule(1_000, &plans, 1, MemoryProfile::Auto).1.cap,
-        36
-    );
+    // A member cap below the wave still bounds it.
     assert_eq!(
         group_schedule(30, &plans, 1, MemoryProfile::Bounded).1.cap,
         30
@@ -1491,6 +1615,152 @@ fn in_flight_admits_a_level_only_within_the_cap() {
     assert_eq!(*gate.held.lock().unwrap(), 0);
 }
 
+/// A point member of `row` property bytes.
+fn weighing(row: usize) -> Run {
+    let text = PropertyValue::String("x".repeat(row));
+    packed(Member {
+        key: 0,
+        seq: 0,
+        rank: 0,
+        geom: placed(&Geometry::Point(Point::new(0.0, 0.0))),
+        props: SharedProps::pack(vec![Arc::from("p")].into(), [Some(text)]),
+        id: None,
+        bbox: GapBox::NONE,
+        layer: 0,
+    })
+}
+
+proptest::proptest! {
+    /// Whatever its members weigh against the price behind the cap, a wave is
+    /// charged at least their bytes, so only the newest wave can pass the cap.
+    #[test]
+    fn in_flight_charges_the_bytes_its_members_hold(
+        waves in proptest::collection::vec(
+            proptest::collection::vec(proptest::collection::vec(0usize..3_000, 0..8), 1..4),
+            1..8,
+        ),
+        price in 1u64..2_000,
+        cap in 1usize..64,
+    ) {
+        let gate = InFlight {
+            queue: QueueCharge::Bytes(price),
+            ..InFlight::new(cap)
+        };
+        let mut open: Vec<(Admitted<'_>, Vec<usize>, usize)> = Vec::new();
+        for wave in waves {
+            let planned: usize = wave.iter().map(Vec::len).sum();
+            while !open.is_empty() && gate.held() + gate.charge(planned, *gate.lock_mean()) > cap {
+                let (admitted, parts, _) = open.remove(0);
+                parts.into_iter().for_each(|n| _ = admitted.encoded(n, &[]));
+                proptest::prop_assert_eq!(admitted.charged(), 0);
+            }
+            let mut admitted = gate.admit(planned);
+            let buckets: Vec<Vec<Run>> = wave
+                .iter()
+                .map(|part| part.iter().map(|&row| weighing(row)).collect())
+                .collect();
+            admitted.collected(&buckets);
+            let bytes = buckets.iter().flatten().map(|run| run.price).sum();
+            let parts = buckets.iter().map(Vec::len).collect();
+            open.push((admitted, parts, bytes));
+            let held: usize = open.iter().map(|w| w.2).sum();
+            proptest::prop_assert!(gate.held() as u64 * price >= held as u64);
+            proptest::prop_assert!((held - bytes) as u64 <= cap as u64 * price);
+        }
+        drop(open);
+        proptest::prop_assert_eq!(gate.held(), 0);
+    }
+}
+
+/// Points whose `name` is `text(row)`, at levels of `rows` rows each.
+fn write_named(path: &Path, rows: &[usize], text: impl Fn(usize) -> String) {
+    let schema = Arc::new(source_schema());
+    let file = Levels {
+        row_group_rows: 512,
+        ..Levels::every_other(rows.len())
+    };
+    let batches = rows.iter().map(|&n| {
+        let at = |k: usize| Point::new(-170.0 + (k % 340) as f64, -60.0 + (k / 340) as f64);
+        let points: Vec<_> = (0..n).map(|k| Geometry::Point(at(k))).collect();
+        let ids: Vec<i64> = (0..n as i64).map(|k| k + (1 << 60)).collect();
+        let mut columns = batch(&schema, &ids, &points).columns().to_vec();
+        columns[1] = Arc::new(StringArray::from_iter_values((0..n).map(&text)));
+        RecordBatch::try_new(schema.clone(), columns).unwrap()
+    });
+    write_levels(path, file, batches);
+}
+
+/// #870: the footer counts a repeated string once, a member each time.
+#[test]
+fn a_member_of_repeated_strings_is_priced_at_its_bytes() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    write_named(input.path(), &[10, 4_000], |k| {
+        format!("{}", k % 3).repeat(4_000)
+    });
+    let reader = OverviewFile::open(input.path()).unwrap();
+    assert!(reader.finest_level_mean_row_bytes().unwrap() < 200);
+    let published = PublishedNames::identity();
+    let sampled = sampled_member_bytes(&reader, &published).unwrap();
+    assert!(sampled.unwrap() > 4_000);
+    let reported = published.wide_columns.lock().unwrap();
+    assert!(reported.is_empty(), "a sample is not an export");
+}
+
+/// #870: no wave is charged less than its members hold, also where they
+/// weigh more than the sampled ones.
+#[test]
+fn a_level_group_charges_every_wave_its_bytes() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    // Light where a price is measured: the coarse levels and the middle row group.
+    write_named(input.path(), &[40, 400, 6_000], |k| {
+        let heavy = k >= 400 && !(2_000..4_000).contains(&k);
+        "x".repeat(if heavy { 4_000 } else { 1 })
+    });
+    let opts = ExportOptions {
+        layer_name: "names".to_string(),
+        ..Default::default()
+    };
+    let run = |concurrent_levels: bool| {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let knobs = Pass2Knobs {
+            budget_available: Some(64 << 30),
+            ..knobs(false, None, concurrent_levels)
+        };
+        let run = export_pmtiles_run(input.path(), out.path(), &opts, 500, &knobs).unwrap();
+        (std::fs::read(out.path()).unwrap(), run.work.wave_charges)
+    };
+    let (bytes, charges) = run(true);
+    assert!(charges.len() > 2, "{charges:?}");
+    assert!(charges.iter().all(|&(c, held)| c >= held), "{charges:?}");
+    assert_eq!(bytes, run(false).0);
+}
+
+/// However many partitions wait to be encoded, a worker takes up few inside
+/// each other (`stealing_map` checks the depth in a debug build).
+#[test]
+fn partitions_do_not_nest_on_a_workers_stack() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let level = |l: i64| -> (Vec<i64>, Vec<Geometry<f64>>) {
+        let at = |k: i64| Point::new((k % 80) as f64 * 4.4 - 175.0, (k / 80) as f64 * 3.0 - 70.0);
+        let pts = (0..3_200).map(|k| Geometry::Point(at(k))).collect();
+        ((0..3_200).map(|k| l * 10_000 + k).collect(), pts)
+    };
+    write_grouped_fixture(input.path(), &[level(0), level(1), level(2)], 512);
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let opts = ExportOptions {
+        layer_name: "many".to_string(),
+        ..Default::default()
+    };
+    export_pmtiles_run(
+        input.path(),
+        out.path(),
+        &opts,
+        20,
+        &knobs(false, None, true),
+    )
+    .unwrap();
+}
+
 /// #817: small single-wave levels whose summed members exceed the
 /// largest wave still form one concurrent group: the cap bounds members
 /// in flight, not the group.
@@ -1503,12 +1773,7 @@ fn small_levels_stay_one_concurrent_group() {
             .collect();
         ((0..5).map(|k| l * 10 + k).collect(), pts)
     };
-    write_mode_fixture(
-        input.path(),
-        &[level(0), level(1), level(2), level(3)],
-        Mode::Duplicating,
-        64,
-    );
+    write_grouped_fixture(input.path(), &[level(0), level(1), level(2), level(3)], 64);
     let opts = ExportOptions {
         layer_name: "small".to_string(),
         partition_wave: 64,
@@ -1534,17 +1799,17 @@ fn small_levels_stay_one_concurrent_group() {
 
 /// #817: a multi-wave level joins the level group before it and its
 /// waves run through the group's pipeline, so the next wave is read
-/// while one encodes; under `bounded` too since #815.
+/// while one encodes.
 #[test]
 fn multi_wave_levels_overlap_their_waves() {
     let input = tempfile::NamedTempFile::new().unwrap();
     let pts = |n: usize, l: i64| -> (Vec<i64>, Vec<Geometry<f64>>) {
         let g = (0..n)
-            .map(|k| Geometry::Point(Point::new(-150.3 + k as f64 * 70.0, -40.3)))
+            .map(|k| Geometry::Point(Point::new(-150.3 + k as f64 * 70.0, -40.5)))
             .collect();
         ((0..n as i64).map(|k| l * 10 + k).collect(), g)
     };
-    write_mode_fixture(input.path(), &[pts(1, 0), pts(5, 1)], Mode::Duplicating, 64);
+    write_grouped_fixture(input.path(), &[pts(1, 0), pts(5, 1)], 64);
     let run = |profile: MemoryProfile, concurrent_levels: bool| {
         let opts = ExportOptions {
             layer_name: "waves".to_string(),
@@ -1592,12 +1857,7 @@ fn level_store_fills_beside_the_previous_level_encode() {
             .collect();
         ((0..n as i64).map(|k| l * 10 + k).collect(), g)
     };
-    write_mode_fixture(
-        input.path(),
-        &[pts(1, 0), pts(5, 1), pts(5, 2)],
-        Mode::Duplicating,
-        64,
-    );
+    write_grouped_fixture(input.path(), &[pts(1, 0), pts(5, 1)], 64);
     let run = |profile: MemoryProfile, concurrent_levels: bool| {
         let opts = ExportOptions {
             layer_name: "waves".to_string(),
@@ -1621,12 +1881,12 @@ fn level_store_fills_beside_the_previous_level_encode() {
     };
     let (serial_bytes, _) = run(MemoryProfile::Auto, false);
     for (profile, beside) in [
-        (MemoryProfile::Auto, 2),
-        (MemoryProfile::Speed, 2),
+        (MemoryProfile::Auto, 1),
+        (MemoryProfile::Speed, 1),
         (MemoryProfile::Bounded, 0),
     ] {
         let (bytes, run) = run(profile, true);
-        assert_eq!(run.level_groups, vec![0..3], "{profile:?}");
+        assert_eq!(run.level_groups, vec![0..2], "{profile:?}");
         assert_eq!(run.work.fills_beside_encode, beside, "{profile:?}");
         assert_eq!(bytes, serial_bytes, "{profile:?}");
     }
@@ -1643,7 +1903,7 @@ fn a_stalled_coarse_wave_bounds_the_encoded_waves_queued_behind_it() {
     let levels: Vec<(Vec<i64>, Vec<Geometry<f64>>)> = (0..7)
         .map(|l| (vec![l], vec![Geometry::Point(Point::new(37.123, 23.456))]))
         .collect();
-    write_mode_fixture(input.path(), &levels, Mode::Duplicating, 64);
+    write_grouped_fixture(input.path(), &levels, 64);
     let run = |profile: MemoryProfile, concurrent_levels: bool| {
         let opts = ExportOptions {
             layer_name: "stall".to_string(),
@@ -1682,6 +1942,74 @@ fn a_stalled_coarse_wave_bounds_the_encoded_waves_queued_behind_it() {
     }
 }
 
+/// Waves behind a stalled one encode as far as the cap's bytes go under
+/// `auto`; `bounded` does not count what they queue, so it lets one wave
+/// ahead of the write.
+#[test]
+fn waves_behind_a_stalled_one_go_on_encoding_within_the_cap() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    // Two single-wave levels, then a z6 level of four waves: one member a
+    // tile and one tile a partition, far below the cap's bytes.
+    let point = |k: usize| {
+        let (x, y) = ((k % 64) as f64, (k / 64) as f64);
+        Geometry::Point(Point::new(-177.3 + 5.625 * x, -60.3 + 8.0 * y))
+    };
+    let tiles = 4 * resolve_partition_wave(PARTITION_WAVE_AUTO);
+    write_grouped_fixture(
+        input.path(),
+        &[
+            (vec![0], vec![point(0)]),
+            (vec![1], vec![point(1)]),
+            ((0..tiles as i64).collect(), (0..tiles).map(point).collect()),
+        ],
+        64,
+    );
+    let run = |profile: MemoryProfile, concurrent_levels: bool| {
+        let opts = ExportOptions {
+            layer_name: "stall".to_string(),
+            profile,
+            ..Default::default()
+        };
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let run = export_pmtiles_run(
+            input.path(),
+            out.path(),
+            &opts,
+            1,
+            &Pass2Knobs {
+                stall_first_wave: true,
+                budget_available: Some(64 << 30),
+                ..knobs(false, None, concurrent_levels)
+            },
+        )
+        .unwrap();
+        (std::fs::read(out.path()).unwrap(), run)
+    };
+    let (serial_bytes, serial) = run(MemoryProfile::Auto, false);
+    assert_eq!(serial.wave_starts[2].len(), 4);
+    for profile in [
+        MemoryProfile::Auto,
+        MemoryProfile::Speed,
+        MemoryProfile::Bounded,
+    ] {
+        let (bytes, run) = run(profile, true);
+        let queued = match profile {
+            _ if rayon::current_num_threads() == 1 => 0,
+            MemoryProfile::Bounded => 1,
+            _ => 5,
+        };
+        assert_eq!(run.work.peak_queued_waves, queued, "{profile:?}");
+        // The z6 store's fill reserves what can be in flight beside it, not
+        // the whole cap: the rest is the store's own.
+        let fills = &run.work.fill_grants;
+        assert!(
+            fills.len() == 1 && fills.iter().all(|&(held, units)| units <= held + tiles),
+            "{profile:?}: {fills:?}"
+        );
+        assert_eq!(bytes, serial_bytes, "{profile:?}");
+    }
+}
+
 /// An early fill's wave grant covers every member still in flight, even
 /// a preceding wave the gate let past its cap because nothing else was
 /// held.
@@ -1697,10 +2025,9 @@ fn early_fill_grant_covers_an_oversized_preceding_wave() {
     let edge: Vec<Geometry<f64>> = (0..5)
         .map(|k| Geometry::Point(Point::new(-150.3 + f64::from(k) * 70.0, -40.3)))
         .collect();
-    write_mode_fixture(
+    write_grouped_fixture(
         input.path(),
         &[((0..30).collect(), cluster), ((100..105).collect(), edge)],
-        Mode::Duplicating,
         64,
     );
     for profile in [
@@ -1744,60 +2071,42 @@ fn early_fill_grant_covers_an_oversized_preceding_wave() {
 /// uses when the member size and RAM are both known.
 #[test]
 fn level_group_member_cap_respects_the_wave_ram_budget() {
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * MIB;
-    // Unknown member size or RAM: the wave-shaped cap alone.
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let cap =
+        |held, affordable, profile| level_group_member_cap(16, 32_768, held, affordable, profile);
+    let wave = 16 * 32_768;
+    for profile in [MemoryProfile::Auto, MemoryProfile::Speed] {
+        // Unknown member size: the wave-shaped cap alone.
+        assert_eq!(cap(None, usize::MAX, profile), wave, "{profile:?}");
+        // A fixed number of packed bytes a slot, so cheap members leave room
+        // for the waves behind the one that encodes. Members too heavy for
+        // that keep the wave-shaped cap, and `bounded` always does.
+        assert_eq!(
+            cap(Some(300), usize::MAX, profile) as u64,
+            16 * GROUP_SLOT_BYTES / 300,
+            "{profile:?}"
+        );
+        assert_eq!(cap(Some(2_000), usize::MAX, profile), wave, "{profile:?}");
+        // An unmeasured member keeps room past one wave too: NZ parcels'
+        // estimate.
+        let estimate = held_member_bytes(None, Some(MemberPrice::flat(1_022)));
+        assert!(cap(estimate, usize::MAX, profile) > 2 * wave, "{profile:?}");
+    }
+    assert_eq!(cap(Some(300), usize::MAX, MemoryProfile::Bounded), wave);
+    // Tight RAM narrows it: 1 GiB x 0.5 / 2000 B resident = 268_435.
+    let tight = MemoryBudget::with_available(Some(GIB));
+    let affordable = |bytes| {
+        let price = Some(MemberPrice::flat(bytes));
+        memory_safe_wave_members(price, 0, MemoryProfile::Auto, &tight)
+    };
     assert_eq!(
-        level_group_member_cap(
-            6,
-            32_768,
-            None,
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(GIB)))
-        ),
-        6 * 32_768
-    );
-    assert_eq!(
-        level_group_member_cap(6, 32_768, Some(600), MemoryProfile::Auto, None),
-        6 * 32_768
-    );
-    // A member size of 0 is unknown too, not a free member.
-    assert_eq!(
-        level_group_member_cap(
-            6,
-            32_768,
-            Some(0),
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(0)))
-        ),
-        6 * 32_768
-    );
-    // Roomy RAM never widens past the wave-shaped cap.
-    assert_eq!(
-        level_group_member_cap(
-            6,
-            32_768,
-            Some(100),
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(256 * GIB)))
-        ),
-        6 * 32_768
-    );
-    // Tight RAM narrows it: 1 GiB × 0.5 / 2000 B resident = 268_435.
-    assert_eq!(
-        level_group_member_cap(
-            16,
-            32_768,
-            Some(2000),
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(GIB)))
-        ),
+        cap(Some(2000), affordable(2000), MemoryProfile::Auto),
         (GIB / 2 / 2000) as usize
     );
 }
 
-/// The three pass-2 paths the #647 tests run: the legacy per-wave read,
-/// and the single-read store under RAM and spill backing.
+/// The three pass-2 paths the #647 tests run: the per-wave reads, and a
+/// level's store under RAM and spill backing.
 const PASS2_PATHS: [(bool, Option<SinkBacking>); 3] = [
     (true, None),
     (false, Some(SinkBacking::Ram)),
@@ -1806,13 +2115,13 @@ const PASS2_PATHS: [(bool, Option<SinkBacking>); 3] = [
 
 /// Test knobs with the checkpoint throttle at zero, so a checkpoint is
 /// due after every level.
-fn knobs(
-    force_legacy_pass2: bool,
+pub(super) fn knobs(
+    per_wave_reads: bool,
     backing_override: Option<SinkBacking>,
     concurrent_levels: bool,
 ) -> Pass2Knobs {
     Pass2Knobs {
-        force_legacy_pass2,
+        per_wave_reads,
         backing_override,
         concurrent_levels,
         checkpoint_interval: Duration::ZERO,
@@ -1825,12 +2134,12 @@ fn knobs(
     }
 }
 
-/// Run the duplicating-mode wave path of [`equivalence_fixture`] with one
+/// Run the wave path of [`equivalence_fixture`] with one
 /// tile per partition and one partition per wave, so each multi-tile
 /// level takes several waves (#740's shape: more partitions than the wave
 /// is wide), on the production path. Returns the run and the per-level
 /// band row counts.
-fn multi_wave_duplicating_run() -> (Pass2Run, BTreeMap<usize, u64>) {
+fn multi_wave_run() -> (Pass2Run, BTreeMap<usize, u64>) {
     let input = tempfile::NamedTempFile::new().unwrap();
     equivalence_fixture(input.path());
     let out = tempfile::NamedTempFile::new().unwrap();
@@ -1916,12 +2225,12 @@ fn level_group_write_panic_does_not_hang() {
     }
 }
 
-/// #740 (read amplification): a duplicating-mode level split into several
+/// #740 (read amplification): a level split into several
 /// waves must read its band's rows once, not once per wave: re-reading
 /// each row group a wave's bbox touches multiplies the band read.
 #[test]
 fn multi_wave_level_reads_each_band_row_once() {
-    let (run, band_rows) = multi_wave_duplicating_run();
+    let (run, band_rows) = multi_wave_run();
     // One tile per partition and one partition per wave: a level of
     // several tiles takes several waves.
     assert!(
@@ -1934,7 +2243,7 @@ fn multi_wave_level_reads_each_band_row_once() {
     );
 }
 
-/// #740: a multi-wave duplicating level's single read, into a one-level
+/// #740: a multi-wave level's single read, into a one-level
 /// member store under either backing, writes the same archive and report
 /// as the per-wave reads, with narrow waves so levels take several.
 #[test]
@@ -1947,30 +2256,30 @@ fn multi_wave_level_single_read_matches_per_wave_reads() {
             partition_wave: wave,
             ..Default::default()
         };
-        let run = |force_legacy: bool, backing: Option<SinkBacking>| {
+        let run = |per_wave: bool, backing: Option<SinkBacking>| {
             let out = tempfile::NamedTempFile::new().unwrap();
             let run = export_pmtiles_run(
                 input.path(),
                 out.path(),
                 &opts,
                 target,
-                &knobs(force_legacy, backing, false),
+                &knobs(per_wave, backing, false),
             )
             .unwrap();
             (std::fs::read(out.path()).unwrap(), run)
         };
-        let (legacy_bytes, legacy) = run(true, None);
+        let (per_wave_bytes, per_wave) = run(true, None);
         for backing in [SinkBacking::Ram, SinkBacking::Spill] {
             let (bytes, single) = run(false, Some(backing));
             assert_eq!(
-                bytes, legacy_bytes,
+                bytes, per_wave_bytes,
                 "single read ({backing:?}, target {target}, wave {wave}) diverges"
             );
-            assert_eq!(single.report.zooms, legacy.report.zooms);
-            assert_eq!(single.report.total_tiles, legacy.report.total_tiles);
+            assert_eq!(single.report.zooms, per_wave.report.zooms);
+            assert_eq!(single.report.total_tiles, per_wave.report.total_tiles);
             if target == 1 && wave < 3 {
                 assert_ne!(
-                    single.work.band_rows_read, legacy.work.band_rows_read,
+                    single.work.band_rows_read, per_wave.work.band_rows_read,
                     "the per-wave oracle must re-read for this to test anything"
                 );
             }
@@ -1990,7 +2299,7 @@ fn multi_wave_level_store_spills_only_what_the_budget_cannot_hold() {
         partition_wave: 1,
         ..Default::default()
     };
-    let run = |force_legacy: bool, budget_available: Option<u64>| {
+    let run = |per_wave: bool, budget_available: Option<u64>| {
         let out = tempfile::NamedTempFile::new().unwrap();
         let run = export_pmtiles_run(
             input.path(),
@@ -1999,16 +2308,16 @@ fn multi_wave_level_store_spills_only_what_the_budget_cannot_hold() {
             1,
             &Pass2Knobs {
                 budget_available,
-                ..knobs(force_legacy, None, false)
+                ..knobs(per_wave, None, false)
             },
         )
         .unwrap();
         (std::fs::read(out.path()).unwrap(), run)
     };
-    let (legacy, _) = run(true, None);
+    let (per_wave, _) = run(true, None);
 
     let (bytes, roomy) = run(false, Some(100 << 30));
-    assert_eq!(bytes, legacy, "the in-RAM level store diverges");
+    assert_eq!(bytes, per_wave, "the in-RAM level store diverges");
     assert!(
         !roomy.work.level_spill_bytes.is_empty(),
         "the fixture must give some level several waves"
@@ -2020,7 +2329,7 @@ fn multi_wave_level_store_spills_only_what_the_budget_cannot_hold() {
     );
 
     let (bytes, tight) = run(false, Some(1 << 20));
-    assert_eq!(bytes, legacy, "the spilling level store diverges");
+    assert_eq!(bytes, per_wave, "the spilling level store diverges");
     assert!(
         tight.work.level_spill_bytes.values().any(|&b| b > 0),
         "a level the budget cannot hold must spill: {:?}",
@@ -2045,15 +2354,13 @@ fn multi_wave_level_store_spills_only_what_the_budget_cannot_hold() {
     }
 }
 
-/// The export-wide #235 store and the wave width follow the run's
-/// memory profile as convert's sinks do (#788): `speed` keeps the store
-/// in RAM and sizes the wave from the cores however tight the budget,
-/// `bounded` spills the store however roomy, `auto` decides from the
+/// The wave width follows the run's memory profile (#788): `speed` takes it
+/// from the cores however tight the budget, `auto` and `bounded` from the
 /// budget; the archive is the same bytes under all of them.
 #[test]
-fn export_store_and_wave_follow_the_memory_profile() {
+fn the_wave_width_follows_the_memory_profile() {
     let input = tempfile::NamedTempFile::new().unwrap();
-    partitioning_equivalence_fixture(input.path());
+    equivalence_fixture(input.path());
     let cores = std::thread::available_parallelism().map_or(PARTITION_WAVE_MIN, |n| n.get());
     let run = |profile: MemoryProfile, available: u64| {
         let opts = ExportOptions {
@@ -2073,44 +2380,18 @@ fn export_store_and_wave_follow_the_memory_profile() {
             },
         )
         .unwrap();
-        assert!(run.single_read, "the fixture must take the #235 store");
-        (
-            std::fs::read(out.path()).unwrap(),
-            run.store_backing,
-            run.ceiling_wave,
-        )
+        (std::fs::read(out.path()).unwrap(), run.ceiling_wave)
     };
-    let (reference, backing, _) = run(MemoryProfile::Auto, 100 << 30);
-    assert!(
-        matches!(backing, Some(SinkBacking::Ram)),
-        "auto with room: RAM"
-    );
-    let (bytes, backing, wave) = run(MemoryProfile::Auto, 1 << 20);
-    assert!(
-        matches!(backing, Some(SinkBacking::Spill)),
-        "auto when tight: spill"
-    );
-    assert_eq!(wave, PARTITION_WAVE_MIN, "auto when tight: the floor");
-    assert_eq!(bytes, reference);
-    let (bytes, backing, wave) = run(MemoryProfile::Speed, 1 << 20);
-    assert!(
-        matches!(backing, Some(SinkBacking::Ram)),
-        "speed: RAM however tight"
-    );
-    assert_eq!(
-        wave,
-        cores.max(PARTITION_WAVE_MIN),
-        "speed: the cores, no memory cap"
-    );
-    assert_eq!(bytes, reference);
-    let (bytes, backing, _) = run(MemoryProfile::Bounded, 100 << 30);
-    assert!(
-        matches!(backing, Some(SinkBacking::Spill)),
-        "bounded: spill however roomy"
-    );
-    assert_eq!(bytes, reference);
-    let (_, _, wave) = run(MemoryProfile::Bounded, 1 << 20);
-    assert_eq!(wave, PARTITION_WAVE_MIN, "bounded keeps main's memory cap");
+    let (reference, _) = run(MemoryProfile::Auto, 100 << 30);
+    for (profile, wave) in [
+        (MemoryProfile::Auto, PARTITION_WAVE_MIN),
+        (MemoryProfile::Speed, cores.max(PARTITION_WAVE_MIN)),
+        (MemoryProfile::Bounded, PARTITION_WAVE_MIN),
+    ] {
+        let (bytes, got) = run(profile, 1 << 20);
+        assert_eq!(got, wave, "{profile:?} when tight");
+        assert_eq!(bytes, reference, "{profile:?}");
+    }
 }
 
 /// The level store follows the run's memory profile (#788): `bounded`
@@ -2176,16 +2457,8 @@ fn antimeridian_partition_prunes_to_both_sides_only() {
     let between = Geometry::Point(Point::new(140.0, -42.0));
     let rows = vec![chatham, mainland, between];
     let input = tempfile::NamedTempFile::new().unwrap();
-    write_mode_fixture(
-        input.path(),
-        &[
-            (vec![0, 1, 2], rows.clone()),
-            (vec![0, 1, 2], rows.clone()),
-            (vec![0, 1, 2], rows),
-        ],
-        Mode::Duplicating,
-        1,
-    );
+    let level = (vec![0, 1, 2], rows);
+    write_grouped_fixture(input.path(), &[level.clone(), level.clone(), level], 1);
     // The fixture's levels are z2, z4 and z6.
     let (level, zoom) = (2, 6);
     let key = |x: f64, y: f64| {
@@ -2205,7 +2478,7 @@ fn antimeridian_partition_prunes_to_both_sides_only() {
         ..Default::default()
     };
     let out = tempfile::NamedTempFile::new().unwrap();
-    let legacy = export_pmtiles_run(
+    let per_wave = export_pmtiles_run(
         input.path(),
         out.path(),
         &opts,
@@ -2214,7 +2487,7 @@ fn antimeridian_partition_prunes_to_both_sides_only() {
     )
     .unwrap();
     assert_eq!(
-        legacy.work.band_rows_read.get(&level),
+        per_wave.work.band_rows_read.get(&level),
         Some(&3),
         "z{zoom}: each of the level's three row groups is read once, by the wave over its tiles"
     );
@@ -2222,14 +2495,10 @@ fn antimeridian_partition_prunes_to_both_sides_only() {
 
 /// #740 (parallelism): the per-row collect work (geometry decode,
 /// property materialization, member routing) must not run serially on
-/// the wave's consumer thread, outside the Rayon pool. On `origin/main`
-/// all of it does: only the clip is parallel, and the profiled collect
-/// keeps about 8 of 64 cores busy (moldova z0-14, 8.5 busy cores while
-/// the consumer is in `collect_wave`, the consumer itself busy 70% of
-/// that wall).
+/// the wave's consumer thread, outside the Rayon pool.
 #[test]
 fn wave_collect_does_no_per_row_work_on_the_consumer_thread() {
-    let (run, band_rows) = multi_wave_duplicating_run();
+    let (run, band_rows) = multi_wave_run();
     assert!(band_rows.values().sum::<u64>() > 0);
     assert_eq!(
         run.work.serial_collect_rows, 0,
@@ -2258,7 +2527,7 @@ fn band_batches_are_collected_in_groups() {
         })
         .collect();
     let ids: Vec<i64> = (0..20_000).collect();
-    write_fixture(input.path(), &[(ids, points)]);
+    write_grouped_fixture(input.path(), &[(ids, points)], 20_000);
     let opts = ExportOptions {
         layer_name: "ref".to_string(),
         ..Default::default()
@@ -2639,54 +2908,47 @@ fn size_bboxes_splits_a_batch_into_few_tasks() {
 }
 
 /// #647: running a group of levels concurrently is scheduling only. Every
-/// pass-2 path (duplicating per-wave reads, the partitioning legacy read,
-/// and the single-read store under both backings) must write the same
-/// bytes and report as the strictly serial level loop.
+/// pass-2 path (the per-wave reads, and the level store under both backings)
+/// must write the same bytes and report as the strictly serial level loop.
 #[test]
 fn concurrent_levels_are_byte_identical_to_serial() {
-    let t_dup = tempfile::NamedTempFile::new().unwrap();
-    equivalence_fixture(t_dup.path());
-    let t_part = tempfile::NamedTempFile::new().unwrap();
-    partitioning_equivalence_fixture(t_part.path());
-    for input in [t_dup.path(), t_part.path()] {
-        for (target, wave) in [(DEFAULT_PARTITION_TARGET, 6), (4, 16)] {
-            let opts = ExportOptions {
-                layer_name: "ref".to_string(),
-                partition_wave: wave,
-                ..Default::default()
+    let input = tempfile::NamedTempFile::new().unwrap();
+    equivalence_fixture(input.path());
+    for (target, wave) in [(DEFAULT_PARTITION_TARGET, 6), (4, 16)] {
+        let opts = ExportOptions {
+            layer_name: "ref".to_string(),
+            partition_wave: wave,
+            ..Default::default()
+        };
+        for (per_wave_reads, backing_override) in PASS2_PATHS {
+            let run = |concurrent_levels: bool| {
+                let out = tempfile::NamedTempFile::new().unwrap();
+                let run = export_pmtiles_run(
+                    input.path(),
+                    out.path(),
+                    &opts,
+                    target,
+                    &knobs(per_wave_reads, backing_override, concurrent_levels),
+                )
+                .unwrap();
+                (std::fs::read(out.path()).unwrap(), run)
             };
-            for (force_legacy_pass2, backing_override) in PASS2_PATHS {
-                let run = |concurrent_levels: bool| {
-                    let out = tempfile::NamedTempFile::new().unwrap();
-                    let run = export_pmtiles_run(
-                        input,
-                        out.path(),
-                        &opts,
-                        target,
-                        &knobs(force_legacy_pass2, backing_override, concurrent_levels),
-                    )
-                    .unwrap();
-                    (std::fs::read(out.path()).unwrap(), run)
-                };
-                let (serial_bytes, serial) = run(false);
-                let (concurrent_bytes, concurrent) = run(true);
-                // #235: only a partitioning export reads from the store,
-                // and only when the test does not force the legacy read.
-                let single_read = input == t_part.path() && !force_legacy_pass2;
-                assert_eq!(serial.single_read, single_read, "{input:?}");
-                assert_eq!(concurrent.single_read, single_read, "{input:?}");
-                assert!(
-                    concurrent.level_groups.iter().any(|g| g.len() > 1),
-                    "no level group formed (target {target}, wave {wave}): {:?}",
-                    concurrent.level_groups
-                );
-                assert_eq!(
-                    concurrent_bytes, serial_bytes,
-                    "concurrent levels diverge (target {target}, wave {wave}, \
-                     legacy {force_legacy_pass2}, {backing_override:?})"
-                );
-                assert_eq!(concurrent.report.zooms, serial.report.zooms);
-            }
+            let (serial_bytes, serial) = run(false);
+            let (concurrent_bytes, concurrent) = run(true);
+            assert!(
+                concurrent.level_groups.iter().any(|g| g.len() > 1),
+                "no level group formed (target {target}, wave {wave}): {:?}",
+                concurrent.level_groups
+            );
+            assert_eq!(
+                concurrent_bytes, serial_bytes,
+                "concurrent levels diverge (target {target}, wave {wave}, \
+                 per-wave {per_wave_reads}, {backing_override:?})"
+            );
+            assert_eq!(concurrent.report.zooms, serial.report.zooms);
+            let one = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+            let (one_worker, _) = one.unwrap().install(|| run(true));
+            assert_eq!(one_worker, serial_bytes, "one worker, {target}, {wave}");
         }
     }
 }
@@ -2707,7 +2969,7 @@ const DENSE_TILE_RINGS: usize = 1_800;
 /// holds a dense tile of [`DENSE_TILE_RINGS`] small rings plus 8 points
 /// in 8 other tiles, so at a partition target of 1 it spans several
 /// waves.
-fn level_group_fixture(path: &Path, mode: Mode) {
+fn level_group_fixture(path: &Path) {
     let mut ids = Vec::new();
     let mut finest = Vec::new();
     for i in 0..DENSE_TILE_RINGS {
@@ -2733,7 +2995,7 @@ fn level_group_fixture(path: &Path, mode: Mode) {
         )));
     }
     let point = |x, y| vec![Geometry::Point(Point::new(x, y))];
-    write_mode_fixture(
+    write_grouped_fixture(
         path,
         &[
             (vec![0], point(-60.3, 30.3)),
@@ -2741,7 +3003,6 @@ fn level_group_fixture(path: &Path, mode: Mode) {
             (vec![2], point(100.3, 20.3)),
             (ids, finest),
         ],
-        mode,
         64,
     );
 }
@@ -2756,50 +3017,48 @@ fn level_group_fixture(path: &Path, mode: Mode) {
 #[test]
 fn level_groups_commit_and_checkpoint_every_level_in_order() {
     const { assert!(DENSE_TILE_RINGS * 5 >= 2 * PARALLEL_ENCODE_MIN_COORDS) };
-    for mode in [Mode::Duplicating, Mode::Partitioning] {
-        let input = tempfile::NamedTempFile::new().unwrap();
-        level_group_fixture(input.path(), mode);
-        for (target, wave) in [(1, 4), (DEFAULT_PARTITION_TARGET, 6)] {
-            let opts = ExportOptions {
-                layer_name: "groups".to_string(),
-                partition_wave: wave,
-                ..Default::default()
+    let input = tempfile::NamedTempFile::new().unwrap();
+    level_group_fixture(input.path());
+    for (target, wave) in [(1, 4), (DEFAULT_PARTITION_TARGET, 6)] {
+        let opts = ExportOptions {
+            layer_name: "groups".to_string(),
+            partition_wave: wave,
+            ..Default::default()
+        };
+        for (per_wave_reads, backing_override) in PASS2_PATHS {
+            let run = |concurrent_levels: bool| {
+                let out = tempfile::NamedTempFile::new().unwrap();
+                let run = export_pmtiles_run(
+                    input.path(),
+                    out.path(),
+                    &opts,
+                    target,
+                    &knobs(per_wave_reads, backing_override, concurrent_levels),
+                )
+                .unwrap();
+                (std::fs::read(out.path()).unwrap(), run)
             };
-            for (force_legacy_pass2, backing_override) in PASS2_PATHS {
-                let run = |concurrent_levels: bool| {
-                    let out = tempfile::NamedTempFile::new().unwrap();
-                    let run = export_pmtiles_run(
-                        input.path(),
-                        out.path(),
-                        &opts,
-                        target,
-                        &knobs(force_legacy_pass2, backing_override, concurrent_levels),
-                    )
-                    .unwrap();
-                    (std::fs::read(out.path()).unwrap(), run)
-                };
-                let (serial_bytes, serial) = run(false);
-                let (concurrent_bytes, concurrent) = run(true);
-                let ctx = format!(
-                    "{mode:?}, target {target}, wave {wave}, legacy {force_legacy_pass2}, \
-                     {backing_override:?}"
-                );
-                assert_eq!(serial.level_groups, vec![0..1, 1..2, 2..3, 3..4], "{ctx}");
-                let groups = &concurrent.level_groups;
-                if target == 1 {
-                    // #817: the multi-wave z8 level joins the group
-                    // before it, its waves overlapping in the pipeline.
-                    assert!(groups[0].len() > 1, "{ctx}: {groups:?}");
-                    let last = groups.last().map(ExactSizeIterator::len);
-                    assert!(last > Some(1), "{ctx}: {groups:?}");
-                } else {
-                    assert_eq!(groups, &ONE_GROUP_OF_FOUR, "{ctx}");
-                }
-                assert_eq!(serial.checkpoint_zooms, vec![2, 4, 6], "{ctx}");
-                assert_eq!(concurrent.checkpoint_zooms, vec![2, 4, 6], "{ctx}");
-                assert_eq!(concurrent_bytes, serial_bytes, "{ctx}");
-                assert_eq!(concurrent.report.zooms, serial.report.zooms, "{ctx}");
+            let (serial_bytes, serial) = run(false);
+            let (concurrent_bytes, concurrent) = run(true);
+            let ctx = format!(
+                "target {target}, wave {wave}, per-wave {per_wave_reads}, \
+                 {backing_override:?}"
+            );
+            assert_eq!(serial.level_groups, vec![0..1, 1..2, 2..3, 3..4], "{ctx}");
+            let groups = &concurrent.level_groups;
+            if target == 1 {
+                // #817: the multi-wave z8 level joins the group
+                // before it, its waves overlapping in the pipeline.
+                assert!(groups[0].len() > 1, "{ctx}: {groups:?}");
+                let last = groups.last().map(ExactSizeIterator::len);
+                assert!(last > Some(1), "{ctx}: {groups:?}");
+            } else {
+                assert_eq!(groups, &ONE_GROUP_OF_FOUR, "{ctx}");
             }
+            assert_eq!(serial.checkpoint_zooms, vec![2, 4, 6], "{ctx}");
+            assert_eq!(concurrent.checkpoint_zooms, vec![2, 4, 6], "{ctx}");
+            assert_eq!(concurrent_bytes, serial_bytes, "{ctx}");
+            assert_eq!(concurrent.report.zooms, serial.report.zooms, "{ctx}");
         }
     }
 }
@@ -2809,7 +3068,7 @@ fn level_groups_commit_and_checkpoint_every_level_in_order() {
 #[test]
 fn checkpoint_throttle_skips_levels_inside_the_interval() {
     let input = tempfile::NamedTempFile::new().unwrap();
-    level_group_fixture(input.path(), Mode::Duplicating);
+    level_group_fixture(input.path());
     let opts = ExportOptions {
         layer_name: "groups".to_string(),
         partition_wave: 6,
@@ -2853,57 +3112,53 @@ fn level_walls_count_only_the_level_own_work() {
 /// archive holds exactly their tiles.
 #[test]
 fn level_group_failure_keeps_committed_levels_salvageable() {
-    for mode in [Mode::Duplicating, Mode::Partitioning] {
-        let input = tempfile::NamedTempFile::new().unwrap();
-        level_group_fixture(input.path(), mode);
-        for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
-            let opts = ExportOptions {
-                layer_name: "groups".to_string(),
-                partition_wave: 6,
-                profile,
-                ..Default::default()
-            };
-            for (force_legacy_pass2, backing_override) in PASS2_PATHS {
-                let ctx = format!(
-                    "{mode:?}, {profile:?}, legacy {force_legacy_pass2}, {backing_override:?}"
-                );
-                let dir = tempfile::tempdir().unwrap();
-                let good = export_pmtiles_run(
-                    input.path(),
-                    dir.path().join("good.pmtiles"),
-                    &opts,
-                    DEFAULT_PARTITION_TARGET,
-                    &knobs(force_legacy_pass2, backing_override, true),
-                )
-                .unwrap();
-                assert_eq!(good.level_groups, ONE_GROUP_OF_FOUR, "{ctx}");
-                let coarse_tiles: usize = good.report.zooms[..3].iter().map(|z| z.tile_count).sum();
+    let input = tempfile::NamedTempFile::new().unwrap();
+    level_group_fixture(input.path());
+    for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
+        let opts = ExportOptions {
+            layer_name: "groups".to_string(),
+            partition_wave: 6,
+            profile,
+            ..Default::default()
+        };
+        for (per_wave_reads, backing_override) in PASS2_PATHS {
+            let ctx = format!("{profile:?}, per-wave {per_wave_reads}, {backing_override:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let good = export_pmtiles_run(
+                input.path(),
+                dir.path().join("good.pmtiles"),
+                &opts,
+                DEFAULT_PARTITION_TARGET,
+                &knobs(per_wave_reads, backing_override, true),
+            )
+            .unwrap();
+            assert_eq!(good.level_groups, ONE_GROUP_OF_FOUR, "{ctx}");
+            let coarse_tiles: usize = good.report.zooms[..3].iter().map(|z| z.tile_count).sum();
 
-                let out = dir.path().join("failed.pmtiles");
-                let err = export_pmtiles_run(
-                    input.path(),
-                    &out,
-                    &opts,
-                    DEFAULT_PARTITION_TARGET,
-                    &Pass2Knobs {
-                        fail_level: Some(3),
-                        ..knobs(force_legacy_pass2, backing_override, true)
-                    },
-                )
-                .err()
-                .unwrap_or_else(|| panic!("{ctx}: the injected fault must fail the export"));
-                assert!(err.to_string().contains("injected"), "{ctx}: {err}");
-                let partial =
-                    std::fs::read(out.with_extension("pmtiles.partial")).unwrap_or_else(|e| {
-                        panic!("{ctx}: no salvage archive after a mid-group failure: {e}")
-                    });
-                let header = crate::pmtiles_writer::Header::from_bytes(&partial)
-                    .unwrap_or_else(|e| panic!("{ctx}: salvage archive is invalid: {e}"));
-                assert_eq!(
-                    header.addressed_tiles_count, coarse_tiles as u64,
-                    "{ctx}: the salvage archive must hold exactly z2–z6"
-                );
-            }
+            let out = dir.path().join("failed.pmtiles");
+            let err = export_pmtiles_run(
+                input.path(),
+                &out,
+                &opts,
+                DEFAULT_PARTITION_TARGET,
+                &Pass2Knobs {
+                    fail_level: Some(3),
+                    ..knobs(per_wave_reads, backing_override, true)
+                },
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{ctx}: the injected fault must fail the export"));
+            assert!(err.to_string().contains("injected"), "{ctx}: {err}");
+            let partial =
+                std::fs::read(out.with_extension("pmtiles.partial")).unwrap_or_else(|e| {
+                    panic!("{ctx}: no salvage archive after a mid-group failure: {e}")
+                });
+            let header = crate::pmtiles_writer::Header::from_bytes(&partial)
+                .unwrap_or_else(|e| panic!("{ctx}: salvage archive is invalid: {e}"));
+            assert_eq!(
+                header.addressed_tiles_count, coarse_tiles as u64,
+                "{ctx}: the salvage archive must hold exactly z2–z6"
+            );
         }
     }
 }
@@ -2917,11 +3172,11 @@ fn parallel_encode_threshold_counts_vertices() {
         key: 0,
         seq: 0,
         rank: point_rank(0),
-        geom: geom.into(),
+        geom: placed(&geom),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let quarter = PARALLEL_ENCODE_MIN_COORDS / 4;
     let ring: Vec<(f64, f64)> = (0..=quarter)
@@ -2955,7 +3210,7 @@ fn parallel_encode_threshold_counts_vertices() {
 /// feature order, same counts of empty and collapsed members.
 #[test]
 fn build_mvt_parallel_geometry_encode_matches_serial() {
-    let tb = TileCoord::new(0, 0, 1).bounds();
+    let tb = tile_box(TileCoord::new(0, 0, 1));
     let opts = ExportOptions::default();
     let n = PARALLEL_ENCODE_MIN_COORDS;
     let members: Vec<Member> = (0..n)
@@ -2988,11 +3243,11 @@ fn build_mvt_parallel_geometry_encode_matches_serial() {
                 key: 0,
                 seq: i as u64,
                 rank: point_rank(i as u64),
-                geom: geom.into(),
+                geom: placed(&geom),
                 props: SharedProps::new(props),
                 id: None,
-                gap: GAP_NONE,
-                band: 0,
+                bbox: GapBox::NONE,
+                layer: 0,
             }
         })
         .collect();
@@ -3037,7 +3292,6 @@ fn build_mvt_parallel_geometry_encode_matches_serial() {
             tile_members,
             &tb,
             &opts,
-            &[],
             &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(built.data, serial_bytes);
@@ -3047,111 +3301,203 @@ fn build_mvt_parallel_geometry_encode_matches_serial() {
     }
 }
 
-/// A conforming foreign producer with a float32 covering: the scan must
-/// read geometry because only float64 covering values are bit-exact.
-fn rewrite_with_float32_covering(src: &Path, dst: &Path) {
-    rewrite_overview(src, dst, None, true);
-}
+/// Copy the one-level overview `src` to `dst`, with the packed geometry of row
+/// `bad_row` cut to a byte that is none.
+fn damage_row(src: &Path, dst: &Path, bad_row: usize) {
+    use crate::overview::levels::LEVELS_COLUMN;
+    use arrow_array::{BinaryArray, StructArray};
+    use tylertoo_io::test_support::{ArrowWriter, WriterProperties};
 
-/// Rewrite overview file `src` to `dst` row group for row group (same
-/// boundaries, schema and footer keys). `bad_row` blanks the WKB geometry
-/// of that global row — an undecodable value the export's geometry decode
-/// rejects with a typed error; `float32_covering` narrows the bbox covering to float32
-/// ([`rewrite_with_float32_covering`]).
-fn rewrite_overview(src: &Path, dst: &Path, bad_row: Option<usize>, float32_covering: bool) {
-    use arrow_array::{Array, BinaryArray};
-    use tylertoo_io::{test_support::ArrowWriter, KeyValue};
-
-    let probe = tylertoo_io::open_parquet(File::open(src).unwrap()).unwrap();
-    let in_schema = probe.schema().clone();
-    let num_rgs = probe.metadata().num_row_groups();
-    let kvs: Vec<KeyValue> = probe
+    let file = tylertoo_io::open_parquet(File::open(src).unwrap()).unwrap();
+    let schema = file.schema().clone();
+    let footer = file
         .metadata()
         .file_metadata()
         .key_value_metadata()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|kv| {
-            kv.key != "ARROW:schema" && kv.key != crate::resolved_schema::RESOLVED_SCHEMA_KEY
-        })
-        .collect();
-    let mut schema_metadata = in_schema.metadata().clone();
-    // This fixture models a foreign producer, without a persisted descriptor.
-    schema_metadata.remove(crate::resolved_schema::RESOLVED_SCHEMA_KEY);
-    let fields: Vec<Field> = in_schema
-        .fields()
+        .cloned();
+    let batches: Vec<RecordBatch> = file.build().unwrap().map(Result::unwrap).collect();
+    let all = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+    let at = schema.index_of(LEVELS_COLUMN).unwrap();
+    let (fields, children, nulls) = all.column(at).as_struct().clone().into_parts();
+    let packed: BinaryArray = children[0]
+        .as_binary::<i32>()
         .iter()
-        .map(|f| {
-            if float32_covering && f.name() == "bbox" {
-                let DataType::Struct(children) = f.data_type() else {
-                    unreachable!()
-                };
-                f.as_ref().clone().with_data_type(DataType::Struct(
-                    children
-                        .iter()
-                        .map(|c| Arc::new(c.as_ref().clone().with_data_type(DataType::Float32)))
-                        .collect(),
-                ))
+        .enumerate()
+        .map(|(i, bytes)| {
+            if i == bad_row {
+                Some(&[0xff][..])
             } else {
-                f.as_ref().clone()
+                bytes
             }
         })
         .collect();
-    let schema = Arc::new(Schema::new_with_metadata(fields, schema_metadata));
-    let geom_idx = schema.index_of("geometry").unwrap();
-
-    let mut writer =
-        ArrowWriter::try_new(File::create(dst).unwrap(), schema.clone(), None).unwrap();
-    let mut row0 = 0usize;
-    for rg in 0..num_rgs {
-        let reader = tylertoo_io::open_parquet(File::open(src).unwrap())
-            .unwrap()
-            .with_row_groups(vec![rg])
-            .with_batch_rows(usize::MAX >> 1)
-            .build()
-            .unwrap();
-        for batch in reader {
-            let batch = batch.unwrap();
-            let columns = batch
-                .columns()
-                .iter()
-                .enumerate()
-                .map(|(i, col)| arrow_cast::cast(col, schema.field(i).data_type()).unwrap())
-                .collect();
-            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
-            let n = batch.num_rows();
-            let batch = if bad_row.is_some_and(|bad_row| (row0..row0 + n).contains(&bad_row)) {
-                let bad_row = bad_row.unwrap();
-                let geoms = batch
-                    .column(geom_idx)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .expect("overview geometry is WKB Binary");
-                let blanked: BinaryArray = (0..n)
-                    .map(|i| {
-                        Some(if row0 + i == bad_row {
-                            &[] as &[u8]
-                        } else {
-                            geoms.value(i)
-                        })
-                    })
-                    .collect();
-                let mut cols = batch.columns().to_vec();
-                cols[geom_idx] = Arc::new(blanked);
-                RecordBatch::try_new(schema.clone(), cols).unwrap()
-            } else {
-                batch
-            };
-            row0 += n;
-            writer.write(&batch).unwrap();
-        }
-        writer.flush().unwrap();
-    }
-    for kv in kvs {
-        writer.append_key_value_metadata(kv);
-    }
+    let mut columns = all.columns().to_vec();
+    columns[at] = Arc::new(StructArray::new(fields, vec![Arc::new(packed)], nulls));
+    let all = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(footer.map(|kvs| {
+            kvs.into_iter()
+                .filter(|kv| kv.key != "ARROW:schema")
+                .collect()
+        }))
+        .build();
+    let mut writer = ArrowWriter::try_new(File::create(dst).unwrap(), schema, Some(props)).unwrap();
+    writer.write(&all).unwrap();
     writer.close().unwrap();
+}
+
+/// The decompressed tiles of `zoom`, in an archive without leaf directories.
+pub(super) fn archive_tiles(bytes: &[u8], zoom: u8) -> Vec<Vec<u8>> {
+    use crate::{
+        compression,
+        pmtiles_writer::{decode_directory, tile_id_to_zxy, Header},
+    };
+    let header = Header::from_bytes(bytes).unwrap();
+    let at = |offset: u64, len: u64| &bytes[offset as usize..(offset + len) as usize];
+    let root = compression::decompress_capped(
+        at(header.root_dir_offset, header.root_dir_length),
+        header.internal_compression,
+        compression::MAX_INTERNAL_BYTES,
+    )
+    .unwrap();
+    let entries = decode_directory(&root).unwrap();
+    assert!(entries.iter().all(|e| e.run_length > 0), "a leaf directory");
+    entries
+        .iter()
+        .filter(|e| tile_id_to_zxy(e.tile_id).unwrap().0 == zoom)
+        .map(|e| {
+            let body = at(header.tile_data_offset + e.offset, u64::from(e.length));
+            let cap = compression::MAX_TILE_BYTES;
+            compression::decompress_capped(body, header.tile_compression, cap).unwrap()
+        })
+        .collect()
+}
+
+/// A GeoParquet input of `geoms`, each with its row as `id`.
+fn write_wkb_input(path: &Path, geoms: &[Geometry<f64>], kind: &str) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("geometry", DataType::Binary, false),
+    ]));
+    let wkb: Vec<Vec<u8>> = geoms
+        .iter()
+        .map(|g| crate::wkb::geometry_to_wkb(g).unwrap())
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from((0..wkb.len() as i64).collect::<Vec<_>>())),
+            Arc::new(arrow_array::BinaryArray::from(
+                wkb.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let geo_meta = serde_json::json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": [kind]}}
+    });
+    let props = tylertoo_io::test_support::WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![tylertoo_io::KeyValue::new(
+            "geo".to_string(),
+            geo_meta.to_string(),
+        )]))
+        .build();
+    let mut w = tylertoo_io::test_support::ArrowWriter::try_new(
+        File::create(path).unwrap(),
+        schema,
+        Some(props),
+    )
+    .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+}
+
+/// #870: a tile's gaps, its floor and price samples, and the rows its
+/// `--feature-id` losses are counted under follow the input's order, not the
+/// overview file's. So a file whose rows were regrouped exports to the same
+/// archive, and its losses name the same features.
+#[test]
+fn a_permuted_overview_exports_the_same_archive_and_losses() {
+    // Square `i` is input row `i`; its order is a run along x, in y steps.
+    const N: usize = 3000;
+    let squares: Vec<Geometry<f64>> = (0..N)
+        .map(|i| {
+            let (x, y) = ((i / 60) as f64 * 0.04, 0.2 + (i % 60) as f64 * 0.031);
+            let y = y + ((i * 7919) % 1000) as f64 * 0.000_02;
+            rect_polygon(x, y, x + 0.03, y + 0.03)
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let (input, ordered, permuted) = (
+        dir.path().join("in.parquet"),
+        dir.path().join("ordered.parquet"),
+        dir.path().join("permuted.parquet"),
+    );
+    write_wkb_input(&input, &squares, "Polygon");
+    for scope in [ValveScope::Smooth, ValveScope::Tile] {
+        let convert = crate::overview::convert::ConvertOptions::default().with_levels(
+            crate::overview::convert::LevelPlan::ZoomRange {
+                min_zoom: 5,
+                max_zoom: 8,
+            },
+        );
+        // The product groups its rows by their coarsest level.
+        for (path, layout) in [(&ordered, Layout::Working), (&permuted, Layout::Product)] {
+            let strategy = FileShape {
+                layout,
+                extent: 4096,
+            };
+            convert_to_overviews_shape(&input, path, &convert, strategy).unwrap();
+        }
+        let opts = ExportOptions {
+            feature_id: Some("id".into()),
+            tile_size_limit: Some(12 * 1024),
+            valve_scope: scope,
+            ..Default::default()
+        };
+        let export = |overview: &Path| {
+            let out = dir.path().join("out.pmtiles");
+            let report = export_pmtiles(overview, &out, &opts).unwrap();
+            let losses: Vec<_> = report.source_losses.iter().map(Result::unwrap).collect();
+            (std::fs::read(&out).unwrap(), losses)
+        };
+        let (bytes, losses) = export(&ordered);
+        assert!(
+            losses
+                .iter()
+                .any(|l| l.cause == crate::diagnostics::SourceLossCause::Merged),
+            "the merge valve must fire"
+        );
+        assert!(
+            losses.iter().all(|l| Some(l.id) == l.feature_id),
+            "{scope:?}"
+        );
+        // Each input row of the finest zoom is drawn or lost, never both.
+        let finest = losses.iter().filter_map(|l| l.zoom).max().unwrap();
+        let mut rows: Vec<u64> = losses
+            .iter()
+            .filter(|l| l.zoom == Some(finest))
+            .map(|l| l.id)
+            .collect();
+        let lost = rows.len();
+        let drawn: std::collections::BTreeSet<u64> = archive_tiles(&bytes, finest)
+            .iter()
+            .flat_map(|t| decode_tile(t).layers.remove(0).features)
+            .map(|f| f.id.unwrap())
+            .collect();
+        rows.extend(&drawn);
+        rows.sort_unstable();
+        assert!(
+            lost > 0 && rows.iter().copied().eq(0..N as u64),
+            "{scope:?}: {lost} lost, {} drawn",
+            drawn.len()
+        );
+        let (permuted_bytes, permuted_losses) = export(&permuted);
+        assert_eq!(losses, permuted_losses, "{scope:?}");
+        assert!(bytes == permuted_bytes, "{scope:?}: the archives differ");
+    }
 }
 
 /// #362's shape at the #535 read/compute pipe in [`scan_all_levels`]: the
@@ -3160,7 +3506,7 @@ fn rewrite_overview(src: &Path, dst: &Path, bad_row: Option<usize>, float32_cove
 /// must come back promptly, not wedge the producer in `send`.
 ///
 /// The scan is the site an export reaches first (it decodes every
-/// geometry before any wave runs). [`process_wave`]'s pipe is the same
+/// box before any wave runs). [`process_wave`]'s pipe is the same
 /// shape — [`scoped_pipe`] owning the receiver, a producer that treats a
 /// failed `send` as a clean stop — and the helper itself is covered by
 /// `pipe::tests`.
@@ -3180,69 +3526,29 @@ fn scan_consumer_error_mid_read_returns_promptly() {
         })
         .collect();
     let good = tempfile::NamedTempFile::new().unwrap();
-    write_mode_fixture(good.path(), &[(ids, geoms)], Mode::Duplicating, 10_000);
+    write_grouped_fixture(good.path(), &[(ids, geoms)], 10_000);
     let bad = tempfile::NamedTempFile::new().unwrap();
-    // #730: the scan reads the bbox covering, not the geometry, so a blank
-    // geometry fails the scan's consumer only in a file without one.
-    rewrite_overview(good.path(), bad.path(), Some(bad_row), true);
+    damage_row(good.path(), bad.path(), bad_row);
     let bad_path = bad.path().to_path_buf();
 
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
         let out = tempfile::NamedTempFile::new().unwrap();
-        let _ = done_tx.send(export_pmtiles(&bad_path, out.path(), &Default::default()));
+        // `auto` would gather the whole file before it looked at a row.
+        let options = ExportOptions::default().with_profile(MemoryProfile::Bounded);
+        let _ = done_tx.send(export_pmtiles(&bad_path, out.path(), &options));
     });
     let result = done_rx
         .recv_timeout(std::time::Duration::from_secs(120))
         .expect("export deadlocked on a mid-read consumer error (#362 shape)");
-    let err = result.expect_err("a blank WKB value must fail the export");
-    // The decode's index is batch-local: 17 pins the failure to the bad
-    // row inside the fourth batch, i.e. the consumer's error, surfaced.
+    let err = result.expect_err("a damaged geometry must fail the export");
     assert!(
-        err.to_string().contains("Invalid geometry at index 17"),
+        err.to_string().contains("packed geometry has unknown kind"),
         "expected the consumer's geometry-decode error, got: {err}"
     );
 }
 
-// --- the scan's bbox covering source (#730) ------------------------------
-
-/// A `write_mode_fixture` whose level geometries may be null.
-fn write_mode_fixture_opt(
-    path: &Path,
-    level_geoms: &[Vec<Option<Geometry<f64>>>],
-    mode: Mode,
-) -> OverviewsMeta {
-    write_opt_batches(path, level_geoms, mode, 3)
-}
-
-/// [`write_mode_fixture_opt`] in row groups of up to `max_row_group_size`.
-fn write_opt_batches(
-    path: &Path,
-    level_geoms: &[Vec<Option<Geometry<f64>>>],
-    mode: Mode,
-    max_row_group_size: usize,
-) -> OverviewsMeta {
-    let schema = Arc::new(source_schema());
-    let mut next_id = 0i64;
-    let batches = level_geoms.iter().map(|geoms| {
-        let ids: Vec<i64> = (next_id..next_id + geoms.len() as i64).collect();
-        next_id += geoms.len() as i64;
-        let typ = GeometryType::new(Default::default());
-        let mut b = GeometryBuilder::new(typ).with_prefer_multi(false);
-        b.extend_from_iter(geoms.iter().map(Option::as_ref));
-        let name = StringArray::from(ids.iter().map(|i| format!("f{i}")).collect::<Vec<_>>());
-        RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int64Array::from(ids.clone())),
-                Arc::new(name),
-                Arc::new(b.finish().to_array_ref()),
-            ],
-        )
-        .unwrap()
-    });
-    write_mode_batches(path, mode, max_row_group_size, batches)
-}
+// --- the scan's boxes (#730) ----------------------------------------------
 
 fn square(x: f64, y: f64, w: f64) -> geo::Polygon<f64> {
     geo::Polygon::new(
@@ -3251,54 +3557,59 @@ fn square(x: f64, y: f64, w: f64) -> geo::Polygon<f64> {
     )
 }
 
-/// Features of every shape the covering has to agree with the geometry
-/// on, in degrees: points, lines, holed polygons, multipolygons, and
+/// Features of every shape: points, lines, holed polygons, multipolygons, and
 /// features on the antimeridian and the world edge (wrap copies).
-fn covering_corpus(scale: f64) -> Vec<Vec<Option<Geometry<f64>>>> {
-    let p = |x: f64, y: f64| Some(Geometry::Point(Point::new(x * scale, y * scale)));
+fn shapes_corpus() -> Vec<(Vec<i64>, Vec<Geometry<f64>>)> {
+    let p = |x: f64, y: f64| Geometry::Point(Point::new(x, y));
     let holed = geo::Polygon::new(
-        LineString::from(vec![(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)])
-            .map_coords(|c| c * scale),
-        vec![
-            LineString::from(vec![(15.0, 15.0), (20.0, 15.0), (20.0, 20.0)])
-                .map_coords(|c| c * scale),
-        ],
+        LineString::from(vec![(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)]),
+        vec![LineString::from(vec![
+            (15.0, 15.0),
+            (20.0, 15.0),
+            (20.0, 20.0),
+        ])],
     );
-    let multi = geo::MultiPolygon::new(vec![
-        square(-60.0, -20.0, 5.0).map_coords(|c| c * scale),
-        square(-40.0, 5.0, 3.0).map_coords(|c| c * scale),
-    ]);
+    let multi = geo::MultiPolygon::new(vec![square(-60.0, -20.0, 5.0), square(-40.0, 5.0, 3.0)]);
     vec![
-        vec![
-            p(-120.0, 40.0),
-            p(179.999, -16.0),
-            Some(Geometry::Polygon(holed)),
-        ],
-        vec![
-            Some(Geometry::LineString(
-                LineString::from(vec![(-70.0, -10.0), (-40.0, 5.0), (20.0, 8.0)])
-                    .map_coords(|c| c * scale),
-            )),
-            p(-180.0, 0.0),
-            Some(Geometry::MultiPolygon(multi)),
-            p(0.0, 0.0),
-        ],
-        vec![
-            p(-118.0, 34.0),
-            p(-117.5, 33.8),
-            Some(Geometry::Polygon(
-                square(177.0, 60.0, 2.9).map_coords(|c| c * scale),
-            )),
-            p(2.0, 48.0),
-            p(179.9, 84.0),
-        ],
+        (
+            vec![0, 1, 2],
+            vec![p(-120.0, 40.0), p(179.999, -16.0), Geometry::Polygon(holed)],
+        ),
+        (
+            vec![3, 4, 5, 6],
+            vec![
+                Geometry::LineString(LineString::from(vec![
+                    (-70.0, -10.0),
+                    (-40.0, 5.0),
+                    (20.0, 8.0),
+                ])),
+                p(-180.0, 0.0),
+                Geometry::MultiPolygon(multi),
+                p(0.0, 0.0),
+            ],
+        ),
+        (
+            vec![7, 8, 9, 10, 11],
+            vec![
+                p(-118.0, 34.0),
+                p(-117.5, 33.8),
+                Geometry::Polygon(square(177.0, 60.0, 2.9)),
+                p(2.0, 48.0),
+                p(179.9, 84.0),
+            ],
+        ),
     ]
 }
 
+/// The plane of `file`.
+pub(super) fn file_plane(file: &OverviewFile) -> FilePlane {
+    file.plane(0, &ExportOptions::default()).unwrap()
+}
+
 /// An `auto` band read of `source` with no memory limit.
-pub(super) fn test_band(source: &ConvertSource) -> BandRead<'_> {
+pub(super) fn test_band(file: &OverviewFile) -> BandRead<'_> {
     BandRead {
-        source,
+        file,
         budget: MemoryBudget::with_available(None),
         profile: MemoryProfile::Auto,
     }
@@ -3321,17 +3632,16 @@ fn scan_reads_and_sizes_a_band_in_parallel() {
         })
         .collect();
     write_fixture(input.path(), &[((0..40_000).collect(), points)]);
-    let reader = OverviewReader::open(input.path()).unwrap();
-    let source = reader.source();
+    let reader = OverviewFile::open(input.path()).unwrap();
     let scan = |profile| {
         let flushes = SCAN_SIZE_FLUSHES.with(std::cell::Cell::get);
         let scans = scan_all_levels(
             &reader,
             BandRead {
                 profile,
-                ..test_band(source)
+                ..test_band(&reader)
             },
-            Crs::Epsg4326,
+            file_plane(&reader),
             &ExportOptions::default(),
             &ExportTimers::default(),
             None,
@@ -3362,6 +3672,27 @@ fn scan_reads_and_sizes_a_band_in_parallel() {
     assert_eq!(readers, 1, "bounded keeps the one scan reader");
     assert_eq!(flushes, 5, "bounded sizes batch by batch");
     assert_eq!(auto, bounded);
+    // A level's tiles are read by several under both (#870).
+    let several = resolve_pass_read_workers(ReadPass::Level, READ_WORKERS_AUTO) > 1;
+    for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
+        let band = BandRead {
+            profile,
+            ..test_band(&reader)
+        };
+        let groups = reader.row_groups(0, None);
+        let go = |_, _| Ok(super::super::read::ReadFlow::Continue);
+        let readers = pool.install(|| {
+            read_overview(band, 0, &groups, None, ReadPass::Level, 4, go).unwrap();
+            super::super::read::last_read_workers()
+        });
+        assert_eq!(readers > 1, several, "{profile:?}: {readers} reader(s)");
+        assert!(!reads_with_one(band, 0).unwrap(), "{profile:?}");
+        let tight = BandRead {
+            budget: MemoryBudget::with_available(Some(1 << 20)),
+            ..band
+        };
+        assert!(reads_with_one(tight, 0).unwrap(), "{profile:?}");
+    }
 }
 
 /// #768: 6,000 small squares in each of two z2 tiles under a 20 kB raw
@@ -3433,23 +3764,21 @@ fn floors_of_file(
     valve_predict::ValveFloors,
     Vec<crate::diagnostics::Diagnostic>,
 ) {
-    let reader = OverviewReader::open(path).unwrap();
+    let reader = OverviewFile::open(path).unwrap();
     let zooms = resolve_level_zooms(reader.meta(), reader.num_levels()).unwrap();
     let opts = ExportOptions {
         tile_size_limit: Some(20_000),
         compressed_tile_size_limit: None,
         ..Default::default()
     };
-    let cols =
-        resolve_export_columns((&reader, test_band(reader.source())), &opts, &zooms).unwrap();
+    let cols = resolve_export_columns((&reader, test_band(&reader)), &opts, &zooms).unwrap();
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let (scans, floors) = scan_with_floors(
         &reader,
-        Crs::Epsg4326,
+        file_plane(&reader),
         (&cols.published, cols.feature_id.as_ref()),
         (&opts, &zooms),
         budget,
-        (&ExportTimers::default(), None),
         &diagnostics,
     )
     .unwrap();
@@ -3494,32 +3823,37 @@ fn a_price_sample_with_an_empty_clip_still_prices_its_tile() {
     assert!(hollow / whole > 0.75, "{hollow} against {whole}");
 }
 
-/// #768: an overview with no usable bbox covering is scanned from its
-/// geometry, which drops null rows; the predictor still addresses each
-/// tile's price rows by their place in the file, so the geometry scan
-/// predicts the floors the covering scan does over nulls before the east
-/// tile. Read 2,000 rows early, the east tile's price rows would be the
-/// west tile's and the nulls: no member of it, so no need of its own.
+/// #768: a row without a geometry is not in the file, and leaves a gap in the
+/// input rows after it. The predictor still finds each tile's price rows, so
+/// 2,000 such rows before the east tile change no floor.
 #[test]
-fn nulls_before_a_tile_leave_a_geometry_scans_floors() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut geoms: Vec<Option<Geometry<f64>>> = two_tile_squares().into_iter().map(Some).collect();
-    geoms.splice(6_000..6_000, std::iter::repeat_n(None, 2_000));
-    let with = dir.path().join("with.parquet");
-    let without = dir.path().join("without.parquet");
-    write_opt_batches(&with, &[geoms], Mode::Duplicating, 10_000);
-    rewrite_with_float32_covering(&with, &without);
-    assert_eq!(
-        ScanBboxSource::for_reader(&OverviewReader::open(&without).unwrap()),
-        ScanBboxSource::Geometry
-    );
-    let floors = |path: &Path| {
+fn rows_without_a_geometry_leave_the_floors() {
+    let floors = |nulls: usize| {
+        let mut geoms: Vec<Option<Geometry<f64>>> =
+            two_tile_squares().into_iter().map(Some).collect();
+        geoms.splice(6_000..6_000, std::iter::repeat_n(None, nulls));
+        let mut column =
+            GeometryBuilder::new(GeometryType::new(Default::default())).with_prefer_multi(false);
+        column.extend_from_iter(geoms.iter().map(Option::as_ref));
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                geometry_field(),
+            ])),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..geoms.len() as i64)),
+                Arc::new(column.finish().to_array_ref()),
+            ],
+        )
+        .unwrap();
+        let input = tempfile::NamedTempFile::new().unwrap();
+        write_levels(input.path(), Levels::every_other(1), [batch]);
         let mut budget = MemoryBudget::with_available(Some(64 << 30));
-        floors_of_file(path, &mut budget).1
+        floors_of_file(input.path(), &mut budget).1
     };
-    let want = floors(&with);
+    let want = floors(0);
     assert_eq!(want.merge.own.len(), 2, "{want:?}");
-    assert_eq!(floors(&without), want);
+    assert_eq!(floors(2_000), want);
 }
 
 /// #768: the price samples are taken a chunk of tiles at a time, as
@@ -3541,6 +3875,299 @@ fn price_samples_are_chunked_by_the_budget_to_the_same_floors() {
     let (tight, chunked) = chunks(64 << 10);
     assert_eq!(chunked, 4);
     assert_eq!(tight, roomy);
+}
+
+/// Two far tiles of a kept overview, whose groups interleave, do not make the
+/// rows between them read.
+#[test]
+fn spans_that_do_not_meet_are_sampled_apart() {
+    let tiles = [(900, 950), (0, 90), (10, 20), (90, 120), (121, 130)].map(|(row, last)| {
+        valve_predict::SampleAt {
+            level: 0,
+            key: 0,
+            row,
+            last,
+        }
+    });
+    let group = |row_group| file::GroupRows {
+        row_group,
+        first: 0,
+        last: 1_000,
+        reach: 1_000,
+    };
+    let sets = |run: &[file::GroupRows]| -> Vec<Vec<usize>> {
+        split_apart(&tiles, run, (0..5).map(|i| (i, 7)).collect())
+            .iter()
+            .map(|set| set.iter().map(|&(i, _)| i).collect())
+            .collect()
+    };
+    assert_eq!(
+        sets(&[group(0), group(1)]),
+        [vec![1, 2, 3], vec![4], vec![0]]
+    );
+    // One group is decoded whole however few of its rows are wanted.
+    assert_eq!(sets(&[group(0)]), [vec![1, 2, 3, 4, 0]]);
+}
+
+/// Tiles whose spans share row groups are sampled from one read of each, and
+/// each gets the rows it would get alone: its first, in order.
+#[test]
+fn a_shared_read_gives_each_tile_its_own_first_rows() {
+    // Two z2 tiles' rows mixed at random, and a third's only near the end.
+    let tile_of = |i: u32| match i.wrapping_mul(2_654_435_761) >> 16 {
+        _ if (5_200..5_300).contains(&i) => 2,
+        h => h % 7 / 6,
+    };
+    let at = [(45.0, 30.0), (135.0, 30.0), (45.0, -30.0)];
+    let geoms: Vec<_> = (0..6_000)
+        .map(|i| {
+            let (x, y) = at[tile_of(i) as usize];
+            Geometry::Point(Point::new(x, y))
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.parquet");
+    write_grouped_fixture(&path, &[((0..6_000).collect(), geoms)], 500);
+    let reader = OverviewFile::open(&path).unwrap();
+    assert!(reader.rows_of_groups(0).len() >= 12);
+    let opts = ExportOptions::default();
+    let zooms = [2];
+    let cols = resolve_export_columns((&reader, test_band(&reader)), &opts, &zooms).unwrap();
+    let rows = |tile| {
+        (0..6_000)
+            .filter(move |&i| tile_of(i) == tile)
+            .map(u64::from)
+    };
+    let tiles: Vec<_> = [(2, 1), (3, 1), (2, 2)]
+        .into_iter()
+        .zip(0..)
+        .map(|((x, y), tile)| valve_predict::SampleAt {
+            level: 0,
+            key: tile_key(x, y, 2),
+            row: rows(tile).next().unwrap(),
+            last: rows(tile).next_back().unwrap(),
+        })
+        .collect();
+    for sample in [1, 90, 900, 10_000] {
+        let of_tiles = member_rows(
+            &reader,
+            &cols.published,
+            file_plane(&reader),
+            (&opts, &zooms),
+            &tiles,
+            sample,
+        )
+        .unwrap();
+        let of_tiles = of_tiles.iter().map(Vec::as_slice);
+        let chosen = choose(&reader, tiles.iter().zip(of_tiles));
+        let mut found = vec![Vec::new(); tiles.len()];
+        for (_, of_group) in chosen.into_values() {
+            for ((_, tile), rows) in of_group {
+                found[tile].extend(rows);
+            }
+        }
+        for (tile, found) in (0..).zip(found) {
+            assert_eq!(
+                found,
+                rows(tile).take(sample).collect::<Vec<_>>(),
+                "{sample}"
+            );
+        }
+    }
+}
+
+/// #922: the rows the scan keeps of a tile are those a read of its span would
+/// sample, and a tile it had no room for keeps none.
+#[test]
+fn a_scan_keeps_the_rows_a_read_would_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.parquet");
+    // The two tiles' rows mixed, and one tile with fewer than a sample.
+    let mut squares = two_tile_squares();
+    squares.truncate(9_000);
+    let mixed: Vec<_> = (0..9_000)
+        .map(|i| squares[i * 7_919 % 9_000].clone())
+        .collect();
+    write_grouped_fixture(&path, &[((0..9_000).collect(), mixed)], 700);
+    let reader = OverviewFile::open(&path).unwrap();
+    let zooms = resolve_level_zooms(reader.meta(), reader.num_levels()).unwrap();
+    let opts = ExportOptions::default();
+    let cols = resolve_export_columns((&reader, test_band(&reader)), &opts, &zooms).unwrap();
+    let kept = |room| {
+        let mut p = valve_predict::Scan::new(reader.num_levels());
+        p.keep_rows(room);
+        scan_all_levels(
+            &reader,
+            test_band(&reader),
+            file_plane(&reader),
+            &opts,
+            &ExportTimers::default(),
+            None,
+            Some(&mut p),
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap();
+        let tiles = p.priced();
+        let rows: Vec<_> = tiles.iter().map(|t| p.sample_rows(t)).collect();
+        (tiles, rows)
+    };
+    let (tiles, rows) = kept(1 << 20);
+    assert!(tiles.len() >= 2, "{tiles:?}");
+    let read = member_rows(
+        &reader,
+        &cols.published,
+        file_plane(&reader),
+        (&opts, &zooms),
+        &tiles,
+        valve_predict::SAMPLE_MEMBERS,
+    )
+    .unwrap();
+    let lengths: Vec<_> = read.iter().map(Vec::len).collect();
+    assert!(
+        lengths.contains(&4_096) && lengths.iter().any(|&n| n < 4_096),
+        "{lengths:?}"
+    );
+    assert_eq!(rows, read.into_iter().map(Some).collect::<Vec<_>>());
+    // Room for a part of one tile's rows.
+    let (same, rows) = kept(512);
+    assert_eq!(same, tiles);
+    assert!(rows.iter().all(Option::is_none));
+}
+
+/// Rows in no order at all put every tile's span over the whole input. A row
+/// is then tested against the tiles it reaches, not against every open one.
+#[test]
+fn sampling_unsorted_rows_tests_each_row_against_its_own_tiles() {
+    let opts = ExportOptions::default();
+    let (rows, zoom) = (4_000u64, 5);
+    // The golden ratio's steps: points spread over the world in no order.
+    let at = |i: u64, step: f64| (i as f64 * step).fract() * 2.0 - 1.0;
+    let boxes: Vec<_> = (0..rows)
+        .map(|i| {
+            let (x, y) = (at(i, 0.754_877_666) * 170.0, at(i, 0.569_840_291) * 80.0);
+            boxed(x, y, x, y)
+        })
+        .collect();
+    let mut members: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (id, b) in (0..).zip(&boxes) {
+        for_each_member_key(b, zoom, &opts, |key| {
+            members.entry(key).or_default().push(id)
+        });
+    }
+    let tiles: Vec<_> = members
+        .keys()
+        .map(|&key| valve_predict::SampleAt {
+            level: 0,
+            key,
+            row: 0,
+            last: rows - 1,
+        })
+        .collect();
+    assert!(tiles.len() > 500, "{}", tiles.len());
+    let serve: Vec<_> = (0..tiles.len()).map(|i| (i, usize::MAX)).collect();
+    let mut taken = MemberRows::new(&tiles, &serve, (&opts, zoom));
+    let ids: Vec<u64> = (0..rows).collect();
+    let before = SAMPLE_TILE_TESTS.with(std::cell::Cell::get);
+    let opened = SAMPLE_TILES_OPENED.with(std::cell::Cell::get);
+    for (ids, boxes) in ids.chunks(100).zip(boxes.chunks(100)) {
+        taken.take(ids, |k| Ok(Some(boxes[k]))).unwrap();
+    }
+    // Once each, not once a batch.
+    let opened = SAMPLE_TILES_OPENED.with(std::cell::Cell::get) - opened;
+    assert_eq!(opened, tiles.len());
+    let tests = SAMPLE_TILE_TESTS.with(std::cell::Cell::get) - before;
+    assert_eq!(taken.found, members.into_values().collect::<Vec<_>>());
+    // A buffered point reaches four tiles at most.
+    assert!(tests <= 4 * rows as usize, "{tests} tests of {rows} rows");
+}
+
+proptest::proptest! {
+    /// Each tile takes the first of its members in its span, whatever the
+    /// rows' sizes and order, the tiles sharing them and the batches they come
+    /// in, and the read goes on exactly while one of them wants more.
+    #[test]
+    fn a_tile_takes_its_first_members_in_its_span(
+        zoom in 0u8..7,
+        rows in proptest::collection::vec(
+            (1u64..4, proptest::option::weighted(0.95, (
+                -190.0f64..190.0, -88.0f64..88.0, 0.0f64..1.0, 0.0f64..1.0,
+            ))),
+            1..120,
+        ),
+        extra in proptest::collection::vec(proptest::prelude::any::<u32>(), 0..8),
+        picks in proptest::collection::vec(
+            (0.0f64..1.0, 0.0f64..1.0, 1usize..12, 0.0f64..1.0), 1..60,
+        ),
+        batch in 1usize..50,
+    ) {
+        let opts = ExportOptions::default();
+        let mut id = 0;
+        let (ids, boxes): (Vec<u64>, Vec<Option<TileBounds>>) = rows
+            .iter()
+            .map(|&(gap, b)| {
+                id += gap;
+                // Mostly small, some as wide as the world.
+                let size = |s: f64| 360.0 * s.powi(12);
+                (id, b.map(|(x, y, w, h)| {
+                    boxed(x, y, x + size(w), (y + size(h)).min(89.0))
+                }))
+            })
+            .unzip();
+        // Tiles that the rows reach, and some they may not.
+        let mut keys = std::collections::BTreeSet::new();
+        for b in boxes.iter().flatten() {
+            for_each_member_key(b, zoom, &opts, |key| {
+                if keys.len() < 200 {
+                    keys.insert(key);
+                }
+            });
+        }
+        keys.extend(extra.iter().map(|x| {
+            let side = 1 << zoom;
+            tile_key(x % side, (x >> 8) % side, zoom)
+        }));
+        let mut picks: Vec<_> = picks.iter().zip(&keys).map(|(&(a, b, limit, _), &key)| {
+            let at = |f: f64| (f * (id + 2) as f64) as u64;
+            (at(a.min(b)), at(a.max(b)), limit, key)
+        }).collect();
+        picks.sort_unstable();
+        let tiles: Vec<_> = picks.iter().map(|&(row, last, _, key)| {
+            valve_predict::SampleAt { level: 0, key, row, last }
+        }).collect();
+        let serve: Vec<_> = picks.iter().map(|p| p.2).enumerate().collect();
+        let mut rows = MemberRows::new(&tiles, &serve, (&opts, zoom));
+        for (ids, boxes) in ids.chunks(batch).zip(boxes.chunks(batch)) {
+            rows.take(ids, |k| Ok(boxes[k])).unwrap();
+            let wants = tiles.iter().zip(&serve).zip(&rows.found).any(|((t, &(_, limit)), found)| {
+                found.len() < limit && *ids.last().unwrap() < t.last
+            });
+            proptest::prop_assert_eq!(rows.wants_more(), wants);
+        }
+        for ((t, &(_, limit)), found) in tiles.iter().zip(&serve).zip(rows.found) {
+            let own: Vec<u64> = (ids.iter().zip(&boxes))
+                .filter(|&(id, _)| (t.row..=t.last).contains(id))
+                .filter(|(_, b)| b.is_some_and(|b| is_member_key(&b, zoom, &opts, t.key)))
+                .map(|(&id, _)| id)
+                .take(limit)
+                .collect();
+            proptest::prop_assert_eq!(found, own, "{:?}", t);
+        }
+    }
+}
+
+/// `bounded` samples a fixed amount at once, however much memory the machine
+/// has, and always a tile.
+#[test]
+fn bounded_samples_a_fixed_amount_at_once() {
+    let budget = MemoryBudget::with_available(Some(256 << 30));
+    let tiles = |profile, bytes| tiles_a_chunk(profile, &budget, Price::model(bytes));
+    assert_eq!(tiles(MemoryProfile::Bounded, 8 << 20), 128);
+    assert_eq!(tiles(MemoryProfile::Bounded, 8 << 30), 1);
+    assert!(tiles(MemoryProfile::Auto, 8 << 20) > 128);
+    let small = MemoryBudget::with_available(Some(64 << 20));
+    let price = Price::model(8 << 20);
+    let tight = tiles_a_chunk(MemoryProfile::Bounded, &small, price);
+    assert_eq!(tight, tiles_a_chunk(MemoryProfile::Auto, &small, price));
 }
 
 /// #919: a large polygon sampled by many tiles is clipped once a sample,
@@ -3666,7 +4293,13 @@ fn a_range_clip_gives_each_tile_the_piece_of_its_own_clip() {
             let ends = vec![keys[0], keys[keys.len() - 1]];
             let alternate: Vec<u64> = keys.iter().step_by(2).copied().collect();
             for wanted in [&keys, &alternate, &ends] {
-                let shared = members_by_key(feature_tile_members_of(&geom, z, &opts, wanted, &d));
+                let shared = members_by_key(feature_tile_members_of(
+                    &placed(&geom),
+                    z,
+                    &opts,
+                    wanted,
+                    &d,
+                ));
                 let mut own = HashMap::new();
                 for &k in wanted {
                     own.extend(feature_tile_members(&geom, z, &opts, k, k, &d));
@@ -3745,7 +4378,9 @@ fn many_sparse_tiles_beside_a_small_dense_state_do_not_shed() {
     let zooms = [14u8];
     let opts = ExportOptions::default();
     let mut p = valve_predict::Scan::new(1);
-    p.batch(0, &valve_predict::dense_points(2_000), 0..=0, &zooms, &opts);
+    let rows: Vec<u64> = (0..200_000).collect();
+    let dense = valve_predict::dense_points(2_000);
+    p.batch(0, &dense, &rows[..dense.len()], &zooms, &opts);
     // 200,000 points, one per z14 tile.
     let sparse: Vec<_> = (0..200_000u32)
         .map(|i| {
@@ -3753,10 +4388,10 @@ fn many_sparse_tiles_beside_a_small_dense_state_do_not_shed() {
                 -170.0 + f64::from(i % 1000) * 0.03,
                 -60.0 + f64::from(i / 1000) * 0.03,
             );
-            Some(TileBounds::new(x, y, x, y))
+            Some(boxed(x, y, x, y))
         })
         .collect();
-    p.batch(1, &sparse, 0..=0, &zooms, &opts);
+    p.batch(0, &sparse, &rows, &zooms, &opts);
     p.flush(&zooms, &opts);
     // Room for the dense tile's state, not for 200,000 counts.
     let budget = MemoryBudget::with_available(Some(4 << 20));
@@ -3771,59 +4406,40 @@ fn many_sparse_tiles_beside_a_small_dense_state_do_not_shed() {
     assert!(diagnostics.snapshot().is_empty());
 }
 
-/// Both sources' scans of one file, for every level: (covering, geometry).
-fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelScan>) {
-    let reader = OverviewReader::open(path).unwrap();
-    let source = ScanBboxSource::for_reader(&reader);
-    assert!(
-        matches!(source, ScanBboxSource::Covering { .. }),
-        "the overview writer's f64 covering must be the scan's source: {source:?}"
-    );
-    let timers = ExportTimers::default();
+/// #730: the scan walks the packed bytes. It counts what the unpacked
+/// geometries reach, across wrap copies and holes, with and without the
+/// valve predictor (#768), whose tile counts are then the scan's.
+#[test]
+fn a_scan_counts_the_tiles_its_geometries_reach() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    write_grouped_fixture(input.path(), &shapes_corpus(), 3);
+    let reader = OverviewFile::open(input.path()).unwrap();
+    let (plane, timers) = (file_plane(&reader), ExportTimers::default());
     let opts = ExportOptions::default();
-    let covering = scan_all_levels_from(
-        (&reader, test_band(reader.source())),
-        crs,
-        &opts,
-        &timers,
-        &source,
-        None,
-        None,
-        &crate::diagnostics::Diagnostics::default(),
-    )
-    .unwrap();
-    let geometry = scan_all_levels_from(
-        (&reader, test_band(reader.source())),
-        crs,
-        &opts,
-        &timers,
-        &ScanBboxSource::Geometry,
-        None,
-        None,
-        &crate::diagnostics::Diagnostics::default(),
-    )
-    .unwrap()
-    .unwrap();
-    // #768: with the predictor the scan takes its tile counts from it.
     let mut predict = valve_predict::Scan::new(reader.num_levels());
-    let predicted = scan_all_levels_from(
-        (&reader, test_band(reader.source())),
-        crs,
-        &opts,
-        &timers,
-        &source,
-        None,
-        Some(&mut predict),
-        &crate::diagnostics::Diagnostics::default(),
-    )
-    .unwrap()
-    .map(|mut scans| {
-        for (scan, counts) in scans.iter_mut().zip(predict.into_tile_counts()) {
-            scan.tile_counts = counts;
-        }
-        scans
-    });
-    assert_eq!(predicted, covering, "the predictor's tile counts differ");
+    let scan = |predict| {
+        scan_all_levels(
+            &reader,
+            test_band(&reader),
+            plane,
+            &opts,
+            &timers,
+            None,
+            predict,
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap()
+    };
+    let scans = scan(None);
+    let predicted: Vec<LevelScan> = scan(Some(&mut predict));
+    for (level, (scan, counts)) in scans.iter().zip(predict.take_tile_counts()).enumerate() {
+        let zoom = zoom_for_level(reader.meta(), level).unwrap();
+        let oracle = scan_level(&reader, level, plane, zoom, &opts).unwrap();
+        assert_eq!(*scan, oracle, "level {level}");
+        assert_eq!(scan.tile_counts, counts, "level {level}: the predictor's");
+        assert_eq!(scan.bounds, predicted[level].bounds, "level {level}");
+        assert!(!scan.tile_counts.is_empty() && scan.bounds.is_some());
+    }
     let s = timers.stage_secs();
     assert!(
         s.scan_read > 0.0 && s.scan_decode > 0.0 && s.scan_size > 0.0,
@@ -3832,202 +4448,44 @@ fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelS
         s.scan_decode,
         s.scan_size
     );
-    (covering, geometry)
 }
 
-/// #730: the overview writer's covering is the scan's source, and the
-/// scan it gives is the geometry scan exactly — in both modes, in both
-/// CRSs (a 3857 file's covering is in metres and reprojects like the
-/// geometry's bbox), across wrap copies, holes and null geometries.
+/// #730: the scan's box holds every vertex, so of an invalid polygon whose
+/// hole lies outside its shell it also counts the tiles that only the hole
+/// reaches. The clip draws nothing there, and the archive has no such tile.
 #[test]
-fn covering_scan_matches_geometry_scan() {
-    const M_PER_DEG: f64 = 111_000.0;
-    for (crs, scale) in [(Crs::Epsg4326, 1.0), (Crs::Epsg3857, M_PER_DEG)] {
-        for mode in [Mode::Partitioning, Mode::Duplicating] {
-            let mut levels = covering_corpus(scale);
-            // A null geometry: no covering row, no feature on either path.
-            levels[1].push(None);
-            let tmp = tempfile::NamedTempFile::new().unwrap();
-            write_mode_fixture_opt(tmp.path(), &levels, mode);
-            let (covering, geometry) = scans_by_source(tmp.path(), crs);
-            assert_eq!(
-                covering.as_ref(),
-                Some(&geometry),
-                "{crs:?} {mode:?}: covering scan differs from the geometry scan"
-            );
-            assert!(
-                geometry.iter().all(|s| !s.tile_counts.is_empty()),
-                "vacuous: every level must size tiles"
-            );
-            let own = |k: usize| levels[k].iter().flatten().count();
-            let last = levels.len() - 1;
-            let expected = match mode {
-                Mode::Partitioning => (0..=last).map(own).sum::<usize>(),
-                Mode::Duplicating => own(last),
-            };
-            assert_eq!(
-                geometry[last].feature_count, expected,
-                "null rows are not features"
-            );
-        }
-    }
-}
-
-/// #730: an empty geometry has a `[+inf, +inf, -inf, -inf]` covering row
-/// and no bbox on the geometry path (and an empty point is not even
-/// counted there), so the covering pass is abandoned and the scan comes
-/// from the geometry — the same scan as before the covering source.
-#[test]
-fn empty_geometry_covering_row_falls_back_to_the_geometry() {
-    let mut levels = covering_corpus(1.0);
-    levels[0].push(Some(Geometry::MultiPolygon(geo::MultiPolygon::new(vec![]))));
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    write_mode_fixture_opt(tmp.path(), &levels, Mode::Partitioning);
-    let (covering, geometry) = scans_by_source(tmp.path(), Crs::Epsg4326);
-    assert_eq!(
-        covering, None,
-        "an empty geometry's covering row must abandon the pass"
-    );
-    let reader = OverviewReader::open(tmp.path()).unwrap();
-    let scans = scan_all_levels(
-        &reader,
-        test_band(reader.source()),
-        Crs::Epsg4326,
-        &ExportOptions::default(),
-        &ExportTimers::default(),
-        None,
-        None,
-        &crate::diagnostics::Diagnostics::default(),
-    )
-    .unwrap();
-    assert_eq!(scans, geometry);
-}
-
-/// #730's fallback: a float32 covering uses the geometry scan and exports
-/// to the same archive bytes as a bit-exact float64 covering.
-#[test]
-fn export_float32_covering_matches_export_with_f64_covering() {
-    for mode in [Mode::Partitioning, Mode::Duplicating] {
-        let dir = tempfile::tempdir().unwrap();
-        let with = dir.path().join("with.parquet");
-        let without = dir.path().join("without.parquet");
-        write_mode_fixture_opt(&with, &covering_corpus(1.0), mode);
-        rewrite_with_float32_covering(&with, &without);
-        assert_eq!(
-            ScanBboxSource::for_reader(&OverviewReader::open(&without).unwrap()),
-            ScanBboxSource::Geometry,
-            "the float32 covering must use the geometry scan"
-        );
-        let archive = |input: &Path, name: &str| {
-            let out = dir.path().join(name);
-            export_pmtiles(input, &out, &ExportOptions::default()).unwrap();
-            std::fs::read(&out).unwrap()
-        };
-        assert_eq!(
-            archive(&with, "with.pmtiles"),
-            archive(&without, "without.pmtiles"),
-            "{mode:?}: the archive depends on covering precision"
-        );
-    }
-}
-
-/// #730: `covering_batch_bboxes` takes a covering row only when it is a
-/// finite, ordered box. Each rejected row breaks exactly one of the six
-/// conditions, so no single one can be dropped from the check.
-#[test]
-fn covering_row_must_be_finite_and_ordered() {
-    use arrow_array::{Float64Array, StructArray};
-    use arrow_schema::DataType;
-    let names = ["xmin", "ymin", "xmax", "ymax"].map(String::from);
-    let batch_of = |row: [f64; 4]| {
-        let children: Vec<(Arc<Field>, ArrayRef)> = names
-            .iter()
-            .zip(row)
-            .map(|(n, v)| {
-                let field = Arc::new(Field::new(n, DataType::Float64, true));
-                (field, Arc::new(Float64Array::from(vec![v])) as ArrayRef)
-            })
-            .collect();
-        let strukt: ArrayRef = Arc::new(StructArray::from(children));
-        let schema = Schema::new(vec![Field::new("bbox", strukt.data_type().clone(), true)]);
-        RecordBatch::try_new(Arc::new(schema), vec![strukt]).unwrap()
-    };
-    let read = |row: [f64; 4]| {
-        covering_batch_bboxes(&batch_of(row), "bbox", &names, Crs::Epsg4326).unwrap()
-    };
-    assert_eq!(
-        read([1.0, 2.0, 3.0, 4.0]),
-        Some(vec![Some(TileBounds::new(1.0, 2.0, 3.0, 4.0))])
-    );
-    let inf = f64::INFINITY;
-    for row in [
-        [3.0, 2.0, 1.0, 4.0], // x unordered
-        [1.0, 4.0, 3.0, 2.0], // y unordered
-        [-inf, 2.0, 3.0, 4.0],
-        [1.0, 2.0, inf, 4.0],
-        [1.0, -inf, 3.0, 4.0],
-        [1.0, 2.0, 3.0, inf],
-        [f64::NAN, 2.0, 3.0, 4.0],
-    ] {
-        assert_eq!(read(row), None, "{row:?} must abandon the covering pass");
-    }
-}
-
-/// #730's documented divergence: an invalid polygon whose hole lies
-/// outside its shell has a covering that includes the hole, while the
-/// geometry path's `bounding_rect()` reads the shell alone. The covering
-/// scan is then a superset — it counts tiles the clip never emits to, and
-/// its bounds are wider — but every tile the archive holds is unchanged.
-#[test]
-fn escaping_hole_covering_scan_is_a_superset() {
-    use crate::archive_index::ArchiveIndex;
+fn an_escaping_hole_plans_more_tiles_than_it_draws() {
     let shell = square(0.0, 0.0, 10.0);
-    let invalid = geo::Polygon::new(
-        shell.exterior().clone(),
-        vec![square(40.0, 40.0, 5.0).exterior().clone()],
-    );
-    let levels = vec![
-        vec![Some(Geometry::Point(Point::new(-50.0, -20.0)))],
-        vec![Some(Geometry::Polygon(invalid))],
-    ];
-    let dir = tempfile::tempdir().unwrap();
-    let with = dir.path().join("with.parquet");
-    write_mode_fixture_opt(&with, &levels, Mode::Partitioning);
-    let (covering, geometry) = scans_by_source(&with, Crs::Epsg4326);
-    let covering = covering.expect("an escaping hole is finite: no fallback");
-    let finest = levels.len() - 1;
-    let (c, g) = (&covering[finest], &geometry[finest]);
-    assert_eq!(c.feature_count, g.feature_count);
-    assert!(
-        g.tile_counts
-            .iter()
-            .all(|(k, n)| c.tile_counts.get(k) >= Some(n)),
-        "the covering scan must plan every tile the geometry scan does"
-    );
-    assert!(
-        c.tile_counts.len() > g.tile_counts.len(),
-        "vacuous: the hole must reach tiles the shell does not"
-    );
-    assert!(c.bounds.unwrap().lat_max > g.bounds.unwrap().lat_max);
-
-    let without = dir.path().join("without.parquet");
-    rewrite_with_float32_covering(&with, &without);
-    let tiles = |input: &Path, name: &str| {
-        let out = dir.path().join(name);
-        export_pmtiles(input, &out, &ExportOptions::default()).unwrap();
-        let idx = ArchiveIndex::open(&out).unwrap();
-        idx.tiles()
-            .map(|t| {
-                let t = t.unwrap();
-                ((t.z, t.x, t.y), idx.read_range(t.range).unwrap())
-            })
-            .collect::<BTreeMap<_, _>>()
+    let hole = square(40.0, 40.0, 5.0).exterior().clone();
+    let run = |holes: Vec<LineString<f64>>| {
+        let polygon = geo::Polygon::new(shell.exterior().clone(), holes);
+        let input = tempfile::NamedTempFile::new().unwrap();
+        write_fixture(input.path(), &[(vec![0], vec![Geometry::Polygon(polygon)])]);
+        let reader = OverviewFile::open(input.path()).unwrap();
+        let scan = scan_all_levels(
+            &reader,
+            test_band(&reader),
+            file_plane(&reader),
+            &ExportOptions::default(),
+            &ExportTimers::default(),
+            None,
+            None,
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap()
+        .remove(0);
+        let out = tempfile::NamedTempFile::new().unwrap();
+        export_pmtiles(input.path(), out.path(), &ExportOptions::default()).unwrap();
+        (scan, stored_tiles(&std::fs::read(out.path()).unwrap()))
     };
-    assert_eq!(
-        tiles(&with, "with.pmtiles"),
-        tiles(&without, "without.pmtiles"),
-        "the covering's extra planned tiles must not change any tile"
-    );
+    let (whole, tiles) = run(vec![]);
+    let (escaping, escaping_tiles) = run(vec![hole]);
+    assert!(escaping.bounds.unwrap().lat_max > whole.bounds.unwrap().lat_max);
+    assert!(whole
+        .tile_counts
+        .iter()
+        .all(|(k, n)| escaping.tile_counts.get(k) >= Some(n)));
+    assert!(tiles.keys().eq(escaping_tiles.keys()));
 }
 
 /// Collect a single feature's `(key, geom)` members into a key→geom map,
@@ -4046,43 +4504,26 @@ pub(super) fn members_by_key(v: Vec<(u64, Geometry<f64>)>) -> HashMap<u64, Geome
 /// tile-output equivalence.
 pub(super) fn tile_mvt(key: u64, geom: &Geometry<f64>, zoom: u8, opts: &ExportOptions) -> Vec<u8> {
     let (x, y) = key_to_xy(key, zoom);
-    let tb = TileCoord::new(x, y, zoom).bounds();
+    let tb = tile_box(TileCoord::new(x, y, zoom));
     let m = Member {
         key,
         seq: 0,
         rank: point_rank(0),
-        geom: geom.clone().into(),
+        geom: geom.clone(),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     build_mvt(
         &test_gzip_cache(),
         std::slice::from_ref(&m),
         &tb,
         opts,
-        &[],
         &crate::diagnostics::Diagnostics::default(),
     )
     .data
     .into_raw()
-}
-
-/// A fill feature of one `side`-unit square at (x, y), hosted by `id`.
-pub(super) fn fill_square(id: u64, x: i32, y: i32, side: i32) -> FillFeature {
-    FillFeature::encode_fill(
-        Some(id),
-        id,
-        SharedProps::new(Vec::new()),
-        &[&vec![vec![
-            (x, y),
-            (x + side, y),
-            (x + side, y + side),
-            (x, y + side),
-        ]]],
-        &crate::diagnostics::Diagnostics::default(),
-    )
 }
 
 /// Feature corpus + zoom caps chosen so the oracle's `tiles×vertices` cost
@@ -4162,16 +4603,19 @@ fn rect_polygon(lng_min: f64, lat_min: f64, lng_max: f64, lat_max: f64) -> Geome
     ))
 }
 
-/// The lon/lat bbox of a member geometry.
-fn member_bbox(g: &Geometry<f64>) -> TileBounds {
+fn raw_bbox(g: &Geometry<f64>) -> TileBounds {
     let r = g.bounding_rect().expect("member has a bbox");
     TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y)
 }
 
+/// The lon/lat bbox of a geometry of the plane.
+fn member_bbox(g: &Geometry<f64>) -> TileBounds {
+    lnglat_box(&raw_bbox(g))
+}
+
 /// #342 reproducer: a cell stored as `x: 178 … 181` overhangs +180. The
 /// 180°–181° part belongs on the west edge of the map, at -180°…-179°.
-/// tippecanoe writes it to z2 tile (0, 1); tylertoo used to clip it away at
-/// the world edge and write no west-edge tile at all.
+/// tippecanoe writes it to z2 tile (0, 1).
 #[test]
 fn overhanging_polygon_wraps_onto_the_west_edge_tile() {
     let opts = ExportOptions::default();
@@ -4200,7 +4644,7 @@ fn overhanging_polygon_wraps_onto_the_west_edge_tile() {
     // The west piece is the 180°–181° sliver moved to -180°…-179°.
     let w = member_bbox(west);
     assert!(
-        (w.lng_max - -179.0).abs() < 1e-9,
+        (w.lng_max - -179.0).abs() < 1e-7,
         "wrapped piece must end at -179°: {w:?}"
     );
     assert!(
@@ -4210,7 +4654,7 @@ fn overhanging_polygon_wraps_onto_the_west_edge_tile() {
     // The east piece keeps its in-range extent.
     let e = member_bbox(east);
     assert!(
-        (e.lng_min - 178.0).abs() < 1e-9,
+        (e.lng_min - 178.0).abs() < 1e-7,
         "east piece starts at 178°: {e:?}"
     );
     // The buffer also reaches the row below; every member sits in one of
@@ -4244,132 +4688,69 @@ fn out_of_domain_point_is_drawn_at_its_wrapped_longitude() {
                  emitted {members:?}"
             );
         };
-        assert!((p.x() - -160.0).abs() < 1e-9, "z{zoom}: drawn at {p:?}");
+        let (lng, _) = crate::world::to_lnglat(p.0);
+        assert!((lng - -160.0).abs() < 1e-7, "z{zoom}: drawn at {p:?}");
         assert_eq!(members.len(), 1, "z{zoom}: one tile only: {members:?}");
     }
 }
 
-/// Every tile that holds a feature whole shares the decoded geometry
+/// Every tile that holds a feature whole shares one packed geometry
 /// instead of holding its own copy (manby holds each feature once).
 #[test]
 fn tiles_holding_a_feature_whole_share_its_geometry() {
     let opts = ExportOptions::default();
     let zoom = 4;
-    let square = |x: f64, y: f64| {
-        Geometry::Polygon(
-            geo::Rect::new(
-                geo::coord! { x: x, y: y },
-                geo::coord! { x: x + 1e-6, y: y + 1e-6 },
-            )
-            .to_polygon(),
+    let square = |x: f64, y: f64| placed(&rect_polygon(x, y, x + 1e-6, y + 1e-6));
+    let split = |g: &Geometry<f64>, whole: &mut Option<MemberGeom>| {
+        shared_tile_members(
+            (g, whole),
+            None,
+            zoom,
+            (plane().grid, &opts),
+            (0, u64::MAX),
+            &crate::diagnostics::Diagnostics::default(),
         )
     };
-    // On the x=7 | x=8 border: inside both tiles' buffers.
-    let source = Arc::new(square(1e-7, 10.0));
-    let members = shared_tile_members(
-        MemberSource::Shared(&source),
-        None,
-        zoom,
-        &opts,
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
-    assert_eq!(members.len(), 2);
-    let shared = |members: &[(u64, MemberGeom)], key: u64, source: &Arc<Geometry<f64>>| {
-        members
-            .iter()
-            .any(|(k, g)| *k == key && matches!(g, MemberGeom::Shared(g) if Arc::ptr_eq(g, source)))
+    let shares = |g: &MemberGeom, whole: &Option<MemberGeom>| match (g, whole) {
+        (MemberGeom::Whole(a), Some(MemberGeom::Whole(b))) => Arc::ptr_eq(a, b),
+        _ => false,
     };
-    for (key, _) in &members {
-        assert!(
-            shared(&members, *key, &source),
-            "tile {key} holds its own copy"
-        );
+    // On the x=7 | x=8 border: inside both tiles' buffers, at every level.
+    let (source, mut whole) = (square(1e-7, 10.0), None);
+    for _level in 0..2 {
+        let members = split(&source, &mut whole);
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().all(|(_, g)| shares(g, &whole)));
     }
-
-    // Without a geometry other levels share, two whole tiles share one
-    // copy, and a single whole tile holds its own.
-    let members = shared_tile_members(
-        MemberSource::Owned((*source).clone()),
-        None,
-        zoom,
-        &opts,
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
-    let [(_, MemberGeom::Shared(a)), (_, MemberGeom::Shared(b))] = &members[..] else {
-        panic!("two whole tiles hold their own copies");
-    };
-    assert!(Arc::ptr_eq(a, b));
-    let inside = square(11.0, 10.0);
-    let coords = |g: &Geometry<f64>| match g {
-        Geometry::Polygon(p) => p.exterior().0.as_ptr(),
-        _ => unreachable!(),
-    };
-    let decoded = coords(&inside);
-    let members = shared_tile_members(
-        MemberSource::Owned(inside),
-        None,
-        zoom,
-        &opts,
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
-    let [(_, MemberGeom::Owned(g))] = &members[..] else {
-        panic!("one whole tile holds its own geometry");
-    };
-    assert_eq!(coords(g), decoded, "the tile copied the decoded geometry");
 
     // A feature past the direct clip budget takes the cascade: the one
     // tile that holds it whole shares it too.
     let line: geo::LineString<f64> = (0..=DIRECT_CLIP_BUDGET)
         .map(|i| geo::coord! { x: 11.0 + i as f64 * 1e-6, y: 10.0 })
         .collect();
-    let source = Arc::new(Geometry::LineString(line));
-    let members = shared_tile_members(
-        MemberSource::Shared(&source),
-        None,
-        zoom,
-        &opts,
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
+    let mut whole = None;
+    let members = split(&placed(&Geometry::LineString(line)), &mut whole);
     assert_eq!(members.len(), 1);
-    assert!(
-        shared(&members, members[0].0, &source),
-        "the cascade copied it"
-    );
+    assert!(shares(&members[0].1, &whole), "the cascade copied it");
 
     // On the world edge, the stored copy's tile shares it; the shifted
     // copy in the far tile's buffer is its own.
-    let lng = 180.0 - 0.5 * buffer_deg_at_zoom(zoom, &opts);
-    let source = Arc::new(square(lng, 10.0));
-    let members = shared_tile_members(
-        MemberSource::Shared(&source),
-        None,
-        zoom,
-        &opts,
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
+    let lng = 180.0 - 0.5 * buffer_deg(zoom, &opts);
+    let mut whole = None;
+    let members = split(&square(lng, 10.0), &mut whole);
     let y = crate::tile::lng_lat_to_tile(lng, 10.0, zoom).y;
-    assert!(shared(&members, tile_key(15, y, zoom), &source));
-    assert!(!shared(&members, tile_key(0, y, zoom), &source));
+    for (key, g) in &members {
+        assert_eq!(shares(g, &whole), *key == tile_key(15, y, zoom));
+    }
+    assert_eq!(members.len(), 2);
 
-    // A point has no coordinates to share: each tile holds it inline.
-    let source = Arc::new(Geometry::Point(geo::Point::new(1e-6, 10.0)));
-    let members = shared_tile_members(
-        MemberSource::Shared(&source),
-        None,
-        zoom,
-        &opts,
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
+    // A point needs no heap: each tile holds it inline.
+    let point = placed(&Geometry::Point(geo::Point::new(1e-6, 10.0)));
+    let members = split(&point, &mut None);
     assert_eq!(members.len(), 2);
     assert!(members
         .iter()
-        .all(|(_, g)| matches!(g, MemberGeom::Owned(_))));
+        .all(|(_, g)| matches!(g, MemberGeom::Point(_))));
 }
 
 /// Tile buffers continue across the antimeridian. A point just west of
@@ -4380,7 +4761,7 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
 fn tile_buffer_continues_across_the_antimeridian() {
     let opts = ExportOptions::default();
     let zoom = 4;
-    let buffer = buffer_deg_at_zoom(zoom, &opts);
+    let buffer = buffer_deg(zoom, &opts);
     let lng = 180.0 - 0.5 * buffer;
     let members = members_by_key(feature_tile_members(
         &Geometry::Point(geo::Point::new(lng, 10.0)),
@@ -4397,7 +4778,7 @@ fn tile_buffer_continues_across_the_antimeridian() {
         panic!("the point is in tile x=0's buffer; emitted {members:?}");
     };
     assert!(
-        (p.x() - (lng - 360.0)).abs() < 1e-9,
+        (crate::world::to_lnglat(p.0).0 - (lng - 360.0)).abs() < 1e-7,
         "the far-side copy is shifted by 360°: {p:?}"
     );
 
@@ -4489,7 +4870,7 @@ fn scan_plans_wrapped_copies_and_counts_shared_tiles_once() {
     ];
     for zoom in [0u8, 2, 5, 9] {
         for g in &geoms {
-            let bbox = member_bbox(g);
+            let bbox = raw_bbox(g);
             let (_, counts) = size_bboxes(&[Some(bbox)], zoom, &opts, true);
             assert!(
                 counts.values().all(|&c| c == 1),
@@ -4519,7 +4900,18 @@ fn scan_plans_wrapped_copies_and_counts_shared_tiles_once() {
 #[test]
 fn scan_bounds_wrap_into_the_lng_domain() {
     let opts = ExportOptions::default();
-    let bounds = |b: TileBounds| size_bboxes(&[Some(b)], 4, &opts, true).0.expect("bounds");
+    let bounds = |b: TileBounds| {
+        let b = size_bboxes(&[Some(b)], 4, &opts, true).0.expect("bounds");
+        // The snap moves a position by up to half a cell, 4e-8 degrees.
+        let near = |v: f64| (v * 1e6).round() / 1e6;
+        let b = lnglat_box(&b);
+        TileBounds::new(
+            near(b.lng_min),
+            near(b.lat_min),
+            near(b.lng_max),
+            near(b.lat_max),
+        )
+    };
 
     let b = bounds(TileBounds::new(178.0, -1.0, 181.0, 1.0));
     assert_eq!((b.lng_min, b.lng_max), (-180.0, 180.0), "{b:?}");
@@ -4535,7 +4927,7 @@ fn scan_bounds_wrap_into_the_lng_domain() {
     }
 }
 
-/// The duplicating-mode wave read prunes row groups by the wave's tile
+/// The wave read prunes row groups by the wave's tile
 /// bbox, which lies inside the ±180° domain. A wrapped copy is drawn in a
 /// tile whose bbox is one world width away from the row group's stored
 /// stats, so the prune must test the shifted wave bbox too, or the
@@ -4546,7 +4938,7 @@ fn wave_row_group_prune_keeps_wrapped_copies() {
     let tin = tempfile::NamedTempFile::new().unwrap();
     // One feature per row group: the dateline cell, a 0..360 point and
     // an ordinary point that keeps the row-group stats apart.
-    write_mode_fixture(
+    write_grouped_fixture(
         tin.path(),
         &[(
             vec![0, 1, 2],
@@ -4556,7 +4948,6 @@ fn wave_row_group_prune_keeps_wrapped_copies() {
                 Geometry::Point(geo::Point::new(10.0, 10.0)),
             ],
         )],
-        Mode::Duplicating,
         1,
     );
     let tout = tempfile::NamedTempFile::new().unwrap();
@@ -4627,10 +5018,28 @@ fn stored_copy_outside_the_buffered_world_plans_no_tile() {
     .is_empty());
 }
 
+/// A key between, below or past the planned partitions is an error, in
+/// release too (#870), not a member of the nearest partition.
+#[test]
+fn an_unplanned_key_is_an_error() {
+    let part = |key_lo, key_hi| Partition {
+        key_lo,
+        key_hi,
+        bbox: PruneRegion::of(TileBounds::new(0.0, 0.0, 1.0, 1.0)),
+        members: 1,
+    };
+    let wave = [part(10, 19), part(30, 39)];
+    assert_eq!(route_partition(&wave, 10).unwrap(), 0);
+    assert_eq!(route_partition(&wave, 39).unwrap(), 1);
+    for key in [0, 9, 20, 29, 40, u64::MAX] {
+        assert!(route_partition(&wave, key).is_err(), "key {key}");
+    }
+    assert!(route_partition(&[], 0).is_err());
+}
+
 /// The scan pass plans the partitions and the emit pass fills them; the
 /// export requires every emitted key to land in a planned partition, and
-/// `route_partition` only `debug_assert!`s it, so in release a mismatch
-/// silently writes tiles out of key order. Both sides go through
+/// `route_partition` fails the run on a mismatch. Both sides go through
 /// `member_ranges`; this pins that they agree.
 #[test]
 fn scan_counts_cover_every_emitted_member_key() {
@@ -4737,73 +5146,65 @@ fn recursive_split_is_partition_range_invariant() {
     }
 }
 
+/// A footer of `levels`, each a GSD and a zoom, unchecked.
+fn meta_of(levels: &[(f64, Option<u8>)]) -> LevelsMeta {
+    let level = |index, gsd, zoom| FileLevel {
+        index,
+        gsd,
+        zoom,
+        features: 1,
+    };
+    let valid = vec![level(0, 1.0, None)];
+    let mut meta = LevelsMeta::new(Grid::for_tiles(0, DEFAULT_EXTENT), valid, None).unwrap();
+    meta.levels = levels
+        .iter()
+        .zip(0..)
+        .map(|(&(gsd, zoom), index)| level(index, gsd, zoom))
+        .collect();
+    meta
+}
+
 #[test]
 fn zoom_mapping_uses_explicit_zoom() {
-    let meta = OverviewsMeta {
-        version: "0.1.0".to_string(),
-        mode: Some(Mode::Duplicating),
-        canonical_level: Some(1),
-        levels: vec![
-            Level {
-                row_group_end: 0,
-                gsd: gsd(4),
-                zoom: Some(4),
-            },
-            Level {
-                row_group_end: 1,
-                gsd: gsd(7),
-                zoom: Some(7),
-            },
-        ],
-        generalization: None,
-    };
+    let meta = meta_of(&[(gsd(4), Some(4)), (gsd(7), Some(7))]);
     assert_eq!(zoom_for_level(&meta, 0).unwrap(), 4);
     assert_eq!(zoom_for_level(&meta, 1).unwrap(), 7);
+}
+
+/// A file cut at a zoom ceiling has no finest level to pin, for an export or
+/// a joined one.
+#[test]
+fn a_cut_file_has_no_finest_level_pins() {
+    let options = ExportOptions {
+        shared_nodes: true,
+        max_zoom_simplify_factor: Some(1.0),
+        ..Default::default()
+    };
+    let mut meta = meta_of(&[(gsd(4), Some(4))]);
+    assert!(collect::pins_finest_level(&meta, &options));
+    meta.generalization = Some(Generalization {
+        zoom_ceiling: Some(4),
+        ..clustering_generalization()
+    });
+    assert!(!collect::pins_finest_level(&meta, &options));
 }
 
 #[test]
 fn zoom_mapping_derives_from_gsd_when_absent() {
     // No zoom on the levels: derive by rounding zoom_for_gsd(gsd).
-    let meta = OverviewsMeta {
-        version: "0.1.0".to_string(),
-        mode: Some(Mode::Duplicating),
-        canonical_level: Some(1),
-        levels: vec![
-            Level {
-                row_group_end: 0,
-                gsd: gsd(3),
-                zoom: None,
-            },
-            Level {
-                row_group_end: 1,
-                gsd: gsd(8),
-                zoom: None,
-            },
-        ],
-        generalization: None,
-    };
+    let meta = meta_of(&[(gsd(3), None), (gsd(8), None)]);
     assert_eq!(zoom_for_level(&meta, 0).unwrap(), 3);
     assert_eq!(zoom_for_level(&meta, 1).unwrap(), 8);
 }
 
-/// #371, the `--gsd` door: `zoom_for_level` used to `clamp(0.0, 255.0)`,
-/// so an overview level with a fine enough GSD exported at z255 — past
-/// every shift and `pow` in the tile-id and buffer math — no matter what
-/// `--max-zoom` said. It now errors, naming the GSD and the implied zoom.
+/// #371, the `--gsd` door: an overview level whose GSD implies a zoom past the
+/// ceiling is an error naming the GSD and the implied zoom.
 #[test]
 fn zoom_for_level_rejects_a_gsd_implying_a_zoom_above_the_ceiling() {
-    let meta = OverviewsMeta {
-        version: "0.1.0".to_string(),
-        mode: Some(Mode::Duplicating),
-        canonical_level: Some(0),
-        levels: vec![Level {
-            row_group_end: 0,
-            // 5e-6 m/px implies z ~= 33.
-            gsd: 0.000_005,
-            zoom: None,
-        }],
-        generalization: None,
-    };
+    let meta = meta_of(&[
+        // 5e-6 m/px implies z ~= 33.
+        (0.000_005, None),
+    ]);
     let err = zoom_for_level(&meta, 0).expect_err("a z33 gsd must be rejected");
     assert!(
         matches!(
@@ -4824,24 +5225,7 @@ fn zoom_for_level_rejects_a_gsd_implying_a_zoom_above_the_ceiling() {
 /// The ceiling is inclusive on the export side too (#371).
 #[test]
 fn zoom_for_level_accepts_the_ceiling_exactly() {
-    let meta = OverviewsMeta {
-        version: "0.1.0".to_string(),
-        mode: Some(Mode::Duplicating),
-        canonical_level: Some(1),
-        levels: vec![
-            Level {
-                row_group_end: 0,
-                gsd: gsd(MAX_ZOOM),
-                zoom: None,
-            },
-            Level {
-                row_group_end: 1,
-                gsd: gsd(MAX_ZOOM),
-                zoom: Some(MAX_ZOOM),
-            },
-        ],
-        generalization: None,
-    };
+    let meta = meta_of(&[(gsd(MAX_ZOOM), None), (gsd(MAX_ZOOM), Some(MAX_ZOOM))]);
     assert_eq!(zoom_for_level(&meta, 0).unwrap(), MAX_ZOOM);
     assert_eq!(zoom_for_level(&meta, 1).unwrap(), MAX_ZOOM);
 }
@@ -4849,22 +5233,11 @@ fn zoom_for_level_accepts_the_ceiling_exactly() {
 /// #371: the degenerate GSDs are told apart. `+inf` is infinitely coarse —
 /// it inverts to z = -inf, which is z0, the same floor any too-coarse level
 /// lands on. `0`, `-inf`, a negative GSD and `NaN` are not ground sample
-/// distances at all, and used to be reported (or, for `-inf`, not reported
-/// at all) as "implies zoom 9223372036854775807". A subnormal GSD is a real
+/// distances at all and are rejected as such. A subnormal GSD is a real
 /// one, just far too fine: that stays the ceiling error.
 #[test]
 fn zoom_for_level_sorts_out_the_non_finite_gsds() {
-    let with_gsd = |g: f64| OverviewsMeta {
-        version: "0.1.0".to_string(),
-        mode: Some(Mode::Duplicating),
-        canonical_level: Some(0),
-        levels: vec![Level {
-            row_group_end: 0,
-            gsd: g,
-            zoom: None,
-        }],
-        generalization: None,
-    };
+    let with_gsd = |g: f64| meta_of(&[(g, None)]);
 
     // Infinitely coarse -> the whole world in one tile.
     assert_eq!(zoom_for_level(&with_gsd(f64::INFINITY), 0).unwrap(), 0);
@@ -4898,12 +5271,12 @@ fn zoom_for_level_sorts_out_the_non_finite_gsds() {
 /// (hence a wildly wrong buffer) from z32 up. Exact at the ceiling, and
 /// finite and shrinking all the way past it.
 #[test]
-fn buffer_deg_is_exact_at_max_zoom_and_never_overflows() {
+fn buffer_is_exact_at_max_zoom_and_never_overflows() {
     let opts = ExportOptions::default();
-    let at = |z: u8| buffer_deg_at_zoom(z, &opts);
+    let at = |z: u8| buffer_at_zoom(z, &opts);
     let frac = buffer_fraction(&opts);
-    assert_eq!(at(0), 360.0 * frac);
-    assert_eq!(at(MAX_ZOOM), 360.0 / 1_073_741_824.0 * frac);
+    assert_eq!(at(0), WORLD * frac);
+    assert_eq!(at(MAX_ZOOM), WORLD / 1_073_741_824.0 * frac);
     // Defensive: reachable from PMTiles-reading paths that bypass the
     // level plan, so it must stay finite and monotone past the ceiling.
     let mut prev = at(MAX_ZOOM);
@@ -4915,169 +5288,6 @@ fn buffer_deg_is_exact_at_max_zoom_and_never_overflows() {
             "buffer must keep shrinking at z{z}: {v} !< {prev}"
         );
         prev = v;
-    }
-}
-
-#[test]
-fn partitioning_prefix_semantics_via_reader() {
-    // Verify that in partitioning mode, reading level k returns the prefix
-    // (accumulating features), which export relies on.
-    let schema = Arc::new(source_schema());
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let specs = vec![
-        LevelSpec::new(gsd(4), Some(4)),
-        LevelSpec::new(gsd(6), Some(6)),
-    ];
-    let mut opts = OverviewWriterOptions::new(Mode::Partitioning, specs);
-    opts.max_row_group_size = 10_000;
-    let mut w = OverviewWriter::create(tmp.path(), &schema, opts).unwrap();
-    assert_eq!(
-        w.write_level(
-            0,
-            Some(1),
-            std::iter::once(batch(
-                &schema,
-                &[0],
-                &[Geometry::Point(Point::new(1.0, 1.0))],
-            )),
-        )
-        .unwrap(),
-        LevelWriteOutcome::Written
-    );
-    assert_eq!(
-        w.write_level(
-            1,
-            Some(1),
-            std::iter::once(batch(
-                &schema,
-                &[1],
-                &[Geometry::Point(Point::new(2.0, 2.0))],
-            )),
-        )
-        .unwrap(),
-        LevelWriteOutcome::Written
-    );
-    w.finish().unwrap();
-
-    let reader = OverviewReader::open(tmp.path()).unwrap();
-    let l0 = read_level_features(&reader, 0, Crs::Epsg4326).unwrap();
-    let l1 = read_level_features(&reader, 1, Crs::Epsg4326).unwrap();
-    // Level 0 band = {feature 0}. Level 1 = prefix {0,1}.
-    assert_eq!(l0.len(), 1);
-    assert_eq!(l1.len(), 2);
-}
-
-/// Write an `N`-level **partitioning** fixture: `level_geoms[k]` is level
-/// `k`'s own band (the features added at that level). Small row groups
-/// (`max_row_group_size = 2`) force each band to span several row groups, so
-/// a per-band read (`start..=end`) genuinely differs from a prefix read
-/// (`0..=end`). Levels use `z = 2 + 2k`.
-fn write_partitioning_fixture(
-    path: &Path,
-    level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)],
-) -> OverviewsMeta {
-    write_mode_fixture(path, level_geoms, Mode::Partitioning, 2)
-}
-
-/// #233: the single-read fan-out scan ([`scan_all_levels`]) must produce, for
-/// every level, a `LevelScan` byte-identical to the independent per-level
-/// prefix scan ([`scan_level`]) it replaces. In partitioning mode this is the
-/// load-bearing case: level `k`'s render set is the accumulating prefix
-/// `0..=k`, so a coarse band fans into every finer level. Equal `feature_count`,
-/// `bounds`, and `tile_counts` ⇒ identical partition plans ⇒ identical archive.
-#[test]
-fn fanout_scan_matches_per_level_prefix_scan_partitioning() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    // Three bands with distinct, partly-overlapping footprints so counts
-    // accumulate across levels and every level has non-empty bounds.
-    let poly = |x: f64, y: f64| {
-        Geometry::Polygon(geo::Polygon::new(
-            LineString::from(vec![
-                (x, y),
-                (x + 8.0, y),
-                (x + 8.0, y + 6.0),
-                (x, y + 6.0),
-                (x, y),
-            ]),
-            vec![],
-        ))
-    };
-    let line = Geometry::LineString(LineString::from(vec![
-        (-70.0, -10.0),
-        (-40.0, 5.0),
-        (-10.0, -5.0),
-        (20.0, 8.0),
-    ]));
-    let meta = write_partitioning_fixture(
-        tmp.path(),
-        &[
-            // Level 0 (coarsest, z2): a few spread points + one polygon.
-            (
-                vec![0, 1, 2],
-                vec![
-                    Geometry::Point(Point::new(-120.0, 40.0)),
-                    Geometry::Point(Point::new(100.0, -30.0)),
-                    poly(-100.0, 20.0),
-                ],
-            ),
-            // Level 1 (z4): a line crossing several tiles + points.
-            (
-                vec![3, 4, 5, 6],
-                vec![
-                    line,
-                    Geometry::Point(Point::new(0.0, 0.0)),
-                    Geometry::Point(Point::new(-119.5, 39.5)),
-                    poly(10.0, -40.0),
-                ],
-            ),
-            // Level 2 (finest, z6): denser cluster of points + a polygon.
-            (
-                vec![7, 8, 9, 10, 11],
-                vec![
-                    Geometry::Point(Point::new(-118.0, 34.0)),
-                    Geometry::Point(Point::new(-117.5, 33.8)),
-                    Geometry::Point(Point::new(-117.0, 34.2)),
-                    Geometry::Point(Point::new(2.0, 48.0)),
-                    poly(30.0, 30.0),
-                ],
-            ),
-        ],
-    );
-
-    let reader = OverviewReader::open(tmp.path()).unwrap();
-    assert!(matches!(reader.mode(), Mode::Partitioning));
-    let num_levels = reader.num_levels();
-    assert_eq!(num_levels, 3);
-
-    let opts = ExportOptions::default();
-    let scans = scan_all_levels(
-        &reader,
-        test_band(reader.source()),
-        Crs::Epsg4326,
-        &opts,
-        &ExportTimers::default(),
-        None,
-        None,
-        &crate::diagnostics::Diagnostics::default(),
-    )
-    .unwrap();
-    assert_eq!(scans.len(), num_levels);
-
-    // Feature counts must equal the accumulating prefix sizes (3, 3+4, 3+4+5).
-    assert_eq!(scans[0].feature_count, 3);
-    assert_eq!(scans[1].feature_count, 7);
-    assert_eq!(scans[2].feature_count, 12);
-
-    for (level_idx, scan) in scans.iter().enumerate() {
-        let zoom = zoom_for_level(&meta, level_idx).unwrap();
-        let oracle = scan_level(&reader, level_idx, Crs::Epsg4326, zoom, &opts).unwrap();
-        assert_eq!(
-            *scan, oracle,
-            "fan-out scan differs from per-level prefix scan at level {level_idx}"
-        );
-        // Guard against a vacuous pass: the level must actually size tiles.
-        assert!(!scan.tile_counts.is_empty());
-        assert!(scan.bounds.is_some());
     }
 }
 
@@ -5287,8 +5497,7 @@ fn two_renames_onto_one_source_name_restore_at_most_one() {
     assert_eq!(names, vec!["level", "level__"]);
 }
 
-/// No provenance (a file written before #359, or a run that renamed
-/// nothing) publishes every column under its schema name.
+/// No provenance (a run that renamed nothing) publishes every column under its schema name.
 #[test]
 fn absent_rename_provenance_publishes_schema_names() {
     use arrow_schema::Field;
@@ -5324,7 +5533,7 @@ fn row_props_share_interned_names() {
     )
     .unwrap();
     let published = PublishedNames::identity();
-    let cols = AttrColumns::new(&schema, 2, &published, None);
+    let cols = AttrColumns::new(&schema, 2, &published, None, 0);
     let mut attrs = cols.extract(&batch).unwrap();
     let rows: Vec<SharedProps> = (0..3).map(|r| attrs.props(r)).collect();
 
@@ -5369,7 +5578,7 @@ fn member_codec_survives_truncation_and_byte_flips() {
         key: 9,
         seq: 3,
         rank: point_rank(3),
-        geom: Geometry::Point(Point::new(1.5, -2.5)).into(),
+        geom: placed(&Geometry::Point(Point::new(1.5, -2.5))),
         props: SharedProps::new(vec![
             ("empty".into(), PropertyValue::String(String::new())),
             ("s".into(), PropertyValue::String("héllo".into())),
@@ -5380,16 +5589,16 @@ fn member_codec_survives_truncation_and_byte_flips() {
             ("b".into(), PropertyValue::Bool(false)),
         ]),
         id: Some(7),
-        gap: GAP_NONE,
-        band: 2,
+        bbox: GapBox::NONE,
+        layer: 2,
     };
     let mut names = SpillNames::default();
     names.register(member.props.names());
     let mut bytes = Vec::new();
-    encode_member(&mut bytes, &member, &names);
+    packed(member).write(&mut bytes, &names);
     for end in 0..bytes.len() {
         assert!(
-            decode_member(&mut SpillCursor::new(&bytes[..end]), &names).is_err(),
+            Run::read(&mut SpillCursor::new(&bytes[..end]), &names).is_err(),
             "accepted truncation at {end}"
         );
     }
@@ -5398,10 +5607,13 @@ fn member_codec_survives_truncation_and_byte_flips() {
         for value in 0..=255u8 {
             let mut bad = bytes.clone();
             bad[at] = value;
-            if let Ok(m) = decode_member(&mut SpillCursor::new(&bad), &names) {
+            if let Ok(run) = Run::read(&mut SpillCursor::new(&bad), &names) {
                 ok += 1;
-                // Whatever decoded must iterate without panicking.
-                m.props.iter().for_each(drop);
+                // Whatever decoded must unpack and iterate without panicking.
+                let all = 0..run.len();
+                let members = TileRuns::new(vec![run]).unpack(all);
+                let members = members.unwrap_or_default();
+                members.iter().flat_map(|m| m.props.iter()).for_each(drop);
             }
         }
     }
@@ -5428,7 +5640,7 @@ fn row_read_twice_panics_in_debug() {
     )
     .unwrap();
     let published = PublishedNames::identity();
-    let mut attrs = AttrColumns::new(&schema, 1, &published, None)
+    let mut attrs = AttrColumns::new(&schema, 1, &published, None, 0)
         .extract(&batch)
         .unwrap();
     attrs.props(0);
@@ -5511,23 +5723,6 @@ fn covering_struct_is_recognised_by_shape_whatever_its_name() {
             "{name}: expected CoveringProperty (#401), got {err:?}"
         );
     }
-
-    // The declared covering name (from `geo` metadata) is honoured even
-    // for a struct that matches neither the default names nor the
-    // float-children rule.
-    let schema = Schema::new(vec![
-        Field::new("my_cover", bbox_of(DataType::Int32), true),
-        Field::new("geometry", DataType::Binary, false),
-    ]);
-    let declared = PublishedNames {
-        covering: Some("my_cover".to_string()),
-        ..PublishedNames::identity()
-    };
-    assert!(property_columns(&schema, 1, &declared).is_empty());
-    assert!(
-        !property_columns(&schema, 1, &PublishedNames::identity()).is_empty(),
-        "without the declaration an int-children struct under a custom name is a property"
-    );
 }
 
 /// selected nor advertised -- dropping it is honest, promising it is not.
@@ -5655,12 +5850,8 @@ fn temporal_properties_reach_a_decoded_tile() {
     let geoms = vec![Geometry::Point(Point::new(-120.0, 40.0))];
 
     let tmp = tempfile::NamedTempFile::new().unwrap();
-    let mut opts =
-        OverviewWriterOptions::new(Mode::Duplicating, vec![LevelSpec::new(gsd(2), Some(2))]);
-    opts.max_row_group_size = 10_000;
-    let mut writer = OverviewWriter::create(tmp.path(), &schema, opts).unwrap();
     let rb = RecordBatch::try_new(
-        schema.clone(),
+        schema,
         vec![
             Arc::new(Date32Array::from(vec![20710])),
             Arc::new(
@@ -5670,14 +5861,10 @@ fn temporal_properties_reach_a_decoded_tile() {
         ],
     )
     .unwrap();
-    assert_eq!(
-        writer.write_level(0, Some(1), std::iter::once(rb)).unwrap(),
-        LevelWriteOutcome::Written
-    );
-    writer.finish().unwrap();
+    write_levels(tmp.path(), Levels::every_other(1), [rb]);
 
-    let reader = OverviewReader::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 0, Crs::Epsg4326).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
+    let feats = read_level_features(&reader, 0).unwrap();
     let tiles = encode_level_tiles(&feats, 2, &ExportOptions::default()).unwrap();
     assert_eq!(tiles.len(), 1);
 
@@ -5789,18 +5976,11 @@ fn write_overture_fixture(path: &Path, n: usize, null_row: Option<usize>, binary
         Field::new(binary, DataType::Binary, false),
         geometry_field(),
     ]));
-    let specs = vec![
-        LevelSpec::new(gsd(2), Some(2)),
-        LevelSpec::new(gsd(4), Some(4)),
-    ];
-    let mut opts = OverviewWriterOptions::new(Mode::Duplicating, specs);
-    opts.max_row_group_size = 1;
-    let mut writer = OverviewWriter::create(path, &schema, opts).unwrap();
-    for level in 0..2 {
+    let level = || {
         let geoms: Vec<Geometry<f64>> = (0..n)
             .map(|i| Geometry::Point(Point::new(-120.0 + i as f64 * 0.01, 40.0)))
             .collect();
-        let rb = RecordBatch::try_new(
+        RecordBatch::try_new(
             schema.clone(),
             vec![
                 Arc::new(Int64Array::from((0..n as i64).collect::<Vec<_>>())),
@@ -5810,15 +5990,13 @@ fn write_overture_fixture(path: &Path, n: usize, null_row: Option<usize>, binary
                 Arc::new(build_geometry_array(&geoms).to_array_ref()),
             ],
         )
-        .unwrap();
-        assert_eq!(
-            writer
-                .write_level(level, Some(n), std::iter::once(rb))
-                .unwrap(),
-            LevelWriteOutcome::Written
-        );
-    }
-    writer.finish().unwrap();
+        .unwrap()
+    };
+    let file = Levels {
+        row_group_rows: 1,
+        ..Levels::every_other(2)
+    };
+    write_levels(path, file, [level(), level()]);
 }
 
 /// The archive's `vector_layers[].fields` (name -> type) over every layer.
@@ -5850,6 +6028,447 @@ fn archive_fields(path: &Path) -> HashMap<String, String> {
             })
         })
         .collect()
+}
+
+/// The columns of [`ReadProduct`]'s source, most of them named like the
+/// format's own.
+const RENAMED: [&str; 5] = ["extent", "id", "level", "levels", "levels_x"];
+
+/// `ov`, an overview of `in`, which `tiles` reads as ordinary data. It holds
+/// `level` as `level_`, `extent` as `extent_`, and so on.
+struct ReadProduct {
+    dir: tempfile::TempDir,
+    convert: crate::ConvertOptions,
+}
+
+impl ReadProduct {
+    fn new() -> Self {
+        Self::of(&RENAMED)
+    }
+
+    /// Of a source with the `columns`: strings for an `extent` or a `kind`.
+    fn of(columns: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ints: arrow_array::Int64Array = (0..40).map(Some).collect();
+        let kinds: StringArray = (0..40).map(|i| Some(format!("e{}", i % 3))).collect();
+        let (ints, kinds) = (Arc::new(ints), Arc::new(kinds));
+        let geoms: Vec<_> = (0..40)
+            .map(|i| Some(geo::Point::new(f64::from(i), 1.0).into()))
+            .collect();
+        let column = |name: &&str| {
+            let values: arrow_array::ArrayRef = match name.to_lowercase().as_str() {
+                "extent" | "kind" => kinds.clone(),
+                _ => ints.clone(),
+            };
+            (Field::new(*name, values.data_type().clone(), true), values)
+        };
+        super::super::testutil::write_input_columns(
+            &dir.path().join("in"),
+            &geoms,
+            true,
+            columns.iter().map(column).collect(),
+        );
+        let convert = crate::ConvertOptions {
+            levels: super::super::convert::LevelPlan::ZoomRange {
+                min_zoom: 0,
+                max_zoom: 4,
+            },
+            ..Default::default()
+        };
+        let product = Self { dir, convert };
+        let (from, to) = (product.path("in"), product.path("ov"));
+        super::super::convert::convert_to_overviews(from, to, &product.convert).unwrap();
+        product
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// `tiles` of `ov`, split `by` a layer column: the properties it wrote.
+    fn tiles_by(
+        &self,
+        options: crate::ConvertOptions,
+        export: ExportOptions,
+        by: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        self.run(super::super::tiles::TilesOptions {
+            convert: options,
+            export,
+            layer_name: by.is_none().then(|| "x".into()),
+            layer_column: by.map(str::to_owned),
+            ..Default::default()
+        })
+    }
+
+    fn run(&self, options: super::super::tiles::TilesOptions) -> Result<Vec<String>, String> {
+        let input = super::super::tiles::TilesInput::Path(self.path("ov"));
+        super::super::tiles::convert_to_pmtiles(&input, &self.path("tiles"), &options)
+            .map(|_| decoded_property_names(&self.path("tiles")))
+            .map_err(|e| e.to_string())
+    }
+
+    fn selection(&self, include: Option<&str>, exclude: Option<&str>) -> crate::ConvertOptions {
+        crate::ConvertOptions {
+            properties: crate::overview::properties::PropertySelection {
+                include: include.map(|name| vec![name.into()]),
+                exclude: exclude.map(str::to_owned).into_iter().collect(),
+                ..Default::default()
+            },
+            ..self.convert.clone()
+        }
+    }
+}
+
+/// A product read as ordinary data is its data: a column convert renamed goes
+/// back to its first name, and an option may use that name or the file's. A
+/// column of the format is no column of the data.
+#[test]
+fn a_product_as_input_publishes_the_first_names() {
+    use crate::ConvertOptions;
+
+    let product = ReadProduct::new();
+    let (convert, path) = (&product.convert, |name: &str| product.path(name));
+    let tiles_by = |options, export, by| product.tiles_by(options, export, by);
+    let selection = |include, exclude| product.selection(include, exclude);
+    let overview = |from: &str, to: &str| {
+        super::super::convert::convert_to_overviews(path(from), path(to), convert).unwrap()
+    };
+    let tiles = |options, export| tiles_by(options, export, None);
+    let all = [&RENAMED[..], &["name"]].concat();
+    assert_eq!(
+        tiles(convert.clone(), ExportOptions::default()).unwrap(),
+        all
+    );
+    overview("ov", "ov2");
+    export_pmtiles(path("ov2"), path("tiles"), &ExportOptions::default()).unwrap();
+    assert_eq!(decoded_property_names(&path("tiles")), all);
+    let by_level = || ExportOptions {
+        feature_id: Some("level".into()),
+        ..Default::default()
+    };
+    for (name, kind) in [("level", "extent"), ("level_", "extent_")] {
+        let reads = ConvertOptions {
+            sort_key: Some(name.into()),
+            filter: Some(format!("{} < 10", name.to_uppercase())),
+            ..selection(Some(name), None)
+        };
+        assert_eq!(tiles(reads, ExportOptions::default()).unwrap(), ["level"]);
+        let without = tiles(selection(None, Some(name)), ExportOptions::default()).unwrap();
+        assert_eq!(without, ["extent", "id", "levels", "levels_x", "name"]);
+        let filtered = ConvertOptions {
+            filter: Some(format!("{name} < 10")),
+            auto_max_zoom: true,
+            ..convert.clone()
+        };
+        assert_eq!(tiles(filtered, ExportOptions::default()).unwrap(), all);
+        let counted = ConvertOptions {
+            cluster: true,
+            cluster_categories: Some(kind.into()),
+            accumulate: vec![crate::AccumulateSpec {
+                column: name.into(),
+                op: crate::AccumulateOp::Sum,
+            }],
+            ..convert.clone()
+        };
+        for ordered in ["extent:e1", "extent_:e1"] {
+            let by_count = ExportOptions {
+                feature_order: FeatureOrder::Column {
+                    name: ordered.into(),
+                    descending: false,
+                },
+                ..Default::default()
+            };
+            let mut selected = counted.clone();
+            selected.properties.include = Some(vec![name.into(), kind.into()]);
+            for counted in [&counted, &selected] {
+                let counts = tiles(counted.clone(), by_count.clone()).unwrap();
+                assert!(counts.contains(&"extent:e1".to_string()), "{counts:?}");
+            }
+        }
+        // The layer's own column is not published, and the id is no property.
+        let layers = tiles_by(
+            selection(Some(name), None),
+            ExportOptions::default(),
+            Some(kind),
+        );
+        assert_eq!(layers.unwrap(), ["level"]);
+    }
+    let export = ExportOptions {
+        feature_order: FeatureOrder::Column {
+            name: "level".into(),
+            descending: false,
+        },
+        string_properties: vec!["level".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        tiles(selection(Some("level"), None), export).unwrap(),
+        ["level"]
+    );
+    assert_eq!(
+        tiles(selection(Some("level"), None), by_level()).unwrap(),
+        [""; 0]
+    );
+    let layers = tiles_by(selection(Some("level"), None), by_level(), Some("extent"));
+    assert_eq!(layers.unwrap(), [""; 0]);
+    let error = tiles_by(convert.clone(), by_level(), Some("LEVEL")).unwrap_err();
+    assert!(error.contains("--feature-id"), "{error}");
+}
+
+/// Every option that names a column takes a read product's under either name,
+/// also when two options name one column differently. The format's own columns
+/// it takes under none.
+#[test]
+fn options_name_a_read_products_columns_either_way() {
+    use crate::ConvertOptions;
+
+    let product = ReadProduct::new();
+    let (convert, path) = (&product.convert, |name: &str| product.path(name));
+    let tiles_by = |options, export, by| product.tiles_by(options, export, by);
+    let tiles = |options, export| product.tiles_by(options, export, None);
+    let selection = |include, exclude| product.selection(include, exclude);
+    // The file's names work in the export's options too.
+    let by_file = ExportOptions {
+        feature_id: Some("level_".into()),
+        feature_order: FeatureOrder::Column {
+            name: "levels_".into(),
+            descending: false,
+        },
+        ..Default::default()
+    };
+    let mut reads = selection(Some("level_"), None);
+    let include = reads.properties.include.as_mut().unwrap();
+    include.push("levels_".into());
+    assert_eq!(tiles(reads, by_file).unwrap(), ["levels"]);
+    // Mixed with the first names, for a column that is kept, and only then.
+    for (kept, id) in [("level_", "level"), ("level", "level_")] {
+        let by_id = |id: &str| ExportOptions {
+            feature_id: Some(id.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            tiles(selection(Some(kept), None), by_id(id)).unwrap(),
+            [""; 0]
+        );
+        let error = tiles(selection(None, Some(kept)), by_id(id)).unwrap_err();
+        assert!(error.contains("excluded but --feature-id"), "{error}");
+        let error = tiles(selection(Some(kept), None), by_id("levels_")).unwrap_err();
+        assert!(error.contains("excluded but --feature-id"), "{error}");
+        let source = crate::input::InputSource::Local(path("in"));
+        let source = crate::input_set::ConvertSource::single(source);
+        let options = super::super::tiles::TilesOptions {
+            convert: selection(Some(kept), None),
+            export: by_id(id),
+            ..Default::default()
+        };
+        let error = super::super::tiles::with_first_names(&source, &options).unwrap_err();
+        assert!(
+            error.to_string().contains("excluded but --feature-id"),
+            "{error}"
+        );
+    }
+    let sorted = ConvertOptions {
+        sort_key: Some("level".into()),
+        ..convert.clone()
+    };
+    let error = tiles_by(sorted, ExportOptions::default(), Some("level_")).unwrap_err();
+    assert!(error.contains("--sort-key cannot use it"), "{error}");
+    // A cell zoom names its sums as the feature zooms name the column, and a
+    // column summed under both its names is two of one.
+    let cells = |columns: &[&str]| {
+        let sum = |column: &&str| crate::AccumulateSpec {
+            column: column.to_string(),
+            op: crate::AccumulateOp::Sum,
+        };
+        let options = super::super::tiles::TilesOptions {
+            convert: ConvertOptions {
+                accumulate: columns.iter().map(sum).collect(),
+                levels: super::super::convert::LevelPlan::ZoomRange {
+                    min_zoom: 2,
+                    max_zoom: 4,
+                },
+                ..convert.clone()
+            },
+            cell_bands: vec![super::super::cells::CellBand::new(
+                0,
+                1,
+                super::super::cells::CellSystem::Grid,
+            )],
+            layer_name: Some("x".into()),
+            ..Default::default()
+        };
+        product.run(options)
+    };
+    let names = cells(&["level_"]).unwrap();
+    assert!(names.contains(&"level".into()), "{names:?}");
+    assert!(!names.contains(&"level_".into()), "{names:?}");
+    let error = cells(&["level_", "level"]).unwrap_err();
+    assert!(error.contains("would name two columns"), "{error}");
+    // The format's own columns filter nothing, whoever binds the filter.
+    let own = ConvertOptions {
+        filter: Some("input_row > 3".into()),
+        ..convert.clone()
+    };
+    for by in [None, Some("extent")] {
+        let error = tiles_by(own.clone(), ExportOptions::default(), by).unwrap_err();
+        assert!(error.contains("input_row"), "{by:?}: {error}");
+    }
+    let error = tiles(selection(Some("input_row"), None), ExportOptions::default()).unwrap_err();
+    assert!(
+        error.contains(r#""input_row" is not a column of the input"#),
+        "{error}"
+    );
+}
+
+/// An option finds a column of an overview by the spellings that find it on
+/// the source, with the same tiles and warnings, or on neither.
+#[test]
+fn an_option_ignores_case_on_an_overview_as_on_its_source() {
+    use super::super::{cells, ladder, tiles::TilesOptions};
+    use crate::{AccumulateOp, AccumulateSpec};
+
+    type Set = fn(&mut TilesOptions, &str, &str);
+    let options: [(&str, bool, Set); 16] = [
+        ("include", false, |o, n, _| {
+            o.convert.properties.include = Some(vec![n.into()]);
+        }),
+        ("exclude", true, |o, n, _| {
+            o.convert.properties.exclude = vec![n.into()];
+        }),
+        ("sort key", false, |o, n, _| {
+            o.convert.sort_key = Some(n.into());
+        }),
+        ("sort key, excluded", false, |o, n, _| {
+            o.convert.sort_key = Some(n.into());
+            o.convert.properties.exclude = vec![n.into()];
+        }),
+        ("class rank", false, |o, _, k| {
+            let ranks = vec![("e1".into(), 1.0)];
+            o.convert.class_ranking = crate::ClassRanking::new(k, ranks, None).ok();
+        }),
+        ("entry zoom", false, |o, n, _| {
+            o.convert.entry_zoom = Some(ladder::EntryZoomSpec {
+                column: n.into(),
+                kind: ladder::EntryZoomKind::DenseRank { step: 1 },
+            });
+        }),
+        ("entry zoom, no rung", false, |o, n, _| {
+            o.convert.entry_zoom = Some(ladder::EntryZoomSpec {
+                column: n.into(),
+                kind: ladder::EntryZoomKind::Explicit(vec![(-1.0, 0)]),
+            });
+        }),
+        ("filter", true, |o, n, _| {
+            o.convert.filter = Some(format!("{n} > 5"));
+        }),
+        ("filter, excluded", true, |o, n, _| {
+            o.convert.filter = Some(format!("{n} > 5"));
+            o.convert.properties.exclude = vec![n.into()];
+        }),
+        ("accumulate", false, |o, n, _| {
+            o.convert.cluster = true;
+            o.convert.accumulate = vec![AccumulateSpec::new(n, AccumulateOp::Sum)];
+        }),
+        ("accumulate, cells", false, |o, n, _| {
+            o.convert.accumulate = vec![AccumulateSpec::new(n, AccumulateOp::Sum)];
+            o.cell_bands = vec![cells::CellBand::new(0, 1, cells::CellSystem::Grid)];
+            o.convert.levels = super::super::convert::LevelPlan::ZoomRange {
+                min_zoom: 2,
+                max_zoom: 2,
+            };
+        }),
+        ("cluster categories", false, |o, _, k| {
+            o.convert.cluster = true;
+            o.convert.cluster_categories = Some(k.into());
+        }),
+        ("feature order", false, |o, n, _| {
+            o.export.feature_order = FeatureOrder::Column {
+                name: n.into(),
+                descending: false,
+            };
+        }),
+        ("feature id", false, |o, n, _| {
+            o.export.feature_id = Some(n.into());
+        }),
+        ("string property", false, |o, n, _| {
+            o.export.string_properties = vec![n.into()];
+        }),
+        ("layer column", true, |o, _, k| {
+            (o.layer_name, o.layer_column) = (None, Some(k.into()));
+        }),
+    ];
+    let one: &[&str] = &["level", "Extent", "rank", "kind"];
+    let twins: &[&str] = &["LEVEL", "level", "extent", "Extent", "rank", "kind"];
+    let mut differ = Vec::new();
+    for columns in [one, twins] {
+        let mut product = ReadProduct::of(columns);
+        product.convert.levels = super::super::convert::LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 2,
+        };
+        let run = |input: &str, set: Set, (name, kind): (&str, &str), keep: Option<&[&str]>| {
+            let mut options = TilesOptions {
+                convert: product.convert.clone(),
+                layer_name: Some("x".into()),
+                ..Default::default()
+            };
+            options.convert.properties.include =
+                keep.map(|k| k.iter().map(ToString::to_string).collect());
+            set(&mut options, name, kind);
+            let (input, to) = (product.path(input), product.path("tiles"));
+            let input = super::super::tiles::TilesInput::Path(input);
+            let report = super::super::tiles::convert_to_pmtiles(&input, &to, &options)
+                .map_err(|e| e.to_string())?;
+            let warnings = match report {
+                super::super::tiles::TilesOutcome::Converted(r) => r.convert.diagnostics,
+                _ => Vec::new(),
+            };
+            let warnings: Vec<_> = warnings
+                .iter()
+                .map(ToString::to_string)
+                // Of the source's own columns, not of an option.
+                .filter(|w| !w.contains("collides"))
+                .collect();
+            Ok((decoded_property_names(&to), warnings))
+        };
+        for (option, any_case, set) in options {
+            // The last keeps one of the twins, where the option means neither.
+            for (names, keep) in [
+                (("level", "Extent"), None),
+                (("LEVEL", "extent"), None),
+                (("Level", "EXTENT"), None),
+                (("rank", "kind"), None),
+                (("RANK", "KIND"), None),
+                // Each of the other's type.
+                (("Extent", "level"), None),
+                (("Level", "EXTENT"), Some(one)),
+            ] {
+                let run = |input| run(input, set, names, keep);
+                let (source, overview) = (run("in"), run("ov"));
+                if source != overview {
+                    differ.push(format!(
+                        "{option} {names:?} {keep:?}: {source:?}, {overview:?}"
+                    ));
+                }
+                if (option, columns, keep) == ("sort key", twins, Some(one)) {
+                    let error: &String = source.as_ref().unwrap_err();
+                    assert!(error.contains(r#"["LEVEL", "level"]"#), "{error}");
+                }
+                if let (("Extent" | "level", _), Err(error)) = (names, &source) {
+                    let own = ["\"Extent\"", "\"level\""];
+                    assert!(own.iter().any(|n| error.contains(n)), "{option}: {error}");
+                }
+                if names.0 == "RANK" {
+                    assert_eq!(source.is_ok(), any_case, "{option}");
+                    let warned =
+                        source.is_ok_and(|(_, w)| w.iter().any(|w| w.contains("nothing to drop")));
+                    assert_eq!(warned, option.contains("exclude") && any_case, "{option}");
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
 }
 
 /// The decoded parquet's property column names (everything `decode`
@@ -5917,8 +6536,8 @@ fn overture_shaped_nested_columns_export_as_json_strings() {
     assert_eq!(names, vec!["id", "names", "sources"]);
 
     // The tile values themselves: one JSON string per non-null row.
-    let reader = OverviewReader::open(tin.path()).unwrap();
-    let feats = read_level_features(&reader, 0, Crs::Epsg4326).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
+    let feats = read_level_features(&reader, 0).unwrap();
     let tiles = encode_level_tiles(&feats, 2, &ExportOptions::default()).unwrap();
     let strings: Vec<String> = tiles
         .iter()
@@ -6074,7 +6693,12 @@ fn property_selection_covers_json_encoded_columns() {
     // convert side: never "an unencodable struct" (structs ARE
     // encodable, and that message would lie), and never "unknown",
     // which sends the caller hunting for a typo in a column the file
-    // plainly has.
+    // plainly has. Only a kept overview stores one.
+    let point = Some(Geometry::Point(Point::new(1.0, 2.0)));
+    crate::overview::testutil::write_input(tin.path(), &[point], true, None);
+    let kept = tempfile::NamedTempFile::new().unwrap();
+    let convert = crate::overview::convert::ConvertOptions::default();
+    crate::overview::convert::convert_to_overviews(tin.path(), kept.path(), &convert).unwrap();
     let opts = ExportOptions {
         properties: PropertySelection {
             include: Some(vec!["bbox".to_string()]),
@@ -6083,7 +6707,7 @@ fn property_selection_covers_json_encoded_columns() {
         ..ExportOptions::default()
     };
     let tout = tempfile::NamedTempFile::new().unwrap();
-    let err = export_pmtiles(tin.path(), tout.path(), &opts).unwrap_err();
+    let err = export_pmtiles(kept.path(), tout.path(), &opts).unwrap_err();
     assert!(
         matches!(&err, ExportError::CoveringProperty { name } if name == "bbox"),
         "the covering must be named as the covering, got {err:?}"
@@ -6369,8 +6993,8 @@ fn export_feature_counts_and_level_absent_from_props() {
         ],
     );
 
-    let reader = OverviewReader::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 0, Crs::Epsg4326).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
+    let feats = read_level_features(&reader, 0).unwrap();
     assert_eq!(feats.len(), 2);
 
     // Level 0 -> zoom 2. Two far-apart points => two distinct tiles.
@@ -6414,8 +7038,8 @@ fn clipped_features_within_tile_plus_buffer() {
         tmp.path(),
         &[(vec![0], vec![line.clone()]), (vec![0], vec![line.clone()])],
     );
-    let reader = OverviewReader::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 1, Crs::Epsg4326).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
+    let feats = read_level_features(&reader, 1).unwrap();
 
     let opts = ExportOptions::default();
     // Level 1 -> zoom 4.
@@ -6471,18 +7095,17 @@ fn bbox_contained_feature_bypasses_clip_with_identical_output() {
         key: tile_key(tiles[0].x, tiles[0].y, 4),
         seq: 0,
         rank: point_rank(0),
-        geom: poly.clone().into(),
+        geom: placed(&poly),
         props: SharedProps::new(vec![]),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let expected = build_mvt(
         &test_gzip_cache(),
         &[&member],
-        &tc.bounds(),
+        &tile_box(tc),
         &opts,
-        &[],
         &crate::diagnostics::Diagnostics::default(),
     )
     .data
@@ -6649,13 +7272,16 @@ fn merging_valves_keep_a_coverage_whole() {
         let valve = SizeValve::Merge;
         let ((bytes, area, vertices, features), tally) = run(valve);
         assert!(bytes <= limit, "{valve:?}: {bytes} > {limit}");
+        // A reduced grid is written on one twice as fine, and rounds more.
+        let scale = tally.reduced_extent.map_or(1.0, |e| 2048.0 / f64::from(e));
+        let area = area * scale * scale;
         assert!(
-            (area - full_area).abs() <= 1e-6 * full_area,
+            (area - full_area).abs() <= 0.01 * full_area,
             "{valve:?}: drew {area} of {full_area}"
         );
         assert_eq!(tally.dropped, 0, "{valve:?} must not fall back to dropping");
         assert_eq!(tally.merged + features, full_features, "{valve:?}");
-        assert!(tally.passes > 1 && tally.mingap > 0, "{valve:?}: {tally:?}");
+        assert!(tally.passes > 1, "{valve:?}: {tally:?}");
         assert!(
             vertices < full_vertices / 2,
             "{valve:?}: shared edges should dissolve ({vertices} vs {full_vertices})"
@@ -6664,24 +7290,6 @@ fn merging_valves_keep_a_coverage_whole() {
         // the threshold step by step and never jumps to merging all of
         // it into one feature (#758).
         assert!(features > 1, "{valve:?}: merged everything: {tally:?}");
-    }
-}
-
-/// #758: a pass that did not shrink the tile, or shrank it too slowly
-/// to fit within [`MAX_PROJECTED_PASSES`] more, is a stall; a steady
-/// shrink is not.
-#[test]
-fn stalled_tells_a_slow_shrink_from_a_steady_one() {
-    for (prev, fit, want) in [
-        (0.5, 0.5, true),   // no shrink
-        (0.5, 0.45, true),  // grew
-        (0.5, 0.52, true),  // ~17 more passes at this rate
-        (0.9, 0.91, true),  // ~9 more
-        (0.5, 0.7, false),  // ~1 more
-        (0.9, 0.98, false), // well under 1 more
-        (0.3, 0.6, false),  // ~0.7 more
-    ] {
-        assert_eq!(stalled(prev, fit), want, "{prev} -> {fit}");
     }
 }
 
@@ -6708,19 +7316,23 @@ fn merge_fallback_reduces_extent_before_dropping_merged_features() {
         10,
         &ExportOptions {
             tile_size_limit: None,
-            compressed_tile_size_limit: Some(gzip_size / 4),
+            // Not a quarter: each grid rounds what the last one drew, so these
+            // equal rings end up a little different, and compress less (#922).
+            compressed_tile_size_limit: Some(gzip_size / 3),
             ..Default::default()
         },
     )
     .unwrap();
-    let extent = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
+    let written = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
+    // The grid it is drawn on: half the grid is written on the full one.
+    let extent = tiles[0].valve.reduced_extent.unwrap();
     let (_, area, _, _) = tile_area_stats(&tiles[0]);
     let (_, full_area, _, _) = tile_area_stats(&full[0]);
     assert!((MIN_VALVE_EXTENT..4096).contains(&extent));
-    assert_eq!(tiles[0].valve.reduced_extent, Some(extent));
+    assert!(written == extent || written == 2 * extent);
     assert_eq!(tiles[0].valve.dropped, 0);
     assert_eq!(tiles[0].valve.over_limit, 0);
-    let normalized = area * (4096.0 / f64::from(extent)).powi(2);
+    let normalized = area * (4096.0 / f64::from(written)).powi(2);
     // The fine-grid radius is about 35 units. Moving its boundary by
     // half a coarse diagonal bounds the area error by perimeter * d.
     let d = std::f64::consts::FRAC_1_SQRT_2 * (4096.0 / f64::from(extent) + 1.0);
@@ -6754,8 +7366,7 @@ fn disjoint_rings(n: i64, sides: u32) -> Vec<Feature> {
 
 /// A shared dictionary dominates the tile. Proportional cuts alone
 /// approach the cap too slowly to finish within eight encodes.
-/// #873: a drop-valve tile just over its cap used to shed a sliver per
-/// pass and end over the cap after 8 passes; the 0.8 margin finishes it.
+/// #873: the 0.8 margin finishes a drop-valve tile just over its cap.
 #[test]
 fn drop_to_fit_margin_finishes_a_stalling_tile() {
     let mut feats = disjoint_rings(400, 4);
@@ -6794,15 +7405,18 @@ fn merge_valve_single_drop_margin_finishes_a_stalling_tile() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: f.geom.into(),
+            geom: placed(&f.geom),
             props: SharedProps::new(if i < 2 {
                 vec![]
             } else {
                 vec![("shared".into(), PropertyValue::String("x".repeat(20_000)))]
             }),
             id: None,
-            gap: if i == 1 { 1 } else { GAP_NONE },
-            band: 0,
+            bbox: match i {
+                0 | 1 => GapBox::of(&placed(&f.geom)),
+                _ => GapBox::NONE,
+            },
+            layer: 0,
         })
         .collect();
     let opts = ExportOptions {
@@ -6814,10 +7428,8 @@ fn merge_valve_single_drop_margin_finishes_a_stalling_tile() {
     let mvt = encode_tile(
         &test_gzip_cache(),
         &members,
-        &TileCoord::new(512, 511, 10).bounds(),
+        &tile_box(TileCoord::new(512, 511, 10)),
         &opts,
-        &[],
-        &mut FillTally::default(),
         &crate::diagnostics::Diagnostics::default(),
     );
     let v = mvt.valve;
@@ -6910,16 +7522,17 @@ fn valve_scope_tile_predicts_nothing_and_zoom_refuses_a_shard() {
 fn merge_valve_starts_from_the_tiles_floor() {
     let members: Vec<_> = disjoint_rings(400, 4)
         .into_iter()
+        .zip(GapBox::stepping(0..))
         .enumerate()
-        .map(|(i, f)| Member {
+        .map(|(i, (f, bbox))| Member {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: f.geom.into(),
+            geom: placed(&f.geom),
             props: SharedProps::new(vec![]),
             id: None,
-            gap: if i == 0 { GAP_NONE } else { i as u64 },
-            band: 0,
+            bbox,
+            layer: 0,
         })
         .collect();
     let opts = ExportOptions {
@@ -6928,7 +7541,7 @@ fn merge_valve_starts_from_the_tiles_floor() {
     };
     let floors = valve_predict::ValveFloors {
         merge: valve_predict::Floors {
-            tiles: HashMap::from([((10, 512, 511), 101)]),
+            tiles: HashMap::from([((10, 512, 511), 400 * 400 + 1)]),
             ..Default::default()
         },
         ..Default::default()
@@ -6936,13 +7549,11 @@ fn merge_valve_starts_from_the_tiles_floor() {
     let encode = |floors| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
-            &TileCoord::new(512, 511, 10).bounds(),
+            &mut members.clone(),
+            &tile_box(TileCoord::new(512, 511, 10)),
             &TileEncoding::single(&opts)
                 .with_floors(floors)
                 .for_tile(10, 512, 511),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -6956,15 +7567,255 @@ fn merge_valve_starts_from_the_tiles_floor() {
     assert!(!alone.oversized);
     let floored = encode(Some(&floors));
     let v = floored.valve;
-    // Gaps 1..=100 sit under the floor of 101.
-    assert_eq!((v.merged, v.passes), (100, 1), "{v:?}");
+    // The gaps of steps 1..=100 sit under the floor. As many merge with their
+    // partners, and those at the same gap as the last.
+    assert!((100..=105).contains(&v.merged), "{v:?}");
+    assert_eq!(v.passes, 1, "{v:?}");
     assert_eq!(v.over_limit, 0, "{v:?}");
     // A neighbour's floor merged a tile that fits on its own: not an
-    // oversized tile. Its own predicted need would make it one.
+    // oversized tile.
     assert!(!floored.oversized, "{v:?}");
+    // Predicted over its limit on its own, it is refilled: here with all.
     let mut own = floors.clone();
     own.merge.own.insert((10, 512, 511));
-    assert!(encode(Some(&own)).oversized);
+    let own = encode(Some(&own));
+    assert_eq!((own.valve.merged, own.oversized), (0, false));
+}
+
+/// A tile of 400 polygons that `--valve-scope smooth` joins as far as it can,
+/// `own` as it is predicted over `limit`.
+fn floored(sides: u32, limit: usize, own: bool) -> TileMvt {
+    floored_of(&disjoint_rings(400, sides), limit, (u64::MAX - 1, own))
+}
+
+fn floored_of(feats: &[Feature], limit: usize, floor: (u64, bool)) -> TileMvt {
+    let mut members: Vec<_> = (0..)
+        .zip(feats)
+        .map(|(i, f)| Member {
+            key: tile_key(512, 511, 10),
+            seq: i,
+            rank: point_rank(i),
+            geom: placed(&f.geom),
+            props: SharedProps::new(vec![(Arc::from("n"), PropertyValue::UInt(i * i))]),
+            id: None,
+            bbox: GapBox::of(&placed(&f.geom)),
+            layer: 0,
+        })
+        .collect();
+    let opts = ExportOptions {
+        tile_size_limit: Some(limit),
+        compressed_tile_size_limit: None,
+        ..Default::default()
+    };
+    let mut encoding = TileEncoding::single(&opts);
+    (encoding.floor.merge, encoding.floor.own) = floor;
+    encode_tile_layers(
+        &test_gzip_cache(),
+        &mut members,
+        &tile_box(TileCoord::new(512, 511, 10)),
+        &encoding,
+        &crate::diagnostics::Diagnostics::default(),
+    )
+}
+
+/// #939: a tile over its limit fills it, wherever its floor and the first
+/// guess put it. One beside it stays where its floor put it.
+#[test]
+fn a_tile_joined_too_far_is_joined_less() {
+    let encode = |limit, own| floored(4, limit, own);
+    let whole = encode(1_000_000, true);
+    assert_eq!((whole.valve.merged, whole.oversized), (0, false));
+    let limit = whole.data.len() * 9 / 10;
+    let filled = encode(limit, true);
+    assert!(filled.data.len() <= limit && filled.valve.merged > 0);
+    assert!(filled.data.len() * 100 > limit * 85, "{:?}", filled.valve);
+    let beside = encode(limit, false);
+    assert_eq!(beside.valve.passes, 1);
+    assert!(beside.valve.merged > filled.valve.merged);
+}
+
+/// #939: points join nothing, so they do not count as features that lines or
+/// polygons beside them could go into.
+#[test]
+fn points_do_not_make_others_join_further() {
+    let mut feats = disjoint_rings(400, 4);
+    // Predicted over its limit, and fits once joined as far as that asks.
+    let merged = |feats: &[Feature], share: usize| {
+        let whole = floored_of(feats, 0, (0, false)).data.len();
+        let v = floored_of(feats, whole * share / 100, (1, true)).valve;
+        assert_eq!(v.passes, 1, "{v:?}");
+        v.merged
+    };
+    let alone = merged(&feats, 70);
+    assert!(alone > 100 && alone < 300, "{alone}");
+    for f in disjoint_rings(400, 4) {
+        let at = geo::Centroid::centroid(&f.geom).unwrap();
+        feats.push(Feature {
+            geom: at.into(),
+            ..f
+        });
+    }
+    assert_eq!(merged(&feats, 85), alone);
+}
+
+/// #939: a coarser grid saves much of a coast and little of a parcel.
+#[test]
+fn only_fine_outlines_go_to_a_coarser_grid_at_once() {
+    for (sides, extent, passes) in [(200, Some(2048), 1), (8, None, 2)] {
+        let limit = floored(sides, 10_000_000, true).data.len();
+        let tile = floored(sides, limit * 9 / 10, true);
+        let v = &tile.valve;
+        assert_eq!((v.reduced_extent, v.passes), (extent, passes), "{v:?}");
+    }
+}
+
+/// #939: what draws nothing is not lost to the limit.
+#[test]
+fn a_tile_of_nothing_loses_nothing_to_its_limit() {
+    use geo::Scale;
+    for (n, share, floor) in [(4, 61, 1), (2, 1, 0), (400, 50, 0)] {
+        let mut feats = disjoint_rings(n, 4);
+        for f in &mut feats {
+            f.geom.scale_mut(1e-9);
+        }
+        let size = floored_of(&feats, 0, (floor, false)).data.len();
+        let tile = floored_of(&feats, (size * share / 100).max(1), (floor, false));
+        let v = &tile.valve;
+        assert_eq!(v.lost(), (0, 0), "{n} {v:?}");
+    }
+}
+
+/// #939: a tile whose outlines alone are over its limit goes to a coarser
+/// grid before hardly any feature is left.
+#[test]
+fn a_tile_goes_to_a_coarser_grid_before_it_is_one_feature() {
+    let feats = disjoint_rings(2_000, 12);
+    let whole = floored_of(&feats, 0, (0, false)).data.len();
+    for share in [75, 70, 65] {
+        let limit = whole * share / 100;
+        let tile = floored_of(&feats, limit, (0, false));
+        assert_eq!(tile.valve.over_limit, 0, "{share} {:?}", tile.valve);
+        assert!(
+            tile.features >= limit / 400,
+            "{share} {} {:?}",
+            tile.features,
+            tile.valve
+        );
+    }
+}
+
+/// #939: what a coarser grid shows nothing of is lost to the limit too.
+#[test]
+fn what_a_coarser_grid_loses_is_counted() {
+    use geo::Scale;
+    let mut feats = disjoint_rings(400, 200);
+    for f in feats.iter_mut().step_by(3) {
+        f.geom.scale_mut(0.02);
+    }
+    let mut coarser = 0;
+    feats[1].geom.scale_mut(1e-9);
+    let fits = floored_of(&feats, 10_000_000, (0, false));
+    assert_eq!((fits.quantized, fits.valve.lost()), (1, (0, 0)));
+    let whole = fits;
+    for share in [50, 30, 20, 10, 5] {
+        let tile = floored_of(&feats, whole.data.len() * share / 100, (0, false));
+        let (joined, left_out) = tile.valve.lost();
+        assert_eq!(whole.features - tile.features, joined + left_out, "{share}");
+        coarser += usize::from(tile.quantized > whole.quantized);
+    }
+    assert!(coarser > 0);
+}
+
+/// #939: what the drop valve drops first may be most of the tile. It then
+/// takes back as much as there is room for.
+#[test]
+fn a_tile_that_dropped_too_much_takes_some_back() {
+    let mut feats = disjoint_rings(400, 4);
+    for (i, f) in feats.iter_mut().enumerate().filter(|(i, _)| i % 2 == 0) {
+        use geo::Scale;
+        f.geom.scale_mut(0.1);
+        f.props = vec![("text".into(), PropertyValue::String(format!("{i:0200}")))];
+    }
+    let encode = |limit| {
+        let opts = ExportOptions {
+            size_valve: SizeValve::Drop,
+            tile_size_limit: limit,
+            compressed_tile_size_limit: None,
+            ..Default::default()
+        };
+        encode_level_tiles(&feats, 10, &opts).unwrap().remove(0)
+    };
+    let limit = encode(None).data.len() / 2;
+    let tile = encode(Some(limit));
+    let size = tile.data.len();
+    assert!(size <= limit && size * 100 > limit * 90, "{size} {limit}");
+}
+
+/// #939: what the tile's grid shows nothing of is not lost to the valve.
+#[test]
+fn the_valve_loses_only_what_would_draw() {
+    let mut feats = disjoint_rings(400, 4);
+    feats.extend((0..50).map(|i| {
+        let at = 0.1 + f64::from(i) * 0.001;
+        let line = LineString::from(vec![(at, 0.2), (at, 0.2 + 1e-12), (at, 0.2)]);
+        Feature {
+            geom: Geometry::Polygon(geo::Polygon::new(line, vec![])),
+            props: vec![("n".to_string(), PropertyValue::Int(0))],
+        }
+    }));
+    for size_valve in [SizeValve::Merge, SizeValve::Drop] {
+        let encode = |limit| {
+            let opts = ExportOptions {
+                size_valve,
+                tile_size_limit: limit,
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            };
+            encode_level_tiles(&feats, 10, &opts).unwrap().remove(0)
+        };
+        let whole = encode(None);
+        assert_eq!(whole.feature_count, 400);
+        let tile = encode(Some(whole.data.len() * 2 / 3));
+        let (merged, left_out) = tile.valve.lost();
+        assert!(merged + left_out > 50);
+        assert_eq!(
+            tile.feature_count + merged + left_out,
+            400,
+            "{:?}",
+            tile.valve
+        );
+    }
+}
+
+/// #939: a joined feature draws where the member that shows most did.
+#[test]
+fn a_joined_feature_draws_in_the_place_of_its_largest_member() {
+    let square = |x: f64, y: f64, side: f64, kind: &str| Feature {
+        geom: geo::Rect::new((x, y), (x + side, y + side))
+            .to_polygon()
+            .into(),
+        props: vec![("kind".to_owned(), PropertyValue::String(kind.repeat(20)))],
+    };
+    let towns = (0..40).map(|i| square(0.01 + f64::from(i) * 0.005, 0.05, 0.002, "town"));
+    let feats: Vec<_> = [square(0.01, 0.01, 0.002, "land")]
+        .into_iter()
+        .chain(towns)
+        .chain([square(0.01, 0.1, 0.1, "land")])
+        .collect();
+    let encode = |limit| {
+        let opts = ExportOptions {
+            tile_size_limit: limit,
+            compressed_tile_size_limit: None,
+            ..Default::default()
+        };
+        encode_level_tiles(&feats, 10, &opts).unwrap().remove(0)
+    };
+    let tile = encode(Some(encode(None).data.len() * 2 / 3));
+    let layer = &decode_tile(&tile.data).layers[0];
+    let last = layer.features.last().unwrap();
+    let kind = &layer.values[last.tags[1] as usize].string_value;
+    assert_eq!(kind.as_deref(), Some("land".repeat(20).as_str()));
+    assert!(last.geometry.len() > 11, "{:?}", tile.valve);
 }
 
 /// #768: a merge floor short of what a binding cap needs is only where
@@ -6974,21 +7825,22 @@ fn merge_valve_starts_from_the_tiles_floor() {
 fn a_merge_floor_under_a_binding_cap_still_fits() {
     let members: Vec<_> = disjoint_rings(400, 4)
         .into_iter()
+        .zip(GapBox::stepping(0..))
         .enumerate()
-        .map(|(i, f)| Member {
+        .map(|(i, (f, bbox))| Member {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: f.geom.into(),
+            geom: placed(&f.geom),
             props: SharedProps::new(vec![]),
             id: None,
-            gap: if i == 0 { GAP_NONE } else { i as u64 },
-            band: 0,
+            bbox,
+            layer: 0,
         })
         .collect();
     let floors = valve_predict::ValveFloors {
         merge: valve_predict::Floors {
-            tiles: HashMap::from([((10, 512, 511), 101)]),
+            tiles: HashMap::from([((10, 512, 511), 400 * 400 + 1)]),
             ..Default::default()
         },
         ..Default::default()
@@ -6996,13 +7848,11 @@ fn a_merge_floor_under_a_binding_cap_still_fits() {
     let encode = |opts: &ExportOptions, floors| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
-            &TileCoord::new(512, 511, 10).bounds(),
+            &mut members.clone(),
+            &tile_box(TileCoord::new(512, 511, 10)),
             &TileEncoding::single(opts)
                 .with_floors(floors)
                 .for_tile(10, 512, 511),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -7044,7 +7894,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
             let (cell, partner) = (i / 2, i % 2);
             let x = 10.2 + f64::from(cell % 112) * 0.0012 + f64::from(partner) * 1e-5;
             let y = 10.0 + f64::from(cell / 112) * 0.001;
-            Some(TileBounds::new(x, y, x, y))
+            Some(boxed(x, y, x, y))
         })
         .collect();
     // West, in (539, 483): 2,000 points that fit on their own.
@@ -7054,16 +7904,16 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
                 9.6 + f64::from(i % 50) * 0.004,
                 10.0 + f64::from(i / 50) * 0.002,
             );
-            Some(TileBounds::new(x, y, x, y))
+            Some(boxed(x, y, x, y))
         })
         .collect();
     let dense = valve_predict::dense_points(70_000);
-    let members = |rows: &[Option<TileBounds>], band: u16| -> Vec<Member> {
+    let members = |rows: &[Option<TileBounds>]| -> Vec<Member> {
         rows.iter()
             .enumerate()
             .map(|(i, r)| Member {
-                band,
-                ..point_member(r.unwrap().lng_min, r.unwrap().lat_min, i as u64)
+                geom: Geometry::Point(Point::new(r.unwrap().lng_min, r.unwrap().lat_min)),
+                ..point_member(0.0, 0.0, i as u64)
             })
             .collect()
     };
@@ -7072,13 +7922,11 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
         |members: &[Member], opts: &ExportOptions, floors, (z, x, y): valve_predict::Key| {
             encode_tile_layers(
                 &test_gzip_cache(),
-                members,
-                &TileCoord::new(x, y, z).bounds(),
+                &mut members.to_vec(),
+                &tile_box(TileCoord::new(x, y, z)),
                 &TileEncoding::single(opts)
                     .with_floors(floors)
                     .for_tile(z, x, y),
-                &[],
-                &mut FillTally::default(),
                 &crate::diagnostics::Diagnostics::default(),
             )
         };
@@ -7088,7 +7936,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
         compressed_tile_size_limit: None,
         ..Default::default()
     };
-    let on_pairs = members(&pairs, 1);
+    let on_pairs = members(&pairs);
     // The cap the pairs' tile is over by a third.
     let cap = encode(&on_pairs, &uncapped, None, b).data.len() * 3 / 4;
     let opts = ExportOptions {
@@ -7097,16 +7945,19 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     };
     assert_eq!(opts.valve_scope, ValveScope::Smooth);
     let mut scan = valve_predict::Scan::new(1);
-    scan.batch(0, &dense, 0..=0, &zooms, &opts);
-    scan.batch(1, &pairs, 0..=0, &zooms, &opts);
-    scan.batch(2, &sparse, 0..=0, &zooms, &opts);
+    let mut row = 0;
+    for part in [&dense, &pairs, &sparse] {
+        let input: Vec<u64> = (row..).take(part.len()).collect();
+        row += part.len() as u64;
+        scan.batch(0, part, &input, &zooms, &opts);
+    }
     scan.flush(&zooms, &opts);
     // Every priced tile at its own encode's raw and gzipped bytes a
     // member, as `valve_sample_bytes` prices it.
     let cache = test_gzip_cache();
     let mut bytes: HashMap<(usize, u64), MemberBytes> = HashMap::new();
-    for (rows, band, (z, x, y)) in [(&dense, 0, a), (&pairs, 1, b), (&sparse, 2, west)] {
-        let m = members(rows, band);
+    for (rows, (z, x, y)) in [(&dense, a), (&pairs, b), (&sparse, west)] {
+        let m = members(rows);
         let mut mvt = encode(&m, &uncapped, None, (z, x, y));
         let n = m.len() as f64;
         let gz = mvt.data.gzipped(&cache).unwrap().len() as f64;
@@ -7152,7 +8003,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     assert!(thinned.oversized);
     // The sparse tile fits on its own, yet its floor thins it toward its
     // dense neighbour, before any encode, and it still fits the cap.
-    let on_sparse = members(&sparse, 2);
+    let on_sparse = members(&sparse);
     let west_mvt = encode(&on_sparse, &opts, Some(&floors), west);
     assert_eq!(
         west_mvt.valve.dropped,
@@ -7169,10 +8020,8 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     let plain = drop_members_to_fit(
         &test_gzip_cache(),
         &on_pairs,
-        &TileCoord::new(541, 483, 10).bounds(),
+        &tile_box(TileCoord::new(541, 483, 10)),
         &TileEncoding::single(&opts),
-        &[],
-        &mut FillTally::default(),
         &crate::diagnostics::Diagnostics::default(),
     );
     assert_eq!(alone.data, plain.data);
@@ -7239,8 +8088,7 @@ fn a_drop_floor_keeps_its_share_of_gapped_rows() {
     );
 }
 
-/// #768: an overview written before the convert marked its `input_row`
-/// column has none of its own, so a column of that name is the user's: a
+/// #768: an unmarked `input_row` column is the user's: a
 /// property, published, never a rank. Only the marked column ranks.
 #[test]
 fn only_the_converts_marked_input_row_column_is_a_rank() {
@@ -7249,7 +8097,7 @@ fn only_the_converts_marked_input_row_column_is_a_rank() {
         if marked {
             row = row.with_metadata(
                 [(
-                    super::super::writer::INPUT_ROW_MARKER.to_string(),
+                    super::super::levels::INPUT_ROW_MARKER.to_string(),
                     "1".into(),
                 )]
                 .into(),
@@ -7261,8 +8109,7 @@ fn only_the_converts_marked_input_row_column_is_a_rank() {
             row,
         ]);
         let published = PublishedNames::default();
-        let attrs = AttrColumns::new(&schema, 1, &published, None);
-        assert_eq!(attrs.input_row.is_some(), marked);
+        assert_eq!(input_row_column(&schema).is_some(), marked);
         let props: Vec<String> = property_columns(&schema, 1, &published)
             .into_iter()
             .map(|(_, name)| name)
@@ -7418,13 +8265,11 @@ fn a_point_floor_short_of_the_need_still_keeps_the_cap() {
     let drop_at = |floors: Option<&valve_predict::ValveFloors>, opts: &ExportOptions| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tb,
             &TileEncoding::single(opts)
                 .with_floors(floors)
                 .for_tile(0, 0, 0),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -7484,13 +8329,11 @@ fn a_drop_floor_thins_a_tile_that_fits_under_any_scope() {
         };
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tb,
             &TileEncoding::single(&opts)
                 .with_floors(Some(&floors))
                 .for_tile(0, 0, 0),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -7506,9 +8349,9 @@ fn a_drop_floor_thins_a_tile_that_fits_under_any_scope() {
 }
 
 /// #873: the margin starts on the second cut, so a tile that fits on
-/// its first cut is byte-identical to before.
+/// its first cut keeps the share of its features that fits.
 #[test]
-fn drop_to_fit_first_cut_stays_byte_identical() {
+fn drop_to_fit_keeps_what_fits_on_its_first_cut() {
     let feats = disjoint_rings(400, 4);
     let opts = ExportOptions {
         size_valve: SizeValve::Drop,
@@ -7519,11 +8362,6 @@ fn drop_to_fit_first_cut_stays_byte_identical() {
     let full = encode_level_tiles(&feats, 10, &opts).unwrap();
     let limit = full[0].data.len() * 3 / 4;
     let keep = (feats.len() as f64 * limit as f64 / full[0].data.len() as f64).floor() as usize;
-    let first = encode_level_tiles(&feats[..keep], 10, &opts).unwrap();
-    assert!(
-        first[0].data.len() <= limit,
-        "fixture must fit on its first cut"
-    );
     let tiles = encode_level_tiles(
         &feats,
         10,
@@ -7534,13 +8372,14 @@ fn drop_to_fit_first_cut_stays_byte_identical() {
     )
     .unwrap();
     assert_eq!(tiles[0].valve.passes, 2);
-    assert_eq!(tiles[0].data, first[0].data);
+    assert_eq!(feats.len() - tiles[0].valve.dropped, keep);
+    assert!(tiles[0].data.len() <= limit);
 }
 
-/// Distinct bands leave multiple merged features at the floor, so the
-/// final backstop can shed whole merges. Fill uses the old grid.
+/// Distinct layers leave multiple merged features at the floor, so the
+/// final backstop can shed whole merges.
 #[test]
-fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
+fn merge_valve_floor_then_drop_accounts_for_sources() {
     use crate::diagnostics::{Diagnostics, SourceLossCause};
     let members: Vec<_> = disjoint_rings(80, 4)
         .into_iter()
@@ -7549,11 +8388,11 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: f.geom.into(),
+            geom: placed(&f.geom),
             props: SharedProps::new(vec![]),
             id: Some(i as u64),
-            gap: if i % 2 == 0 { GAP_NONE } else { 1 },
-            band: (i / 2) as u16,
+            bbox: GapBox::of(&placed(&f.geom)),
+            layer: (i / 2) as u16,
         })
         .collect();
     for extent in [4096, MIN_VALVE_EXTENT] {
@@ -7565,14 +8404,11 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
             ..Default::default()
         };
         let diagnostics = Diagnostics::default();
-        let mut fill = FillTally::default();
         let mvt = encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(512, 511, 10).bounds(),
+            &tile_box(TileCoord::new(512, 511, 10)),
             &opts,
-            &[fill_square(78, 0, 0, 100)],
-            &mut fill,
             &diagnostics,
         );
         assert!(mvt.data.len() <= 300, "{:?}", mvt.valve);
@@ -7586,8 +8422,6 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
             2 * mvt.valve.dropped_merged
         );
         assert_eq!(mvt.valve.dropped, mvt.valve.dropped_merged_sources);
-        assert_eq!(fill.shed, 1);
-        assert_eq!(fill.polygons, 0);
         let tile = decode_tile(&mvt.data);
         assert_eq!(tile.layers[0].extent, Some(MIN_VALVE_EXTENT));
         let ids: Vec<_> = tile.layers[0]
@@ -7635,6 +8469,411 @@ fn valve_test_polygons(commands: &[u32]) -> geo::MultiPolygon<f64> {
     geo::MultiPolygon(out)
 }
 
+/// A random feature: its kind, position, size, and the input rows before it.
+type AnyFeature = (u8, f64, f64, f64, u64);
+
+fn any_features() -> impl proptest::strategy::Strategy<Value = Vec<AnyFeature>> {
+    let feature = (0u8..5, 0.0f64..0.6, 0.0f64..0.3, 0.0005f64..0.02, 0u64..3);
+    proptest::collection::vec(feature, 1..250)
+}
+
+/// The members of `features` in z10 tiles, by input row: squares, diagonals
+/// and points.
+fn members_of(features: &[AnyFeature]) -> Vec<Member> {
+    let opts = ExportOptions::default();
+    let mut seq = 0;
+    let mut members = Vec::new();
+    for &(kind, x, y, side, skip) in features {
+        seq += 1 + skip;
+        let geom = match kind {
+            0 => Geometry::Point(Point::new(x, y)),
+            1 => LineString::from(vec![(x, y), (x + side, y + side)]).into(),
+            _ => rect_polygon(x, y, x + side, y + side),
+        };
+        let bbox = GapBox::of(&placed(&geom));
+        let diagnostics = crate::diagnostics::Diagnostics::default();
+        for (key, geom) in feature_tile_members(&geom, 10, &opts, 0, u64::MAX, &diagnostics) {
+            members.push(Member {
+                key,
+                seq,
+                rank: point_rank(seq),
+                geom,
+                props: SharedProps::new(vec![("n".into(), PropertyValue::UInt(seq))]),
+                id: Some(seq),
+                bbox,
+                layer: 0,
+            });
+        }
+    }
+    members
+}
+
+#[test]
+fn tile_runs_keep_the_members_of_each_key_together_in_order() {
+    let keys = |keys: &[u64]| -> Vec<Vec<u64>> {
+        let runs = keys.iter().zip(0..).map(|(&key, i)| {
+            packed(Member {
+                key,
+                ..point_member(0.0, 0.0, i)
+            })
+        });
+        let members = TileRuns::new(runs.collect());
+        let tiles = members.tiles().into_iter();
+        tiles
+            .map(|t| {
+                let key = members.key(&t);
+                let tile = members.unpack(t).unwrap();
+                assert!(tile
+                    .iter()
+                    .all(|m| m.key == key && keys[m.seq as usize] == key));
+                tile.iter().map(|m| m.seq).collect()
+            })
+            .collect()
+    };
+    assert!(keys(&[]).is_empty());
+    assert_eq!(keys(&[7, 7, 7]), [vec![0, 1, 2]]);
+    assert_eq!(keys(&[1, 2, 2, 5]), [vec![0], vec![1, 2], vec![3]]);
+    assert_eq!(keys(&[2, 1, 2, 1]), [vec![1, 3], vec![0, 2]]);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+    /// #870: a member packed, spilled, read back and unpacked encodes the
+    /// tiles its own geometry does, clipped pieces included.
+    #[test]
+    fn packed_and_spilled_members_encode_the_same_tiles(
+        features in any_features(),
+        cap in 400usize..6000,
+    ) {
+        assert_packing_free(&features, cap);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(96))]
+    /// #939: whatever a valve does to a tile, each feature it is given is
+    /// drawn, joined or counted as dropped, what is drawn has the id and the
+    /// values of one feature given, polygons are valid, the limit holds, and
+    /// the threads do not show.
+    #[test]
+    fn a_valve_accounts_for_every_feature(
+        mut features in any_features(),
+        cap in 300usize..6000,
+        gzip in proptest::bool::ANY,
+        drop in proptest::bool::ANY,
+        parcels in 0usize..400,
+    ) {
+        // Parcels that share their borders, over and beside the rest.
+        features.extend((0..parcels).map(|i| {
+            let (x, y) = ((i % 20) as f64 * 0.012, (i / 20) as f64 * 0.012);
+            (4, x, y, 0.012, 0)
+        }));
+        assert_valve_accounts(&features, cap, gzip, drop);
+    }
+}
+
+fn assert_valve_accounts(features: &[AnyFeature], cap: usize, gzip: bool, drop: bool) {
+    let opts = ExportOptions {
+        tile_size_limit: (!gzip).then_some(cap),
+        compressed_tile_size_limit: gzip.then_some(cap),
+        size_valve: if drop {
+            SizeValve::Drop
+        } else {
+            SizeValve::Merge
+        },
+        ..Default::default()
+    };
+    let mut tiles: BTreeMap<u64, Vec<Member>> = BTreeMap::new();
+    for mut m in members_of(features) {
+        let (n, other) = (m.seq * 7919 % 1000, m.seq * 31 % 5);
+        m.props = SharedProps::new(vec![
+            ("price".into(), PropertyValue::Double(n as f64 + 0.5)),
+            ("class".into(), PropertyValue::String(format!("c{other}"))),
+        ]);
+        tiles.entry(m.key).or_default().push(m);
+    }
+    for (key, members) in tiles {
+        let (x, y) = key_to_xy(key, 10);
+        let encode = |members: &[Member], threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| {
+                encode_tile(
+                    &test_gzip_cache(),
+                    members,
+                    &tile_box(TileCoord::new(x, y, 10)),
+                    &opts,
+                    &Default::default(),
+                )
+            })
+        };
+        let mvt = encode(&members, 1);
+        let v = &mvt.valve;
+        let tile = decode_tile(&mvt.data);
+        let drawn: Vec<_> = tile.layers.iter().flat_map(|l| &l.features).collect();
+        let size = if gzip {
+            crate::compression::compress(&mvt.data, crate::compression::Compression::Gzip)
+                .unwrap()
+                .len()
+        } else {
+            mvt.data.len()
+        };
+        assert!(size <= cap || v.over_limit == 1, "{size} > {cap}: {v:?}");
+        assert!(v.over_limit == 0 || drawn.len() == 1, "{v:?}");
+        let given = members.len();
+        assert_eq!(
+            drawn.len() + v.merged + v.dropped + mvt.quantized,
+            given,
+            "{v:?}"
+        );
+        for layer in &tile.layers {
+            let mut ids = std::collections::BTreeSet::new();
+            for f in &layer.features {
+                let of = members.iter().find(|m| m.id == f.id).expect("a real id");
+                assert!(ids.insert(f.id), "{:?} twice", f.id);
+                let values: Vec<_> = f
+                    .tags
+                    .chunks(2)
+                    .map(|t| (&layer.keys[t[0] as usize], &layer.values[t[1] as usize]))
+                    .collect();
+                let (n, other) = (of.seq * 7919 % 1000, of.seq * 31 % 5);
+                assert_eq!(values.len(), 2);
+                assert_eq!(values[0].1.float_value, Some(n as f32 + 0.5));
+                assert_eq!(values[1].1.string_value, Some(format!("c{other}")));
+                if f.r#type() == crate::vector_tile::tile::GeomType::Polygon {
+                    assert!(crate::mvt::polygons_are_valid(&f.geometry), "{f:?}");
+                }
+            }
+        }
+        let again = encode(&members, 4);
+        assert!(again.data[..] == mvt.data[..], "the threads show");
+    }
+}
+
+fn assert_packing_free(features: &[AnyFeature], cap: usize) {
+    let opts = ExportOptions {
+        tile_size_limit: Some(cap),
+        ..Default::default()
+    };
+    let (bounds, diagnostics) = (
+        |k| tile_box(TileCoord::new(key_to_xy(k, 10).0, key_to_xy(k, 10).1, 10)),
+        Default::default(),
+    );
+    let mut tiles: BTreeMap<u64, Vec<Member>> = BTreeMap::new();
+    for m in members_of(features) {
+        tiles.entry(m.key).or_default().push(m);
+    }
+    for (key, members) in tiles {
+        let encode = |members: &[Member]| {
+            encode_tile(
+                &test_gzip_cache(),
+                members,
+                &bounds(key),
+                &opts,
+                &diagnostics,
+            )
+            .data
+        };
+        let want = encode(&members);
+        let mut names = SpillNames::default();
+        let mut bytes = Vec::new();
+        let packed: Vec<Run> = members.into_iter().map(packed).collect();
+        for run in &packed {
+            names.register(&run.names);
+            run.write(&mut bytes, &names);
+        }
+        let mut cur = SpillCursor::new(&bytes);
+        let back: Vec<Run> = packed
+            .iter()
+            .map(|_| Run::read(&mut cur, &names).unwrap())
+            .collect();
+        assert!(cur.is_empty());
+        for runs in [packed, back] {
+            assert_eq!(want, encode(&unpacked(runs)));
+        }
+    }
+}
+
+/// A feature-once file's geometry near a tile corner at z13: its kind, the
+/// corner (the world's own, or one inside it), and per part its vertices, in
+/// half buffers from the corner.
+type PackedShape = (u8, bool, Vec<Vec<(i64, i64)>>);
+
+/// The members of `shape` at z13 from its bytes, and from the geometry
+/// unpacked, clipped and packed again.
+fn assert_passing_free((kind, edge, parts): &PackedShape, factor: Option<f64>, finest: bool) {
+    let plane = FilePlane {
+        grid: Grid::for_tiles(14, 4096),
+    };
+    // A z13 tile is 2^19 cells wide; its 5 px buffer, 10240.
+    let corner = if *edge { 0 } else { 4099 << 19 };
+    let ring = |part: &[(i64, i64)]| -> LineString<f64> {
+        let cell = |d: i64| corner + d * 5120;
+        part.iter()
+            .map(|&(x, y)| plane.grid.centre((cell(x), cell(y))))
+            .collect()
+    };
+    let polygon = |part: &Vec<_>| geo::Polygon::new(ring(part), vec![]);
+    let geom: Geometry<f64> = match kind {
+        0 => Point(ring(&parts[0]).0[0]).into(),
+        1 => ring(&parts[0]).into(),
+        2 => geo::MultiLineString(parts.iter().map(|p| ring(p)).collect()).into(),
+        3 => polygon(&parts[0]).into(),
+        4 => geo::MultiPolygon(parts.iter().map(polygon).collect()).into(),
+        5 => geo::MultiPoint(ring(&parts[0]).points().collect()).into(),
+        _ => Geometry::GeometryCollection(geo::GeometryCollection(vec![
+            ring(&parts[0]).into(),
+            polygon(&parts[0]).into(),
+        ])),
+    };
+    let mut bytes = Vec::new();
+    plane.grid.pack(&mut bytes, &geom);
+    let opts = ExportOptions {
+        max_zoom_simplify_factor: factor,
+        ..Default::default()
+    };
+    let finest = finest.then_some((13, None));
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let mut placed = plane.grid.unpack(&bytes).unwrap();
+    plane.join_repeats(&mut placed);
+    let shown = |members: TileMembers| -> BTreeMap<u64, String> {
+        let shown = |g: MemberGeom| match g {
+            MemberGeom::Point(p) => format!("{p:?}"),
+            MemberGeom::Row => format!("{bytes:?}"),
+            MemberGeom::Whole(bytes) => format!("{bytes:?}"),
+            MemberGeom::Clipped(bytes) => format!("{bytes:?}"),
+        };
+        members.into_iter().map(|(k, g)| (k, shown(g))).collect()
+    };
+    let check = |window| {
+        let want = shared_tile_members(
+            (&placed, &mut None),
+            finest,
+            13,
+            (plane.grid, &opts),
+            window,
+            &diagnostics,
+        );
+        let (gap, got) =
+            file::packed_tile_members(&bytes, finest, 13, (plane, &opts), window, &diagnostics)
+                .unwrap();
+        assert_eq!(gap, GapBox::of(&placed));
+        let want = shown(want);
+        assert_eq!(shown(got), want);
+        want
+    };
+    for key in check((0, u64::MAX)).into_keys() {
+        check((key, key));
+    }
+}
+
+/// The smallest cases of [`a_packed_shape_passes_as_its_clip_would`]: whole
+/// in four tiles, a repeated vertex, a ring closed twice, cut, simplified at
+/// the finest zoom, and copied past the date line.
+#[test]
+fn packed_shapes_by_a_tile_corner_pass_as_their_clips_would() {
+    let whole = vec![(-1, -1), (1, -1), (1, 1)];
+    let repeat = vec![(-1, -1), (1, -1), (1, -1), (1, 1), (0, 1)];
+    let closed = vec![(-1, -1), (1, -1), (1, 1), (0, 1), (-1, -1), (-1, -1)];
+    let cut = vec![(-1, -1), (9, -1), (9, 9)];
+    let straight = vec![(-1, -1), (0, 0), (1, 1)];
+    for part in [whole, repeat, closed, cut, straight] {
+        for (kind, edge) in (0..7).flat_map(|k| [(k, false), (k, true)]) {
+            for (factor, finest) in [(None, false), (None, true), (Some(1.0), true)] {
+                assert_passing_free(&(kind, edge, vec![part.clone()]), factor, finest);
+            }
+        }
+    }
+}
+
+proptest::proptest! {
+    /// A member is the file's bytes only where the clip would have left them.
+    #[test]
+    fn a_packed_shape_passes_as_its_clip_would(
+        kind in 0u8..7,
+        edge in proptest::bool::weighted(0.2),
+        parts in proptest::strategy::Strategy::prop_flat_map(1i64..6, |r| proptest::collection::vec(
+            proptest::collection::vec((-r..=r, -r..=r), 2..7), 1..3)),
+        factor in proptest::option::of(proptest::sample::select(vec![0.0, 0.25, 10.0])),
+        finest in proptest::bool::ANY,
+    ) {
+        assert_passing_free(&(kind, edge, parts), factor, finest);
+    }
+}
+
+/// The smallest cases of [`packed_and_spilled_members_encode_the_same_tiles`]:
+/// each kind across the border of two tiles, its cuts off the grid.
+#[test]
+fn packed_pieces_on_a_tile_border_encode_the_same() {
+    for kind in 0..3 {
+        assert_packing_free(&[(kind, 0.345_678, 0.1, 0.019, 0)], 6000);
+    }
+    // Cut on a half tile unit in the buffer north of a tile.
+    let side = 0.008_362_585_952_308_535;
+    assert_packing_free(
+        &[(
+            1,
+            0.357_460_722_294_018_1,
+            0.004_739_519_174_643_046,
+            side,
+            0,
+        )],
+        400,
+    );
+}
+
+/// The encoded tiles of `members` at z10, under a cap that merges.
+fn capped_tiles(members: Vec<Member>, cap: usize) -> Vec<(u64, Vec<u8>)> {
+    let opts = ExportOptions {
+        tile_size_limit: Some(cap),
+        ..Default::default()
+    };
+    let (timers, diagnostics) = Default::default();
+    encode_members(
+        &test_gzip_cache(),
+        members,
+        10,
+        &opts,
+        &timers,
+        &diagnostics,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|t| (tile_key(t.x, t.y, 10), t.data))
+    .collect()
+}
+
+/// `features`' members, shuffled by `salt`, make the tiles they make in input
+/// order.
+fn assert_order_free(features: &[AnyFeature], salt: u64, cap: usize) {
+    let mut shuffled = members_of(features);
+    shuffled.sort_by_key(|m| (m.seq ^ m.key ^ salt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let want = capped_tiles(members_of(features), cap);
+    assert_eq!(want, capped_tiles(shuffled, cap));
+}
+
+/// The smallest case of [`shuffled_members_encode_the_same_tiles`]: two
+/// members that merge, swapped.
+#[test]
+fn two_swapped_members_encode_the_same_tile() {
+    let square = |x| (2, x, 0.1, 0.01, 0);
+    for salt in 0..8 {
+        assert_order_free(&[square(0.1), square(0.2)], salt, 60);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+    /// #870: a tile's members in any order make the same tile.
+    #[test]
+    fn shuffled_members_encode_the_same_tiles(
+        features in any_features(),
+        salt in 0u64..,
+        cap in 400usize..6000,
+    ) {
+        assert_order_free(&features, salt, cap);
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
     #[test]
@@ -7654,7 +8893,8 @@ proptest::proptest! {
             ..Default::default()
         };
         let full = encode_level_tiles(&feats, 10, &opts).unwrap();
-        let limit = crate::compression::compress(&full[0].data, Compression::Gzip).unwrap().len() / 2;
+        // Not half, for the reason given in the test of the fallback (#922).
+        let limit = crate::compression::compress(&full[0].data, Compression::Gzip).unwrap().len() * 3 / 5;
         let tiles = encode_level_tiles(&feats, 10, &ExportOptions {
             compressed_tile_size_limit: Some(limit), ..opts
         }).unwrap();
@@ -7669,7 +8909,6 @@ proptest::proptest! {
         }
         let layer = &decode_tile(&tiles[0].data).layers[0];
         let extent = layer.extent.unwrap();
-        proptest::prop_assert!(extent < 4096);
         let mut area = 0.0;
         for f in &layer.features {
             let polygons = valve_test_polygons(&f.geometry);
@@ -7679,17 +8918,16 @@ proptest::proptest! {
         let full_area = tile_area_stats(&full[0]).1;
         let scale = 4096.0 / f64::from(extent);
         // Two independent roundings, each within half a grid diagonal.
-        let d = std::f64::consts::FRAC_1_SQRT_2 * (scale + 1.0);
+        let drawn = 4096.0 / f64::from(tiles[0].valve.reduced_extent.unwrap());
+        let d = std::f64::consts::FRAC_1_SQRT_2 * (drawn + 1.0);
         let tolerance = 120.0 * (std::f64::consts::TAU * 36.0 * d + std::f64::consts::PI * d * d);
         proptest::prop_assert!((area * scale * scale - full_area).abs() <= tolerance);
     }
 }
 
-/// #873: a lone merged feature is kept over the cap at the extent floor.
-/// #873 review: the merge fallback drops every unmerged feature before it
-/// lowers the extent or drops merged coverage. Keeping the last single
-/// (here a line with a huge tag) made the backstop drop the merged
-/// squares, which were tiny, and write the line alone.
+/// #873 review: the merge fallback drops a feature of its own (here a line
+/// with a huge tag) before merged coverage. Keeping it made the backstop drop
+/// the merged squares, which were tiny, and write the line alone.
 #[test]
 fn merge_valve_drops_the_last_unmerged_feature_before_merged_coverage() {
     let mut feats = disjoint_rings(2, 4);
@@ -7719,13 +8957,12 @@ fn merge_valve_drops_the_last_unmerged_feature_before_merged_coverage() {
     assert_eq!(v.over_limit, 0, "{v:?}");
     assert!(features >= 1 && area > 0.0, "the squares must stay: {v:?}");
     assert_eq!(v.dropped_merged, 0, "{v:?}");
-    assert_eq!(v.reduced_extent, None, "{v:?}");
 }
 
 /// #873 review: when the eight proportional cuts leave unmerged features
 /// in a tile that holds merged ones, the rest go too before the extent
 /// drops or merged coverage is touched. 400 multipoints sharing a 20 KB tag
-/// used to outlast the cuts and outrank the merged squares by vertices.
+/// must not outlast the cuts or outrank the merged squares by vertices.
 #[test]
 fn merge_valve_drops_singles_left_after_the_cuts_before_merged_coverage() {
     let mut feats = disjoint_rings(2, 4);
@@ -7807,7 +9044,8 @@ fn merge_valve_writes_a_lone_merged_feature_over_the_floor_and_warns() {
         },
     )
     .unwrap();
-    let limit = full[0].data.len() / 20;
+    // Less than one collected feature takes.
+    let limit = full[0].data.len() / 200;
     let tiles = encode_level_tiles(
         &feats,
         10,
@@ -7862,25 +9100,13 @@ fn merge_valve_writes_a_lone_merged_feature_over_the_floor_and_warns() {
 fn export_valve_fixture(feats: &[Feature], limit: usize) -> ExportReport {
     let tin = tempfile::NamedTempFile::new().unwrap();
     let schema = Arc::new(source_schema());
-    let mut writer = OverviewWriter::create(
-        tin.path(),
-        &schema,
-        OverviewWriterOptions::new(Mode::Duplicating, vec![LevelSpec::new(gsd(10), Some(10))]),
-    )
-    .unwrap();
     let ids: Vec<_> = (0..feats.len() as i64).collect();
     let geoms: Vec<_> = feats.iter().map(|f| f.geom.clone()).collect();
-    assert_eq!(
-        writer
-            .write_level(
-                0,
-                Some(feats.len()),
-                std::iter::once(batch(&schema, &ids, &geoms))
-            )
-            .unwrap(),
-        LevelWriteOutcome::Written
-    );
-    writer.finish().unwrap();
+    let file = Levels {
+        levels: vec![(gsd(10), Some(10))],
+        ..Levels::every_other(1)
+    };
+    write_levels(tin.path(), file, [batch(&schema, &ids, &geoms)]);
     let tout = tempfile::NamedTempFile::new().unwrap();
     export_pmtiles(
         tin.path(),
@@ -8005,14 +9231,14 @@ fn merge_valve_fits_detailed_polygons_under_the_compressed_cap() {
     );
 }
 
-/// #758: merging features that do not touch saves only their tags, so
-/// on a tile of detailed, disjoint polygons each pass barely shrinks the
-/// tile. Once a pass shows the tile cannot fit within a few more at that
-/// rate, the valve merges everything it can in one step instead of
-/// raising the threshold pass after pass (it took 13 passes, each
-/// re-encoding the whole tile, on an FTW Moldova z6 tile that never fit).
+/// #758: merging features that do not touch saves only their tags, so on
+/// a tile of detailed, disjoint polygons each pass barely shrinks the tile.
+/// Once a pass shows that no merge would fit the tile, the valve
+/// draws them on a coarser grid instead of raising the threshold pass after
+/// pass (it took 13 passes, each re-encoding the whole tile, on an FTW
+/// Moldova z6 tile that never fit).
 #[test]
-fn a_stalled_merge_jumps_to_merging_everything() {
+fn a_stalled_merge_gives_up_detail_before_features() {
     let feats: Vec<Feature> = (0..200)
         .map(|i| {
             let (cx, cy) = (0.1 + (i % 20) as f64 * 0.01, 0.1 + (i / 20) as f64 * 0.01);
@@ -8051,14 +9277,10 @@ fn a_stalled_merge_jumps_to_merging_everything() {
     .unwrap();
     let (_, area, _, features) = tile_area_stats(&tiles[0]);
     let v = tiles[0].valve;
-    // Two passes that barely shrink it, then one that merges everything.
     let extent = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
-    let detail_passes = 4096u32.ilog2() - extent.ilog2();
-    assert!(
-        v.passes - detail_passes <= 4,
-        "the merge should stop inching: {v:?}"
-    );
-    assert_eq!((features, v.merged), (1, 199), "everything merges: {v:?}");
+    assert!(v.passes <= 5, "the merge should stop inching: {v:?}");
+    // They share their tags, and no two became one.
+    assert_eq!(v.over_limit, 0, "{features}: {v:?}");
     let scale = 4096.0 / f64::from(extent);
     let d = std::f64::consts::FRAC_1_SQRT_2 * (scale + 1.0);
     let tolerance = 200.0 * (std::f64::consts::TAU * 36.0 * d + std::f64::consts::PI * d * d);
@@ -8120,9 +9342,8 @@ fn encode_members_for_test(
         ..Default::default()
     };
     let mut members = Vec::new();
-    let mut gaps = RowGapCursor::new(vec![(0, feats.len() as u64)]);
     for (i, f) in feats.iter().enumerate() {
-        let (gap, band) = gaps.next_row(f.geom.bounding_rect());
+        let bbox = GapBox::of(&placed(&f.geom));
         let props: SharedProps = SharedProps::new(
             f.props
                 .iter()
@@ -8141,11 +9362,11 @@ fn encode_members_for_test(
                 key,
                 seq: i as u64,
                 rank: point_rank(i as u64),
-                geom: geom.into(),
+                geom,
                 props: props.clone(),
                 id: None,
-                gap,
-                band,
+                bbox,
+                layer: 0,
             });
         }
     }
@@ -8154,7 +9375,6 @@ fn encode_members_for_test(
         members,
         10,
         &opts,
-        None,
         &ExportTimers::default(),
         &crate::diagnostics::Diagnostics::default(),
     )
@@ -8180,8 +9400,8 @@ fn oversized_valve_fires_with_tiny_limit() {
         tmp.path(),
         &[(ids.clone(), geoms.clone()), (ids.clone(), geoms.clone())],
     );
-    let reader = OverviewReader::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 1, Crs::Epsg4326).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
+    let feats = read_level_features(&reader, 1).unwrap();
 
     // No limit (both caps off explicitly, since both are on by default):
     // no oversized tiles.
@@ -8294,48 +9514,45 @@ fn max_zoom_simplify_factor_thins_only_the_finest_zoom() {
         Geometry::Polygon(geo::Polygon::new(LineString::from(ring), vec![]))
     };
     let (big, tiny) = (wiggly(0.0, 5.0), wiggly(20.0, 1e-4));
-    for mode in [Mode::Duplicating, Mode::Partitioning] {
-        let tin = tempfile::NamedTempFile::new().unwrap();
-        write_mode_fixture(
-            tin.path(),
-            &[
-                (vec![0], vec![big.clone()]),
-                (vec![0, 1], vec![big.clone(), tiny.clone()]),
-            ],
-            mode,
-            2,
-        );
-        let run = |factor: Option<f64>| {
-            let tout = tempfile::NamedTempFile::new().unwrap();
-            let opts = ExportOptions {
-                max_zoom_simplify_factor: factor,
-                ..Default::default()
-            };
-            let report = export_pmtiles(tin.path(), tout.path(), &opts).unwrap();
-            (report, stored_tiles(&std::fs::read(tout.path()).unwrap()))
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    write_grouped_fixture(
+        tin.path(),
+        &[
+            (vec![0], vec![big.clone()]),
+            (vec![0, 1], vec![big.clone(), tiny.clone()]),
+        ],
+        2,
+    );
+    let run = |factor: Option<f64>| {
+        let tout = tempfile::NamedTempFile::new().unwrap();
+        let opts = ExportOptions {
+            max_zoom_simplify_factor: factor,
+            ..Default::default()
         };
-        let (r0, t0) = run(None);
-        let (r1, t1) = run(Some(1.0));
-        let finest = r0.max_zoom;
-        for (z0, z1) in r0.zooms.iter().zip(&r1.zooms) {
-            assert_eq!(z0.tile_feature_count, z1.tile_feature_count, "{mode:?}");
-        }
-        assert_eq!(t0.keys().collect::<Vec<_>>(), t1.keys().collect::<Vec<_>>());
-        let mut thinned = 0;
-        for (id, b0) in &t0 {
-            let z = crate::pmtiles_writer::tile_id_to_zxy(*id).unwrap().0;
-            let (raw0, raw1) = (
-                compression::decompress(b0, compression::Compression::Gzip).unwrap(),
-                compression::decompress(&t1[id], compression::Compression::Gzip).unwrap(),
-            );
-            if z < finest {
-                assert_eq!(raw0, raw1, "{mode:?}: z{z} must not change");
-            } else if raw1.len() < raw0.len() {
-                thinned += 1;
-            }
-        }
-        assert!(thinned > 0, "{mode:?}: no finest-zoom tile was thinned");
+        let report = export_pmtiles(tin.path(), tout.path(), &opts).unwrap();
+        (report, stored_tiles(&std::fs::read(tout.path()).unwrap()))
+    };
+    let (r0, t0) = run(None);
+    let (r1, t1) = run(Some(1.0));
+    let finest = r0.max_zoom;
+    for (z0, z1) in r0.zooms.iter().zip(&r1.zooms) {
+        assert_eq!(z0.tile_feature_count, z1.tile_feature_count);
     }
+    assert_eq!(t0.keys().collect::<Vec<_>>(), t1.keys().collect::<Vec<_>>());
+    let mut thinned = 0;
+    for (id, b0) in &t0 {
+        let z = crate::pmtiles_writer::tile_id_to_zxy(*id).unwrap().0;
+        let (raw0, raw1) = (
+            compression::decompress(b0, compression::Compression::Gzip).unwrap(),
+            compression::decompress(&t1[id], compression::Compression::Gzip).unwrap(),
+        );
+        if z < finest {
+            assert_eq!(raw0, raw1, "z{z} must not change");
+        } else if raw1.len() < raw0.len() {
+            thinned += 1;
+        }
+    }
+    assert!(thinned > 0, "no finest-zoom tile was thinned");
 }
 
 /// Max-zoom simplification only removes vertices: a hole under the
@@ -8356,7 +9573,10 @@ fn max_zoom_simplify_keeps_holes_under_the_tolerance() {
         (1e-3, 5e-4 + 2e-6),
         (1e-3, 5e-4),
     ]);
-    let poly = geo::Polygon::new(LineString::from(ring), vec![hole.clone()]);
+    let poly = geo::Polygon::new(LineString::from(ring), vec![hole]);
+    let Geometry::Polygon(poly) = placed(&Geometry::Polygon(poly)) else {
+        unreachable!()
+    };
     let explicit = ExportOptions {
         max_zoom_simplify_factor: Some(0.25),
         ..Default::default()
@@ -8367,7 +9587,7 @@ fn max_zoom_simplify_keeps_holes_under_the_tolerance() {
             out.exterior().0.len() < poly.exterior().0.len(),
             "the exterior simplifies"
         );
-        assert_eq!(out.interiors(), std::slice::from_ref(&hole));
+        assert_eq!(out.interiors(), poly.interiors());
     };
     let single = Geometry::Polygon(poly.clone());
     let out = finest_zoom_geometry(&single, Some((14, None)), &explicit, &diagnostics);
@@ -8398,10 +9618,10 @@ fn max_zoom_simplify_keeps_parts_under_the_tolerance() {
         .map(|k| (f64::from(k) * 1e-5, if k % 2 == 0 { 1e-6 } else { -1e-6 }))
         .collect();
     let short = LineString::from(vec![(0.01, 0.01), (0.01 + 3e-6, 0.01)]);
-    let lines = Geometry::MultiLineString(MultiLineString::new(vec![
+    let lines = placed(&Geometry::MultiLineString(MultiLineString::new(vec![
         LineString::from(zig.clone()),
         short.clone(),
-    ]));
+    ])));
     let mut ring = zig;
     ring.extend([(2e-3, 1e-3), (0.0, 1e-3), (0.0, 1e-6)]);
     let tiny = geo::Polygon::new(
@@ -8413,10 +9633,10 @@ fn max_zoom_simplify_keeps_parts_under_the_tolerance() {
         ]),
         vec![],
     );
-    let polys = Geometry::MultiPolygon(MultiPolygon::new(vec![
+    let polys = placed(&Geometry::MultiPolygon(MultiPolygon::new(vec![
         geo::Polygon::new(LineString::from(ring), vec![]),
         tiny.clone(),
-    ]));
+    ])));
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let out = finest_zoom_geometry(
         &lines,
@@ -8432,7 +9652,7 @@ fn max_zoom_simplify_keeps_parts_under_the_tolerance() {
         "the zigzag simplifies"
     );
     assert_eq!(m.0.len(), 2);
-    assert_eq!(m.0[1], short);
+    assert_eq!(Geometry::from(m.0[1].clone()), placed(&short.into()));
     let explicit = ExportOptions {
         max_zoom_simplify_factor: Some(0.25),
         ..Default::default()
@@ -8446,7 +9666,7 @@ fn max_zoom_simplify_keeps_parts_under_the_tolerance() {
         "the zigzag simplifies"
     );
     assert_eq!(m.0.len(), 2);
-    assert_eq!(m.0[1], tiny);
+    assert_eq!(Geometry::from(m.0[1].clone()), placed(&tiny.into()));
 }
 
 /// Unset, `max_zoom_simplify_factor` simplifies lines at the finest zoom
@@ -8460,10 +9680,13 @@ fn max_zoom_simplify_defaults_to_lines_only() {
     let zig: Vec<(f64, f64)> = (0..200)
         .map(|k| (f64::from(k) * 1e-5, if k % 2 == 0 { 1e-6 } else { -1e-6 }))
         .collect();
-    let line = Geometry::LineString(LineString::from(zig.clone()));
+    let line = placed(&Geometry::LineString(LineString::from(zig.clone())));
     let mut ring = zig;
     ring.extend([(2e-3, 1e-3), (0.0, 1e-3), (0.0, 1e-6)]);
-    let poly = Geometry::Polygon(geo::Polygon::new(LineString::from(ring), vec![]));
+    let poly = placed(&Geometry::Polygon(geo::Polygon::new(
+        LineString::from(ring),
+        vec![],
+    )));
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let kept = |g: &Geometry<f64>, opts: &ExportOptions| {
         let out = finest_zoom_geometry(g, Some((14, None)), opts, &diagnostics);
@@ -8606,11 +9829,11 @@ pub(super) fn point_member(x: f64, y: f64, seq: u64) -> Member {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(x, y)).into(),
+        geom: placed(&Geometry::Point(Point::new(x, y))),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     }
 }
 
@@ -8626,7 +9849,15 @@ fn joined_wave_prices_original_members_even_when_source_valve_output_is_small() 
         compressed_tile_size_limit: None,
         ..Default::default()
     };
-    let (_, members) = export_pmtiles_for_join(input.path(), output.path(), &opts, &[2]).unwrap();
+    let (_, members) = export_pmtiles_for_join(
+        input.path(),
+        output.path(),
+        &opts,
+        &[2],
+        &crate::diagnostics::Diagnostics::default(),
+        None,
+    )
+    .unwrap();
     let tiles = stored_tiles(&std::fs::read(output.path()).unwrap());
     let raw = compression::decompress(
         tiles.values().next().unwrap(),
@@ -8660,6 +9891,61 @@ fn joined_wave_prices_original_members_even_when_source_valve_output_is_small() 
     );
 }
 
+/// #839: a shard may not hold a layer that draws nothing in a tile, so the
+/// features that collapse there must not steer the tile's valve either.
+#[test]
+fn joined_refit_passes_over_a_layer_that_draws_nothing_there() {
+    let at = |i: usize| {
+        (
+            (i * 37 % 300) as f64 * 0.2 + 10.0,
+            (i * 53 % 140) as f64 * 0.3 + 10.0,
+        )
+    };
+    let tile = tile_key(2, 1, 2);
+    let points = (0..300).map(|i| Geometry::Point(at(i).into())).collect();
+    let specks = (0..300)
+        .map(at)
+        .map(|(x, y)| rect_polygon(x, y, x + 1e-6, y + 1e-6))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let source = |name: &str, geoms: Vec<Geometry<f64>>| {
+        let path = dir.path().join(name);
+        write_fixture(&path, &[(vec![0; geoms.len()], geoms)]);
+        let options = ExportOptions {
+            layer_name: name.into(),
+            size_valve: SizeValve::Merge,
+            tile_size_limit: Some(2_000),
+            ..Default::default()
+        };
+        let (_, members) = export_pmtiles_for_join(
+            &path,
+            &dir.path().join("out"),
+            &options,
+            &[2],
+            &crate::diagnostics::Diagnostics::silent(),
+            None,
+        )
+        .unwrap();
+        JointSource {
+            members,
+            path,
+            options,
+            min_zoom: 2,
+            max_zoom: 2,
+        }
+    };
+    let (points, specks) = (source("points", points), source("specks", specks));
+    assert_eq!(specks.members.tile_counts, BTreeMap::from([(tile, 0)]));
+    let fit = |sources: &[&JointSource]| {
+        let fitter = JoinedTileFitter::open(sources.iter().copied()).unwrap();
+        let silent = crate::diagnostics::Diagnostics::silent();
+        let tiles = BTreeSet::from([tile]);
+        let fitted = fitter.fit_joined_tiles(2, &tiles, &points.options, &silent);
+        fitted.unwrap().remove(&tile).unwrap().data
+    };
+    assert!(fit(&[&points]) == fit(&[&points, &specks]));
+}
+
 #[test]
 fn joined_refit_keeps_the_source_exports_shared_border_pins() {
     // Two squares sharing a jagged border: its inner vertices are pins.
@@ -8683,6 +9969,7 @@ fn joined_refit_keeps_the_source_exports_shared_border_pins() {
         members: JointMembers {
             tile_counts: BTreeMap::new(),
             member_bytes: None,
+            ..JointMembers::default()
         },
         path: input.path().to_path_buf(),
         options: ExportOptions {
@@ -8702,12 +9989,57 @@ fn joined_refit_keeps_the_source_exports_shared_border_pins() {
     assert!(fitter.sources[1].pins.is_none(), "no pins without the flag");
 }
 
+/// #548: the whole build has the machine that a shard has a part of, so a
+/// join past that part is not one to leave over its cap.
+#[test]
+fn joined_refit_refuses_a_join_past_a_shards_share() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let point = Geometry::Point(geo::Point::new(1.0, 1.0));
+    write_fixture(input.path(), &[(vec![0], vec![point])]);
+    let source = JointSource {
+        members: JointMembers {
+            tile_counts: BTreeMap::from([(1, 100), (2, 1_000_000)]),
+            member_bytes: Some(10),
+            ..JointMembers::default()
+        },
+        path: input.path().to_path_buf(),
+        options: ExportOptions::default(),
+        min_zoom: 0,
+        max_zoom: 0,
+    };
+    let fitter = JoinedTileFitter::open([&source, &source]).unwrap();
+    let diagnostics = crate::diagnostics::Diagnostics::silent();
+    let within = |source| {
+        fitter.within_limit(
+            BTreeSet::from([1, 2]),
+            limit(15_000_000, source),
+            &diagnostics,
+        )
+    };
+    assert_eq!(
+        within(MemoryLimitSource::MemAvailable).unwrap(),
+        BTreeSet::from([1])
+    );
+    let e = within(MemoryLimitSource::Share).unwrap_err();
+    let ExportError::TileExceedsMemory {
+        zoom,
+        members,
+        estimate_bytes,
+        ..
+    } = e
+    else {
+        panic!("{e}");
+    };
+    assert_eq!((zoom, members, estimate_bytes), (1, 2_000_000, 20_000_000));
+}
+
 #[test]
 fn joined_refit_skips_a_join_whose_members_exceed_memory() {
     let per_member = member_resident_bytes(600, 4);
     let layer = JointMembers {
         tile_counts: BTreeMap::from([(1, 100), (2, 1_000_000)]),
         member_bytes: Some(per_member),
+        ..JointMembers::default()
     };
     let pending = BTreeSet::from([1, 2]);
     let both = [&layer, &layer];
@@ -8735,6 +10067,7 @@ fn joined_wave_uses_the_densest_tile_and_run_profile() {
     let small = JointMembers {
         tile_counts: BTreeMap::from([(1, 100), (2, 100), (3, 6_500_000)]),
         member_bytes: Some(member_resident_bytes(600, 4)),
+        ..JointMembers::default()
     };
     let dense = JointMembers {
         tile_counts: BTreeMap::from([(1, 100), (2, 6_500_000)]),
@@ -8774,6 +10107,7 @@ fn joined_wave_sums_layers_for_each_pending_tile() {
     let members = JointMembers {
         tile_counts: BTreeMap::from([(1, 20_000), (2, 100)]),
         member_bytes: Some(member_resident_bytes(600, 4)),
+        ..JointMembers::default()
     };
     let pending = BTreeSet::from([1, 2]);
     let one = joined_tile_wave_under(&pending, [&members].into_iter(), &opts, &budget);
@@ -8794,6 +10128,7 @@ fn joined_wave_sums_layers_for_each_pending_tile() {
     let overflow = JointMembers {
         tile_counts: BTreeMap::from([(1, usize::MAX)]),
         member_bytes: Some(u64::MAX),
+        ..JointMembers::default()
     };
     assert_eq!(
         joined_tile_wave_under(&pending, [&overflow, &overflow].into_iter(), &opts, &budget),
@@ -8805,35 +10140,31 @@ fn joined_wave_sums_layers_for_each_pending_tile() {
 fn joined_layer_encoder_groups_members_once() {
     let members: Vec<_> = (0..32)
         .map(|i| Member {
-            band: (i % 4) as u16,
+            layer: (i % 4) as u16,
             id: Some(i),
             ..point_member(i as f64, 0.0, i)
         })
         .collect();
-    let layers = [
-        (0, "a".into()),
-        (1, "b".into()),
-        (2, "a".into()),
-        (3, "b".into()),
-        (4, "empty".into()),
-    ];
+    let layers = ["a", "b", "a", "b", "empty"].map(|name| JoinedLayer {
+        name: name.into(),
+        order: FeatureOrder::Input,
+    });
     let cache = test_gzip_cache();
     let opts = ExportOptions::default();
-    let bounds = TileCoord::new(0, 0, 0).bounds();
+    let bounds = tile_box(TileCoord::new(0, 0, 0));
     let diagnostics = crate::diagnostics::Diagnostics::silent();
-    JOINT_BAND_READS.with(|n| n.set(0));
-    let actual = build_tile_layers(&cache, &layers, &members, &bounds, &opts, &[], &diagnostics);
-    assert_eq!(JOINT_BAND_READS.with(std::cell::Cell::get), members.len());
+    JOINT_LAYER_READS.with(|n| n.set(0));
+    let actual = build_tile_layers(&cache, &layers, &members, &bounds, &opts, &diagnostics);
+    assert_eq!(JOINT_LAYER_READS.with(std::cell::Cell::get), members.len());
     let mut expected = Vec::new();
-    for (band, name) in [(0, "a"), (1, "b")] {
-        let selected: Vec<_> = members.iter().filter(|m| m.band % 2 == band).collect();
+    for (layer, name) in [(0, "a"), (1, "b")] {
+        let selected: Vec<_> = members.iter().filter(|m| m.layer % 2 == layer).collect();
         let opts = ExportOptions {
             layer_name: name.into(),
             ..opts.clone()
         };
-        expected.extend_from_slice(
-            &build_mvt(&cache, &selected, &bounds, &opts, &[], &diagnostics).data,
-        );
+        expected
+            .extend_from_slice(&build_mvt(&cache, &selected, &bounds, &opts, &diagnostics).data);
     }
     assert_eq!(
         &*actual.data,
@@ -8842,10 +10173,39 @@ fn joined_layer_encoder_groups_members_once() {
     );
 }
 
-/// A wave's buckets hold exactly their members: grown by pushes they
-/// held up to twice their member structs at the export's peak.
+/// Its own export has no tile there, so whether a layer reached the join must
+/// not show: a shard may not hold that layer at all.
 #[test]
-fn wave_buckets_hold_exactly_their_members() {
+fn joined_tile_leaves_out_a_layer_that_draws_nothing() {
+    let speck = Member {
+        layer: 1,
+        id: Some(1),
+        geom: placed(&rect_polygon(1.0, 1.0, 1.001, 1.001)),
+        ..point_member(1.0, 1.0, 1)
+    };
+    let layers = ["drawn", "speck"].map(|name| JoinedLayer {
+        name: name.into(),
+        order: FeatureOrder::Input,
+    });
+    let build = |members: &[Member]| {
+        build_tile_layers(
+            &test_gzip_cache(),
+            &layers,
+            members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions::default(),
+            &crate::diagnostics::Diagnostics::silent(),
+        )
+    };
+    let alone = build(&[point_member(0.0, 0.0, 0)]);
+    let joined = build(&[point_member(0.0, 0.0, 0), speck]);
+    assert_eq!(joined.quantized, 1, "the speck collapses");
+    assert_eq!(joined.data, alone.data);
+}
+
+/// A wave's runs go to their partitions, in order.
+#[test]
+fn wave_buckets_hold_their_partitions_runs() {
     let wave: Vec<Partition> = [(0, 9), (10, 19), (20, 29)]
         .into_iter()
         .map(|(key_lo, key_hi)| Partition {
@@ -8855,21 +10215,38 @@ fn wave_buckets_hold_exactly_their_members() {
             members: 0,
         })
         .collect();
-    let members = (0..29)
+    let runs = (0..29)
         .map(|i| Member {
             key: i,
             ..point_member(0.0, 0.0, i)
         })
+        .map(packed)
         .collect();
-    let buckets = bucket_members(members, &wave);
+    let buckets = bucket_runs(runs, &wave).unwrap();
     assert_eq!(
         buckets.iter().map(Vec::len).collect::<Vec<_>>(),
         [10, 10, 9]
     );
-    assert!(buckets.iter().all(|b| b.capacity() == b.len()));
+    // A key that a damaged spill moved out of its run's partition.
+    let mut run = RunBuilder::default();
+    let props = SharedProps::new(vec![]);
+    for (row, key) in [5, 15].into_iter().enumerate() {
+        let new = NewMember {
+            row,
+            key,
+            seq: row as u64,
+            id: None,
+            bbox: GapBox::NONE,
+            props: props.row_bytes(),
+            geom: NewGeom::Point(geo::Point::new(0.0, 0.0)),
+        };
+        run.push(&new).unwrap();
+    }
+    let run = run.finish(props.names().clone(), plane().grid);
+    assert!(bucket_runs(vec![run], &wave).is_err());
 }
 
-// --- #235: partitioning single-read fan-out pass 2 -----------------------
+// --- the member store (#235, #740) ---------------------------------------
 
 /// Round-trip exactness of the member spill codec: key, seq, every
 /// [`PropertyValue`] variant, and every [`Geometry`] variant, verified
@@ -8944,35 +10321,42 @@ fn member_spill_codec_roundtrip_is_exact() {
             key: tile_key(7, 11, 5) + i as u64,
             seq: u64::MAX - i as u64,
             rank: point_rank(u64::MAX - i as u64),
-            geom: g.into(),
+            geom: placed(&g),
             props: SharedProps::new(props.clone()),
             id,
-            // #745: both the "no predecessor" sentinel and real values.
-            gap: if i % 3 == 0 {
-                GAP_NONE
+            // #745: both the "no box" sentinel and real values.
+            bbox: if i % 3 == 0 {
+                GapBox::NONE
             } else {
-                12_345 * i as u64
+                GapBox::from_words([-1, i32::MIN, i as i32, i32::MAX])
             },
-            band: i as u16,
+            layer: i as u16,
         };
         let mut buf = Vec::new();
         let mut names = SpillNames::default();
         names.register(m.props.names());
-        encode_member(&mut buf, &m, &names);
+        let run = packed(m);
+        run.write(&mut buf, &names);
+        assert_eq!(buf.len(), run.wire_len());
         let mut cur = SpillCursor::new(&buf);
-        let back = decode_member(&mut cur, &names).unwrap();
+        let back = Run::read(&mut cur, &names).unwrap();
         assert!(cur.is_empty(), "trailing bytes after decode (geometry {i})");
+        let mut buf2 = Vec::new();
+        back.write(&mut buf2, &names);
+        assert_eq!(buf, buf2, "re-encoded member bytes differ (geometry {i})");
+        let (m, back) = (
+            unpacked(vec![run]).remove(0),
+            unpacked(vec![back]).remove(0),
+        );
         assert_eq!(back.key, m.key);
         assert_eq!(back.seq, m.seq);
-        assert_eq!((back.gap, back.band), (m.gap, m.band));
+        assert_eq!((back.bbox, back.layer), (m.bbox, m.layer));
         assert_eq!(
             back.id, m.id,
             "feature id must survive the spill (geometry {i})"
         );
         assert_eq!(back.props, m.props);
-        let mut buf2 = Vec::new();
-        encode_member(&mut buf2, &back, &names);
-        assert_eq!(buf, buf2, "re-encoded member bytes differ (geometry {i})");
+        assert_eq!(back.geom, m.geom);
     }
 }
 
@@ -8982,25 +10366,25 @@ fn member_spill_rejects_invalid_utf8() {
         key: 0,
         seq: 0,
         rank: point_rank(0),
-        geom: Geometry::Point(Point::new(0.0, 0.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(0.0, 0.0))),
         props: SharedProps::new(vec![(
             "text".into(),
             PropertyValue::String("utf8-marker".into()),
         )]),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let mut names = SpillNames::default();
     names.register(member.props.names());
     let mut bytes = Vec::new();
-    encode_member(&mut bytes, &member, &names);
+    packed(member).write(&mut bytes, &names);
     let offset = bytes
         .windows(b"utf8-marker".len())
         .position(|w| w == b"utf8-marker")
         .unwrap();
     bytes[offset] = 0xff;
-    assert!(decode_member(&mut SpillCursor::new(&bytes), &names).is_err());
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &names).is_err());
 }
 
 #[test]
@@ -9026,15 +10410,13 @@ fn spill_segment_with_hostile_counts_is_an_error() {
         assert!(decode_segment(&buf, &names).is_err(), "count {count}");
     }
     // A property table id that was never registered.
-    let mut cur = Vec::new();
-    for v in [0u64, 0, 0] {
-        cur.extend_from_slice(&v.to_le_bytes());
-    }
-    cur.extend_from_slice(&0u32.to_le_bytes()); // band
-    cur.push(0); // no feature id
-    cur.extend_from_slice(&7u32.to_le_bytes());
-    cur.extend_from_slice(&0u32.to_le_bytes());
-    assert!(decode_member(&mut SpillCursor::new(&cur), &names).is_err());
+    let mut bytes = Vec::new();
+    let mut known = SpillNames::default();
+    let run = packed(point_member(0.0, 0.0, 0));
+    known.register(&run.names);
+    run.write(&mut bytes, &known);
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &known).is_ok());
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &names).is_err());
 }
 
 /// #427: a `spill_dir` that is not an existing directory fails the
@@ -9078,13 +10460,19 @@ fn member_store_spill_lives_under_spill_dir() {
         1,
         usize::MAX,
     )];
-    let store = MemberStore::new(
+    let mut store = MemberStore::new(
         &plans,
         SinkBacking::Spill,
         MEMBER_STORE_RAM_BUDGET,
         Some(dir.path()),
-    )
-    .unwrap();
+    );
+    store.push(0, 0, weighing(1)).unwrap();
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "no file before a spill"
+    );
+    store.finish_fill().unwrap();
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
         1,
@@ -9096,6 +10484,37 @@ fn member_store_spill_lives_under_spill_dir() {
         0,
         "spill file removed"
     );
+}
+
+/// #870: coarse levels that fit in RAM need no spill folder.
+#[test]
+fn a_small_coarse_store_opens_no_spill_file() {
+    let plans = [plan_with_members(4, &[10], 1)];
+    for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
+        let (_, backing) = coarse_backing(profile, MEMBER_STORE_RAM_BUDGET, false, u64::MAX);
+        let missing = Some(Path::new("/nonexistent"));
+        let mut store = MemberStore::new(&plans, backing.backing, backing.ram_budget, missing);
+        store.resident = backing.resident;
+        store.push(0, 0, weighing(1)).unwrap();
+        store.finish_fill().unwrap();
+        assert_eq!(store.take_wave(0, 0).unwrap().len(), 1);
+    }
+}
+
+/// A spill that cannot be written, as on a full disk, names its folder.
+#[test]
+fn a_failed_spill_write_names_the_spill_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let plans = [plan_with_members(4, &[10], 1)];
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, 1 << 20, Some(dir.path()));
+    store.push(0, 0, weighing(1)).unwrap();
+    store.flush_bucket(0, 0).unwrap();
+    let spill = store.spill.as_mut().unwrap();
+    let read_only = std::fs::File::open(spill.temp.path()).unwrap();
+    spill.writer = std::io::BufWriter::with_capacity(0, read_only);
+    store.push(0, 0, weighing(1)).unwrap();
+    let error = store.flush_bucket(0, 0).unwrap_err().to_string();
+    assert!(error.contains(&*dir.path().to_string_lossy()), "{error}");
 }
 
 /// #815: `bounded` plans a level that takes several waves in a quarter
@@ -9114,7 +10533,7 @@ fn bounded_multi_wave_levels_hold_a_quarter_of_the_members_per_wave() {
                 partition_target: 8_000,
                 ceiling_wave: 4,
                 auto_wave: false,
-                member_bytes: None,
+                member: None,
                 fit_member_bytes: None,
                 profile,
                 budget: MemoryBudget::with_available(None),
@@ -9137,170 +10556,6 @@ fn bounded_multi_wave_levels_hold_a_quarter_of_the_members_per_wave() {
     assert_eq!(plan(32, MemoryProfile::Bounded).partitions.len(), 4);
 }
 
-/// Write a partitioning fixture of `level_geoms` to `path` and fill the
-/// single-read member store from it, every level one wave.
-fn fill_partitioning_fixture(
-    path: &Path,
-    level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)],
-) -> MemberStore {
-    write_partitioning_fixture(path, level_geoms);
-    fill_store(path, MemoryProfile::Auto)
-}
-
-/// Fill the single-read member store from the overview at `path` under
-/// `profile`, every level one wave.
-fn fill_store(path: &Path, profile: MemoryProfile) -> MemberStore {
-    let reader = OverviewReader::open(path).unwrap();
-    let meta = reader.meta().clone();
-    let opts = ExportOptions::default();
-    let diagnostics = crate::diagnostics::Diagnostics::default();
-    let scans = scan_all_levels(
-        &reader,
-        test_band(reader.source()),
-        Crs::Epsg4326,
-        &opts,
-        &ExportTimers::default(),
-        None,
-        None,
-        &diagnostics,
-    )
-    .unwrap();
-    let plans: Vec<LevelPlan> = scans
-        .iter()
-        .enumerate()
-        .map(|(k, scan)| {
-            let zoom = zoom_for_level(&meta, k).unwrap();
-            let partitions = plan_partitions(&scan.tile_counts, zoom, DEFAULT_PARTITION_TARGET);
-            let wave = partitions.len().max(1);
-            LevelPlan::cut(zoom, partitions, wave, usize::MAX)
-        })
-        .collect();
-    fill_member_store(
-        &reader,
-        &FanoutCtx {
-            band: BandRead {
-                profile,
-                ..test_band(reader.source())
-            },
-            crs: Crs::Epsg4326,
-            plans: &plans,
-            opts: &opts,
-            published: &PublishedNames::from_reader(&reader),
-            feature_id: None,
-            timers: &ExportTimers::default(),
-            pins: None,
-        },
-        StoreBacking {
-            backing: SinkBacking::Ram,
-            ram_budget: MEMBER_STORE_RAM_BUDGET,
-            resident: 0,
-        },
-        &diagnostics,
-    )
-    .unwrap()
-}
-
-/// The single-read fill reads each band with the ordered parallel reader
-/// under `auto` and with one reader under `bounded` (#833: it read
-/// through a second, serial reader).
-#[test]
-fn fill_reads_bands_with_the_ordered_reader() {
-    let input = tempfile::NamedTempFile::new().unwrap();
-    let points: Vec<Geometry<f64>> = (0..40_000)
-        .map(|i| {
-            let f = f64::from(i);
-            Geometry::Point(Point::new(
-                -170.0 + (f * 0.0171) % 340.0,
-                -60.0 + (f * 0.0067) % 120.0,
-            ))
-        })
-        .collect();
-    write_mode_fixture(
-        input.path(),
-        &[((0..40_000).collect(), points)],
-        Mode::Partitioning,
-        10_000,
-    );
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(64)
-        .build()
-        .unwrap();
-    let readers = |profile| {
-        pool.install(|| {
-            BAND_READ_WORKERS.with(|w| w.set(0));
-            fill_store(input.path(), profile);
-            BAND_READ_WORKERS.with(std::cell::Cell::get)
-        })
-    };
-    // The auto reader count follows the host's cores: one on one CPU.
-    let several = resolve_pass_read_workers(ReadPass::Build, READ_WORKERS_AUTO) > 1;
-    let auto = readers(MemoryProfile::Auto);
-    assert_eq!(auto > 1, several, "auto filled with {auto} reader(s)");
-    assert_eq!(
-        readers(MemoryProfile::Bounded),
-        1,
-        "bounded keeps one reader"
-    );
-}
-
-/// A row of a partitioning fill that yields no member builds no
-/// properties: only the rows with members do (Codex C2).
-#[test]
-fn partitioning_fill_builds_properties_only_for_rows_with_members() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let square = Geometry::Polygon(geo::Polygon::new(
-        LineString::from(vec![(10.3, 10.3), (10.4, 10.3), (10.4, 10.4), (10.3, 10.3)]),
-        vec![],
-    ));
-    let empty = Geometry::MultiPolygon(geo::MultiPolygon::new(vec![]));
-    let before = PROPS_BUILT.with(std::cell::Cell::get);
-    let store = fill_partitioning_fixture(
-        tmp.path(),
-        &[(vec![0, 1, 2], vec![empty.clone(), square, empty])],
-    );
-    let rows: HashSet<u64> = store
-        .buckets
-        .iter()
-        .flatten()
-        .flatten()
-        .map(|m| m.seq)
-        .collect();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(PROPS_BUILT.with(std::cell::Cell::get) - before, 1);
-}
-
-/// #815: in a partitioning fill a feature that no level clips is held
-/// once. Every level's member of it shares the decoded geometry, where
-/// each level held its own copy (the copies were most of a Moldova
-/// partitioning export's peak heap).
-#[test]
-fn partitioning_fill_holds_an_unclipped_feature_once() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let square = |x: f64, y: f64| {
-        Geometry::Polygon(geo::Polygon::new(
-            LineString::from(vec![(x, y), (x + 0.1, y), (x + 0.1, y + 0.1), (x, y)]),
-            vec![],
-        ))
-    };
-    // Squares well inside one tile at every level's zoom (z2, z4, z6).
-    let store = fill_partitioning_fixture(
-        tmp.path(),
-        &[
-            (vec![0, 1], vec![square(-100.3, 40.3), square(10.3, 10.3)]),
-            (vec![2], vec![square(50.3, -20.3)]),
-            (vec![3], vec![square(-60.3, 5.3)]),
-        ],
-    );
-    let members: Vec<&Member> = store.buckets.iter().flatten().flatten().collect();
-    // At least one member per feature and level it renders at.
-    assert!(members.len() >= 2 + 3 + 4, "{}", members.len());
-    let held: HashSet<*const Geometry<f64>> = members
-        .iter()
-        .map(|m| std::ptr::from_ref::<Geometry<f64>>(&m.geom))
-        .collect();
-    assert_eq!(held.len(), 4, "one geometry per feature");
-}
-
 #[test]
 fn member_store_ram_wave_reuses_its_allocation() {
     let plans = vec![LevelPlan::cut(
@@ -9310,29 +10565,34 @@ fn member_store_ram_wave_reuses_its_allocation() {
         usize::MAX,
     )];
     for backing in [SinkBacking::Ram, SinkBacking::Spill] {
-        let mut store = MemberStore::new(&plans, backing, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+        let mut store = MemberStore::new(&plans, backing, MEMBER_STORE_RAM_BUDGET, None);
         for seq in 0..3 {
             store
                 .push(
                     0,
                     0,
-                    Member {
+                    packed(Member {
                         key: 0,
                         seq,
                         rank: point_rank(seq),
-                        geom: Geometry::Point(Point::new(seq as f64, -1.0)).into(),
+                        geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))),
                         props: SharedProps::new(vec![]),
                         id: None,
-                        gap: GAP_NONE,
-                        band: 0,
-                    },
+                        bbox: GapBox::NONE,
+                        layer: 0,
+                    }),
                 )
                 .unwrap();
         }
-        let allocation = store.buckets[0][0].as_ptr();
-        let members = store.take_wave(0, 0).unwrap();
+        let allocation = store.buckets[0][0][0].buffer();
+        let runs = store.take_wave(0, 0).unwrap();
         assert_eq!(store.buckets[0][0].capacity(), 0, "drained bucket released");
-        assert_eq!(members.as_ptr(), allocation, "no second wave allocation");
+        assert_eq!(
+            runs[0].buffer(),
+            allocation,
+            "no second copy of the members"
+        );
+        let members = unpacked(runs);
         assert_eq!(members.iter().map(|m| m.seq).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(store.buffered_bytes, 0);
         assert_eq!(store.bucket_bytes[0][0], 0);
@@ -9352,29 +10612,28 @@ fn member_store_spill_segments_roundtrip() {
         1,
         usize::MAX,
     )];
-    let mut store =
-        MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
     let mk = |key: u64, seq: u64| Member {
         key,
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(seq as f64, -1.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))),
         props: SharedProps::new(vec![("id".into(), PropertyValue::Int(seq as i64))]),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
-    store.push(0, 0, mk(0, 0)).unwrap();
-    store.push(0, 1, mk(1, 1)).unwrap();
+    store.push(0, 0, packed(mk(0, 0))).unwrap();
+    store.push(0, 1, packed(mk(1, 1))).unwrap();
     // Force a mid-fill flush so wave 0 spans two spill segments.
     store.flush_bucket(0, 0).unwrap();
-    store.push(0, 0, mk(0, 2)).unwrap();
+    store.push(0, 0, packed(mk(0, 2))).unwrap();
     store.finish_fill().unwrap();
     // Also exercise a RAM remainder after the completed spill segments.
-    store.push(0, 0, mk(0, 3)).unwrap();
+    store.push(0, 0, packed(mk(0, 3))).unwrap();
 
-    let w0 = store.take_wave(0, 0).unwrap();
-    let w1 = store.take_wave(0, 1).unwrap();
+    let w0 = unpacked(store.take_wave(0, 0).unwrap());
+    let w1 = unpacked(store.take_wave(0, 1).unwrap());
     assert_eq!(w0.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![0, 2, 3]);
     assert_eq!(w1.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1]);
     assert!(store.buckets[0].iter().all(|bucket| bucket.capacity() == 0));
@@ -9387,38 +10646,206 @@ fn member_store_spill_segments_roundtrip() {
     );
 }
 
-/// The fill-phase budget's per-member cost: the `Member` struct, 16 B per
-/// coordinate, and the packed row's bytes (a tag per column, a 4 B length
-/// and the text for a string, else the 1-8 B payload). The schema table
-/// is shared and not charged (#461).
+/// The budgets' per-member cost: [`MEMBER_PRICE`], the packed geometry and its
+/// share, and the packed row's bytes (a tag per column, a 4 B length and the
+/// text for a string, else the 1-8 B payload). The schema table is shared and
+/// not charged (#461).
 #[test]
-fn member_bytes_estimate_charges_handles_and_payloads() {
-    let m = |props: Vec<(Arc<str>, PropertyValue)>| Member {
-        key: 0,
-        seq: 0,
-        rank: point_rank(0),
-        geom: Geometry::LineString(LineString::from(vec![(0.0, 0.0), (1.0, 1.0)])).into(),
-        props: SharedProps::new(props),
-        id: None,
-        gap: GAP_NONE,
-        band: 0,
+fn a_run_is_priced_by_its_members_payloads() {
+    let geom = placed(&Geometry::LineString(LineString::from(vec![
+        (0.0, 0.0),
+        (1.0, 1.0),
+    ])));
+    let price = |props: Vec<(Arc<str>, PropertyValue)>| {
+        packed(Member {
+            geom: geom.clone(),
+            props: SharedProps::new(props),
+            ..point_member(0.0, 0.0, 0)
+        })
+        .price
     };
-    let base = std::mem::size_of::<Member>() + 2 * 16;
-    assert_eq!(member_bytes_estimate(&m(vec![])), base);
+    let mut bytes = Vec::new();
+    plane().grid.pack(&mut bytes, &geom);
+    // A run of one member holds more than a member's price.
+    let base = size_of::<Run>() + 48 + bytes.len();
+    assert_eq!(price(vec![]), base);
     let long_name: Arc<str> = "a_very_long_property_name".into();
     assert_eq!(
-        member_bytes_estimate(&m(vec![
+        price(vec![
             (long_name, PropertyValue::String("hello world!".into())),
             ("rank".into(), PropertyValue::Int(7)),
-        ])),
+        ]),
         base + (1 + 4 + 12) + (1 + 8)
     );
 }
 
-/// #461: a wave read back from the spill shares one schema table per
-/// distinct column set within a segment, instead of allocating names per
-/// member. Each segment gets its own copy, so the threads decoding
-/// segments do not share one refcount (#803).
+/// #922: a run stores a row's properties, and its geometry where several
+/// tiles hold it whole, once; a clipped piece is its own.
+#[test]
+fn a_run_stores_what_a_rows_members_share_once() {
+    let grid = plane().grid;
+    let packed_line = |x: f64| {
+        let mut bytes = Vec::new();
+        let line = LineString::from(vec![(x, 0.0), (x + 9.0, 1.0)]);
+        grid.pack(&mut bytes, &placed(&Geometry::LineString(line)));
+        bytes
+    };
+    let (whole, piece) = (packed_line(0.0), packed_line(4.0));
+    let rows = [1u64, 2].map(|v| SharedProps::new(vec![("n".into(), PropertyValue::UInt(v))]));
+    let mut run = RunBuilder::default();
+    for (row, props) in rows.iter().enumerate() {
+        for (key, geom) in [
+            (5, NewGeom::Packed(&whole, true)),
+            (3, NewGeom::Packed(&piece, false)),
+            (4, NewGeom::Packed(&whole, true)),
+        ] {
+            let new = NewMember {
+                row,
+                key,
+                seq: row as u64,
+                id: Some(row as u64),
+                bbox: GapBox::NONE,
+                props: props.row_bytes(),
+                geom,
+            };
+            run.push(&new).unwrap();
+        }
+    }
+    let run = run.finish(rows[0].names().clone(), grid);
+    assert_eq!(
+        run.buffer().1,
+        2 * (rows[0].bytes().len() + whole.len() + piece.len())
+    );
+    let members = unpacked(vec![run]);
+    let facts: Vec<_> = members.iter().map(|m| (m.key, m.seq, m.id)).collect();
+    let of = |key, row| (key, row, Some(row));
+    assert_eq!(
+        facts,
+        [of(3, 0), of(3, 1), of(4, 0), of(4, 1), of(5, 0), of(5, 1)]
+    );
+    for m in &members {
+        let bytes = if m.key == 3 { &piece } else { &whole };
+        assert_eq!(m.geom, grid.unpack(bytes).unwrap());
+        assert_eq!(m.props, rows[m.seq as usize]);
+    }
+}
+
+/// #922: what a row's members share is held for few of its tiles, however
+/// large it is, and a run is never charged less than it holds.
+#[test]
+fn a_wide_row_is_not_held_for_every_tile() {
+    let wide = SharedProps::new(vec![(
+        "names".into(),
+        PropertyValue::String("x".repeat(10_000)),
+    )]);
+    let narrow = SharedProps::new(vec![("n".into(), PropertyValue::UInt(1))]);
+    let whole = vec![1u8; 100_000];
+    let tiles = 10_000;
+    for (props, bytes, shared) in [(&wide, &whole[..20], false), (&narrow, &whole[..], true)] {
+        let (mut open, mut runs) = (RunBuilder::default(), Vec::new());
+        for key in 0..tiles {
+            let new = NewMember {
+                row: 0,
+                key,
+                seq: 0,
+                id: Some(0),
+                bbox: GapBox::NONE,
+                props: props.row_bytes(),
+                geom: NewGeom::Packed(bytes, shared),
+            };
+            if !open.fits(&new) {
+                runs.push(open.finish(props.names().clone(), plane().grid));
+            }
+            open.push(&new).unwrap();
+        }
+        runs.push(open.finish(props.names().clone(), plane().grid));
+        assert_eq!(runs.iter().map(Run::len).sum::<usize>(), tiles as usize);
+        let held: usize = runs.iter().map(|r| r.buffer().1).sum();
+        assert!(
+            held < tiles as usize * 100,
+            "{held} bytes in {}",
+            runs.len()
+        );
+        assert!(runs.iter().all(|r| r.price > r.buffer().1 + 56 * r.len()));
+    }
+}
+
+/// #922: a run closes once small, but not between the tiles that share one
+/// large geometry, and takes any member first.
+#[test]
+fn a_run_closes_small_but_keeps_a_shared_geometry_once() {
+    let props = SharedProps::new(vec![("n".into(), PropertyValue::UInt(1))]);
+    let (large, small) = (vec![1u8; 100_000], vec![1u8; 1000]);
+    let new = |row: usize, bytes, shared| NewMember {
+        row,
+        key: 1,
+        seq: row as u64,
+        id: None,
+        bbox: GapBox::NONE,
+        props: props.row_bytes(),
+        geom: NewGeom::Packed(bytes, shared),
+    };
+    let mut run = RunBuilder::default();
+    assert!(run.fits(&new(0, &large, true)));
+    run.push(&new(0, &large, true)).unwrap();
+    assert!(run.fits(&new(0, &large, true)), "stored already");
+    assert!(run.fits(&new(0, &small, false)), "a piece of the same row");
+    assert!(!run.fits(&new(1, &small, false)), "past its size");
+    let mut run = RunBuilder::default();
+    run.push(&new(0, &large[..5000], true)).unwrap();
+    assert!(run.fits(&new(0, &large[..5000], true)), "stored already");
+    assert!(!run.fits(&new(1, &large[..5000], true)));
+    let mut pushed = 1;
+    while run.fits(&new(pushed, &small, false)) {
+        run.push(&new(pushed, &small, false)).unwrap();
+        pushed += 1;
+    }
+    assert_eq!(pushed, 4);
+    let grid = plane().grid;
+    assert_eq!(run.finish(props.names().clone(), grid).len(), pushed);
+    assert!(run.is_empty(), "room for another");
+}
+
+/// A spill file cut short or overwritten is an error, not a panic or a tile.
+#[test]
+fn a_damaged_spill_file_is_an_error() {
+    let plans = [LevelPlan::cut(
+        0,
+        vec![Partition {
+            key_lo: 0,
+            key_hi: 0,
+            bbox: PruneRegion::of(TileBounds::new(0.0, 0.0, 1.0, 1.0)),
+            members: 2,
+        }],
+        1,
+        usize::MAX,
+    )];
+    for damage in [None, Some(false), Some(true)] {
+        let mut store = MemberStore::new(&plans, SinkBacking::Spill, 1, None);
+        for seq in 0..2 {
+            let run = packed(point_member(0.0, 0.0, seq));
+            store.push(0, 0, run).unwrap();
+        }
+        store.finish_fill().unwrap();
+        let file = store.spill.as_ref().unwrap().temp.as_file();
+        let len = file.metadata().unwrap().len();
+        match damage {
+            None => {}
+            Some(false) => file.set_len(len - 1).unwrap(),
+            Some(true) => {
+                std::io::Write::write_all(&mut &*file, &vec![0xff; len as usize]).unwrap();
+            }
+        }
+        assert_eq!(
+            store.take_wave(0, 0).is_err(),
+            damage.is_some(),
+            "{damage:?}"
+        );
+    }
+}
+
+/// #461: members of equal column sets share one schema table in a tile, and
+/// each run keeps its own column set through the spill.
 #[test]
 fn member_store_spill_reload_shares_schema_tables() {
     let plans = vec![LevelPlan::cut(
@@ -9427,17 +10854,16 @@ fn member_store_spill_reload_shares_schema_tables() {
         1,
         usize::MAX,
     )];
-    let mut store =
-        MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
     let mk = |seq: u64, props: Vec<(Arc<str>, PropertyValue)>| Member {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(seq as f64, 0.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))),
         props: SharedProps::new(props),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let full = |seq: u64| {
         mk(
@@ -9448,37 +10874,34 @@ fn member_store_spill_reload_shares_schema_tables() {
             ],
         )
     };
-    store.push(0, 0, full(0)).unwrap();
+    store.push(0, 0, packed(full(0))).unwrap();
     // A null `name` puts `rank` at position 0.
     store
-        .push(0, 0, mk(1, vec![("rank".into(), PropertyValue::Int(1))]))
+        .push(
+            0,
+            0,
+            packed(mk(1, vec![("rank".into(), PropertyValue::Int(1))])),
+        )
         .unwrap();
-    store.push(0, 0, full(2)).unwrap();
+    store.push(0, 0, packed(full(2))).unwrap();
     store.flush_bucket(0, 0).unwrap();
-    store.push(0, 0, full(3)).unwrap();
+    store.push(0, 0, packed(full(3))).unwrap();
     store.finish_fill().unwrap();
 
-    let w = store.take_wave(0, 0).unwrap();
+    let runs = store.take_wave(0, 0).unwrap();
+    let w = TileRuns::new(runs).unpack(0..4).unwrap();
     assert_eq!(
         w.iter().map(|m| m.seq).collect::<Vec<_>>(),
         vec![0, 1, 2, 3]
     );
-    let names: Vec<_> = w[0].props.names().iter().map(|n| &**n).collect();
-    assert_eq!(names, ["name", "rank"]);
-    assert_eq!(
-        w[1].props.names().len(),
-        1,
-        "the null-shifted row's own table"
-    );
+    let names = |i: usize| w[i].props.names().iter().map(|n| &**n).collect::<Vec<_>>();
+    assert_eq!(names(0), ["name", "rank"]);
+    assert_eq!(names(1), ["rank"], "the null-shifted row's own table");
+    assert_eq!(names(3), names(0));
     assert!(
-        Arc::ptr_eq(w[0].props.names(), w[2].props.names()),
-        "equal tables share one handle within a segment"
+        Arc::ptr_eq(w[2].props.names(), w[3].props.names()),
+        "equal tables share one handle"
     );
-    assert!(
-        !Arc::ptr_eq(w[0].props.names(), w[3].props.names()),
-        "each segment copies its tables"
-    );
-    assert_eq!(w[0].props.names(), w[3].props.names());
     assert_eq!(
         w[3].props.iter().next().unwrap().1.to_owned(),
         PropertyValue::String("f3".into())
@@ -9487,8 +10910,7 @@ fn member_store_spill_reload_shares_schema_tables() {
 
 /// #740: a flushed bucket larger than [`SPILL_SEGMENT_MEMBERS`] is cut
 /// into segments that are encoded and decoded in parallel; the wave comes
-/// back whole, in push order, at its exact length, and still sharing one
-/// name handle per property name across every segment.
+/// back whole, in push order.
 /// The member store's fill buffer is priced from the members it has
 /// measured, not the 128 MiB model: once one segment's worth is pushed,
 /// it narrows to two whole segments per bucket at their mean size, and
@@ -9501,22 +10923,23 @@ fn member_store_buffer_is_priced_from_measured_members() {
         1,
         usize::MAX,
     )];
-    let mut store =
-        MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
     let member = |seq: u64| Member {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(seq as f64, 0.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
-    let per_member = member_bytes_estimate(&member(0));
+    let per_member = packed(member(0)).price;
     let n = 20 * SPILL_SEGMENT_MEMBERS;
     for seq in 0..n as u64 {
-        store.push(0, (seq % 3) as usize, member(seq)).unwrap();
+        store
+            .push(0, (seq % 3) as usize, packed(member(seq)))
+            .unwrap();
         if seq + 1 == SPILL_SEGMENT_MEMBERS as u64 {
             assert_eq!(
                 store.buffer,
@@ -9527,10 +10950,22 @@ fn member_store_buffer_is_priced_from_measured_members() {
     }
     assert!(store.buffer < MEMBER_STORE_RAM_BUDGET);
     assert!(store.spilled_bytes() > 0, "a full buffer must spill");
+    // The level groups hold members at that measured size too, and at the
+    // footers' estimate before anything is measured.
+    let priced = Some(MemberPrice::flat(9_999));
+    assert_eq!(
+        held_member_bytes(Some(&store), priced),
+        Some(per_member as u64)
+    );
+    let dearer = priced.map(|p| p.at_least(Some(20_000)));
+    assert_eq!(held_member_bytes(Some(&store), dearer), Some(20_000));
+    let empty = MemberStore::new(&plans, SinkBacking::Ram, 0, None);
+    assert_eq!(held_member_bytes(Some(&empty), priced), Some(4_999));
+    assert_eq!(held_member_bytes(None, None), None);
     store.finish_fill().unwrap();
     let mut seen = 0;
     for wave in 0..3 {
-        let w = store.take_wave(0, wave).unwrap();
+        let w = unpacked(store.take_wave(0, wave).unwrap());
         assert!(w.iter().all(|m| m.seq % 3 == wave as u64));
         seen += w.len();
     }
@@ -9545,8 +10980,7 @@ fn member_store_parallel_segments_roundtrip_in_order() {
         1,
         usize::MAX,
     )];
-    let mut store =
-        MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
     let n = 2 * SPILL_SEGMENT_MEMBERS + 5;
     for seq in 0..n as u64 {
         let name: Arc<str> = format!("p{}", seq % 3).into();
@@ -9554,16 +10988,16 @@ fn member_store_parallel_segments_roundtrip_in_order() {
             .push(
                 0,
                 0,
-                Member {
+                packed(Member {
                     key: 0,
                     seq,
                     rank: point_rank(seq),
-                    geom: Geometry::Point(Point::new(seq as f64, 0.0)).into(),
+                    geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))),
                     props: SharedProps::new(vec![(name, PropertyValue::UInt(seq))]),
                     id: None,
-                    gap: GAP_NONE,
-                    band: 0,
-                },
+                    bbox: GapBox::NONE,
+                    layer: 0,
+                }),
             )
             .unwrap();
     }
@@ -9572,111 +11006,10 @@ fn member_store_parallel_segments_roundtrip_in_order() {
         store.spill.as_ref().unwrap().segments[0][0].len() >= 3,
         "the bucket must span several segments"
     );
-    let w = store.take_wave(0, 0).unwrap();
-    assert_eq!((w.len(), w.capacity()), (n, n));
+    let w = unpacked(store.take_wave(0, 0).unwrap());
+    assert_eq!(w.len(), n);
     assert!(w.iter().enumerate().all(|(i, m)| m.seq == i as u64
         && m.props.iter().next().unwrap().1.to_owned() == PropertyValue::UInt(i as u64)));
-    for m in &w[3..] {
-        let first = &w[(m.seq % 3) as usize].props.names()[0];
-        assert!(Arc::ptr_eq(&m.props.names()[0], first), "seq {}", m.seq);
-    }
-}
-
-/// Rich 3-level **partitioning** fixture for the #235 byte-equality tests:
-/// per-band mixes of points, seam-crossing lines, and multi-tile polygons
-/// with tiny row groups so bands span several row groups and coarse
-/// features genuinely fan into finer levels' render sets.
-#[cfg(test)]
-fn partitioning_equivalence_fixture(path: &Path) {
-    let (wide, concave, wiggly) = equivalence_shapes();
-    let big_box = Geometry::Polygon(geo::Polygon::new(
-        LineString::from(vec![
-            (-20.0, -20.0),
-            (20.0, -20.0),
-            (20.0, 20.0),
-            (-20.0, 20.0),
-            (-20.0, -20.0),
-        ]),
-        vec![],
-    ));
-    write_partitioning_fixture(
-        path,
-        &[
-            // Level 0 (z2): spread points + a continent-scale polygon.
-            (
-                vec![0, 1, 2],
-                vec![
-                    Geometry::Point(Point::new(-120.0, 40.0)),
-                    Geometry::Point(Point::new(120.0, -40.0)),
-                    big_box,
-                ],
-            ),
-            // Level 1 (z4): a seam-crossing line + points + concave poly.
-            (
-                vec![3, 4, 5, 6],
-                vec![
-                    wide,
-                    Geometry::Point(Point::new(0.0, 0.0)),
-                    Geometry::Point(Point::new(-119.5, 39.5)),
-                    concave,
-                ],
-            ),
-            // Level 2 (z6): dense line + clustered points.
-            (
-                vec![7, 8, 9, 10],
-                vec![
-                    wiggly,
-                    Geometry::Point(Point::new(-118.0, 34.0)),
-                    Geometry::Point(Point::new(2.0, 48.0)),
-                    Geometry::Point(Point::new(-117.5, 33.8)),
-                ],
-            ),
-        ],
-    );
-}
-
-/// #235: the partitioning single-read fan-out pass 2 must produce a
-/// byte-identical archive (and equal report) to the legacy per-level
-/// wave-read pass 2 it replaces — under both member-store backings, and
-/// with a tiny partition target plus explicit narrow waves so many
-/// partitions and multiple waves per level actually form.
-#[test]
-fn partitioning_single_read_pass2_matches_legacy() {
-    let tin = tempfile::NamedTempFile::new().unwrap();
-    partitioning_equivalence_fixture(tin.path());
-    for (target, wave) in [(1usize, 1usize), (1, 3), (DEFAULT_PARTITION_TARGET, 2)] {
-        let opts = ExportOptions {
-            layer_name: "ref".to_string(),
-            partition_wave: wave,
-            ..Default::default()
-        };
-        let t_legacy = tempfile::NamedTempFile::new().unwrap();
-        let r_legacy =
-            export_pmtiles_impl(tin.path(), t_legacy.path(), &opts, target, true, None).unwrap();
-        let legacy_bytes = std::fs::read(t_legacy.path()).unwrap();
-        for backing in [SinkBacking::Ram, SinkBacking::Spill] {
-            let t_new = tempfile::NamedTempFile::new().unwrap();
-            let r_new = export_pmtiles_impl(
-                tin.path(),
-                t_new.path(),
-                &opts,
-                target,
-                false,
-                Some(backing),
-            )
-            .unwrap();
-            assert_eq!(
-                std::fs::read(t_new.path()).unwrap(),
-                legacy_bytes,
-                "single-read ({backing:?}, target {target}, wave {wave}) \
-                 archive diverges from legacy pass 2"
-            );
-            assert_eq!(r_new.zooms, r_legacy.zooms);
-            assert_eq!(r_new.total_tiles, r_legacy.total_tiles);
-            assert_eq!(r_new.total_tile_features, r_legacy.total_tile_features);
-            assert_eq!(r_new.oversized_tiles, r_legacy.oversized_tiles);
-        }
-    }
 }
 
 /// A 40×40 grid of touching 0.5° squares spanning several z4 and many z6
@@ -9704,8 +11037,8 @@ fn coverage_bands(bands: usize) -> Vec<(Vec<i64>, Vec<Geometry<f64>>)> {
 }
 
 /// #745: every merging valve gives the same bytes whatever the partition
-/// target or wave width, and the partitioning single-read pass 2 gives
-/// the same bytes as the legacy wave read under both store backings.
+/// target or wave width, and a level's store the bytes of the per-wave
+/// reads under both backings.
 /// Gaps reset at each row group, and the small row groups here make
 /// those resets fall inside tiles and partitions.
 #[test]
@@ -9720,20 +11053,15 @@ fn merging_valves_are_partition_and_path_invariant() {
             ..Default::default()
         };
 
-        // Duplicating: every level holds the whole grid.
-        let dup = tempfile::NamedTempFile::new().unwrap();
+        // Every level holds the whole grid.
+        let whole = tempfile::NamedTempFile::new().unwrap();
         let grid = coverage_bands(1).remove(0);
-        write_mode_fixture(
-            dup.path(),
-            &[grid.clone(), grid.clone(), grid],
-            Mode::Duplicating,
-            97,
-        );
+        write_grouped_fixture(whole.path(), &[grid.clone(), grid.clone(), grid], 97);
         let t_many = tempfile::NamedTempFile::new().unwrap();
         let t_one = tempfile::NamedTempFile::new().unwrap();
         let r_many =
-            export_pmtiles_with_partition_target(dup.path(), t_many.path(), &opts(1), 1).unwrap();
-        let r_one = export_pmtiles(dup.path(), t_one.path(), &opts(16)).unwrap();
+            export_pmtiles_with_partition_target(whole.path(), t_many.path(), &opts(1), 1).unwrap();
+        let r_one = export_pmtiles(whole.path(), t_one.path(), &opts(16)).unwrap();
         assert!(
             r_one.merged_features > 0,
             "{valve:?}: the valve must merge here"
@@ -9758,30 +11086,30 @@ fn merging_valves_are_partition_and_path_invariant() {
         assert_eq!(
             std::fs::read(t_many.path()).unwrap(),
             std::fs::read(t_one.path()).unwrap(),
-            "{valve:?}: duplicating archives diverge across partition targets"
+            "{valve:?}: the archives diverge across partition targets"
         );
         assert_eq!(r_many.zooms, r_one.zooms, "{valve:?}");
 
-        // Partitioning: three bands; single-read vs legacy.
-        let part = tempfile::NamedTempFile::new().unwrap();
-        write_mode_fixture(part.path(), &coverage_bands(3), Mode::Partitioning, 97);
+        // Three levels of a third each, by per-wave reads and from the store.
+        let thirds = tempfile::NamedTempFile::new().unwrap();
+        write_grouped_fixture(thirds.path(), &coverage_bands(3), 97);
         for (target, wave) in [(1usize, 1usize), (1, 3), (DEFAULT_PARTITION_TARGET, 2)] {
-            let t_legacy = tempfile::NamedTempFile::new().unwrap();
-            let r_legacy = export_pmtiles_impl(
-                part.path(),
-                t_legacy.path(),
+            let t_per_wave = tempfile::NamedTempFile::new().unwrap();
+            let r_per_wave = export_pmtiles_impl(
+                thirds.path(),
+                t_per_wave.path(),
                 &opts(wave),
                 target,
                 true,
                 None,
             )
             .unwrap();
-            assert!(r_legacy.merged_features > 0, "{valve:?}");
-            let legacy_bytes = std::fs::read(t_legacy.path()).unwrap();
+            assert!(r_per_wave.merged_features > 0, "{valve:?}");
+            let per_wave_bytes = std::fs::read(t_per_wave.path()).unwrap();
             for backing in [SinkBacking::Ram, SinkBacking::Spill] {
                 let t_new = tempfile::NamedTempFile::new().unwrap();
                 let r_new = export_pmtiles_impl(
-                    part.path(),
+                    thirds.path(),
                     t_new.path(),
                     &opts(wave),
                     target,
@@ -9791,38 +11119,14 @@ fn merging_valves_are_partition_and_path_invariant() {
                 .unwrap();
                 assert_eq!(
                     std::fs::read(t_new.path()).unwrap(),
-                    legacy_bytes,
-                    "{valve:?}: single-read ({backing:?}, target {target}, wave {wave}) \
-                     diverges from legacy"
+                    per_wave_bytes,
+                    "{valve:?}: the store ({backing:?}, target {target}, wave {wave}) \
+                     diverges from the per-wave reads"
                 );
-                assert_eq!(r_new.zooms, r_legacy.zooms, "{valve:?}");
+                assert_eq!(r_new.zooms, r_per_wave.zooms, "{valve:?}");
             }
         }
     }
-}
-
-/// #235: the production partitioning path (auto backing) is partition- and
-/// wave-invariant, mirroring `partitioned_export_is_partition_invariant`
-/// for the new pass 2.
-#[test]
-fn partitioning_export_is_partition_invariant() {
-    let tin = tempfile::NamedTempFile::new().unwrap();
-    partitioning_equivalence_fixture(tin.path());
-    let opts = ExportOptions {
-        layer_name: "ref".to_string(),
-        ..Default::default()
-    };
-    let t_many = tempfile::NamedTempFile::new().unwrap();
-    let t_one = tempfile::NamedTempFile::new().unwrap();
-    let r_many = export_pmtiles_with_partition_target(tin.path(), t_many.path(), &opts, 1).unwrap();
-    let r_one = export_pmtiles(tin.path(), t_one.path(), &opts).unwrap();
-    assert_eq!(
-        std::fs::read(t_many.path()).unwrap(),
-        std::fs::read(t_one.path()).unwrap(),
-        "partitioning archives diverge across partition targets"
-    );
-    assert_eq!(r_many.zooms, r_one.zooms);
-    assert_eq!(r_many.total_tiles, r_one.total_tiles);
 }
 
 #[test]
@@ -9883,6 +11187,7 @@ fn coalescing_generalization(renames: Option<BTreeMap<String, String>>) -> Gener
         }),
         renamed_columns: renames,
         zoom_ceiling: None,
+        source_subset: false,
     }
 }
 
@@ -9960,15 +11265,10 @@ fn write_typed_counter_fixture(
         fields.push(Field::new(name, DataType::Int32, false));
     }
     fields.push(geometry_field());
+    let name = counter.name().clone();
     fields.push(counter);
     let schema = Arc::new(Schema::new(fields));
-    let specs: Vec<LevelSpec> = (0..counts.len())
-        .map(|k| LevelSpec::new(gsd((2 + 2 * k) as u8), Some((2 + 2 * k) as u8)))
-        .collect();
-    let mut opts = OverviewWriterOptions::new(Mode::Duplicating, specs);
-    opts.generalization = Some(generalization);
-    let mut writer = OverviewWriter::create(path, &schema, opts).unwrap();
-    for (k, level_counts) in counts.iter().enumerate() {
+    let batches = counts.iter().map(|level_counts| {
         let n = level_counts.len();
         let geoms: Vec<Geometry<f64>> = (0..n)
             .map(|i| if i % 2 == 0 { a.clone() } else { b.clone() })
@@ -9981,15 +11281,14 @@ fn write_typed_counter_fixture(
         }
         columns.push(Arc::new(build_geometry_array(&geoms).to_array_ref()));
         columns.push(level_counts.clone());
-        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
-        assert_eq!(
-            writer
-                .write_level(k, Some(n), std::iter::once(batch))
-                .unwrap(),
-            LevelWriteOutcome::Written
-        );
-    }
-    writer.finish().unwrap();
+        RecordBatch::try_new(schema.clone(), columns).unwrap()
+    });
+    let file = Levels {
+        per_level: &[&name],
+        generalization: Some(generalization),
+        ..Levels::every_other(counts.len())
+    };
+    write_levels(path, file, batches);
 }
 
 /// Two-level fixture whose footer says coalescing was on and whose
@@ -10023,7 +11322,7 @@ fn coalesced_count_is_not_exported_when_it_is_1_everywhere() {
     assert_eq!(names, vec!["id"], "coalesced_count leaked into the tiles");
 
     // ... and the layer must not advertise it either.
-    let reader = OverviewReader::open(tin.path()).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
     let published = PublishedNames::from_reader(&reader);
     let fields = field_metadata(
         reader.schema(),
@@ -10076,8 +11375,8 @@ fn coalesced_count_explicit_include_overrides_suppression() {
     assert_eq!(names, vec!["coalesced_count"]);
 
     // ... and the layer advertises it.
-    let reader = OverviewReader::open(tin.path()).unwrap();
-    let geom_idx = reader.resolved_schema().geometry_index().unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
+    let geom_idx = reader.geometry_index();
     let published = PublishedNames::from_reader(&reader)
         .with_selection(
             reader.schema(),
@@ -10147,7 +11446,6 @@ fn decoded_coalesced_counts(pmtiles: &Path) -> Vec<(u8, Option<i64>)> {
 /// chains keeps the counter with the merged count.
 #[test]
 fn coalesced_count_is_left_off_canonical_tiles_and_kept_where_chains_merged() {
-    use tylertoo_io::test_support::ArrowWriter;
     let dir = tempfile::tempdir().unwrap();
     let (input, overview, out) = (
         dir.path().join("lines.parquet"),
@@ -10167,41 +11465,9 @@ fn coalesced_count_is_left_off_canonical_tiles_and_kept_where_chains_merged() {
         let y = -60.0 + f64::from(l) * 35.0;
         geoms.push(line(&[(-120.0, y), (-60.0, y + 5.0), (0.0, y - 3.0)]));
     }
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("geometry", DataType::Binary, false),
-    ]));
-    let wkb: Vec<Vec<u8>> = geoms
-        .iter()
-        .map(|g| crate::wkb::geometry_to_wkb(g).unwrap())
-        .collect();
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int64Array::from((0..wkb.len() as i64).collect::<Vec<_>>())),
-            Arc::new(arrow_array::BinaryArray::from(
-                wkb.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap();
-    let geo_meta = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["LineString"]}}
-    });
-    let props = tylertoo_io::test_support::WriterProperties::builder()
-        .set_key_value_metadata(Some(vec![tylertoo_io::KeyValue::new(
-            "geo".to_string(),
-            geo_meta.to_string(),
-        )]))
-        .build();
-    let mut w =
-        ArrowWriter::try_new(std::fs::File::create(&input).unwrap(), schema, Some(props)).unwrap();
-    w.write(&batch).unwrap();
-    w.close().unwrap();
+    write_wkb_input(&input, &geoms, "LineString");
 
-    let opts = crate::overview::convert::ConvertOptions::default().with_levels(
+    let opts = crate::overview::convert::ConvertOptions::pre_964().with_levels(
         crate::overview::convert::LevelPlan::ZoomRange {
             min_zoom: 1,
             max_zoom: 12,
@@ -10243,10 +11509,10 @@ fn suppressed_counter_frees_its_name_for_a_renamed_source_column() {
         Some("coalesced_count_"),
     );
 
-    let reader = OverviewReader::open(tin.path()).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
     let published = PublishedNames::from_reader(&reader);
     let schema = reader.schema();
-    let names: Vec<String> = property_columns(schema, geometry_index(schema).unwrap(), &published)
+    let names: Vec<String> = property_columns(schema, reader.geometry_index(), &published)
         .into_iter()
         .map(|(_, n)| n)
         .collect();
@@ -10255,7 +11521,7 @@ fn suppressed_counter_frees_its_name_for_a_renamed_source_column() {
         vec!["id", "coalesced_count"],
         "the withheld counter no longer occupies its name"
     );
-    let fields = field_metadata(schema, geometry_index(schema), &published);
+    let fields = field_metadata(schema, Some(reader.geometry_index()), &published);
     assert_eq!(
         fields.get("coalesced_count").map(String::as_str),
         Some("Number")
@@ -10284,7 +11550,7 @@ fn point_count_is_exported_even_when_it_is_1_everywhere() {
     let names = exported_property_names(tin.path());
     assert_eq!(names, vec!["id", "point_count"], "point_count must stay");
 
-    let reader = OverviewReader::open(tin.path()).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
     let published = PublishedNames::from_reader(&reader);
     let fields = field_metadata(
         reader.schema(),
@@ -10297,30 +11563,6 @@ fn point_count_is_exported_even_when_it_is_1_everywhere() {
     );
 }
 
-#[test]
-fn invalid_cluster_count_type_is_reported_before_reading_data() {
-    use arrow_array::Int32Array;
-    let input = tempfile::NamedTempFile::new().unwrap();
-    write_typed_counter_fixture(
-        input.path(),
-        clustering_generalization(),
-        Field::new("point_count", DataType::Int32, false),
-        &[Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef],
-        None,
-    );
-    let report = crate::overview::check::validate_file(input.path()).unwrap();
-    assert_eq!(
-        report.check_passed("cluster_point_count_column"),
-        Some(false)
-    );
-    assert_eq!(report.check_passed("cluster_sum_invariant"), None);
-    let error = OverviewReader::open(input.path()).unwrap_err();
-    assert!(
-        error.to_string().contains("cluster_point_count_column"),
-        "{error}"
-    );
-}
-
 /// The footer names the counter column, but only the converter's own
 /// `coalesced_count` may be withheld: a footer pointing the name at a
 /// real data column must not make the export drop that column.
@@ -10328,50 +11570,16 @@ fn invalid_cluster_count_type_is_reported_before_reading_data() {
 fn footer_cannot_redirect_suppression_onto_a_data_column() {
     let tin = tempfile::NamedTempFile::new().unwrap();
     let mut generalization = coalescing_generalization(None);
-    generalization
-        .coalescing
-        .as_mut()
-        .unwrap()
-        .coalesced_count_column = "id".to_string();
-    // Two rows per level, so `id` is 0/1: its max really is 1.
+    let coalescing = generalization.coalescing.as_mut().unwrap();
+    coalescing.coalesced_count_column = "ones".to_string();
     write_counter_fixture(
         tin.path(),
         generalization,
-        "coalesced_count",
+        "ones",
         &[vec![1, 1], vec![1, 1]],
         None,
     );
-    let error = OverviewReader::open(tin.path()).unwrap_err();
-    assert!(
-        error.to_string().contains("coalesce_count_column"),
-        "{error}"
-    );
-}
-
-/// A nullable counter contradicts the coalescing provenance. Both entry
-/// points must reject it before publication can suppress any property.
-#[test]
-fn nullable_coalesced_count_is_rejected_as_invalid_provenance() {
-    use arrow_array::Int32Array;
-
-    let tin = tempfile::NamedTempFile::new().unwrap();
-    write_typed_counter_fixture(
-        tin.path(),
-        coalescing_generalization(None),
-        Field::new("coalesced_count", DataType::Int32, true),
-        &[
-            Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
-            Arc::new(Int32Array::from(vec![Some(1), Some(1)])) as ArrayRef,
-        ],
-        None,
-    );
-    let report = crate::overview::check::validate_file(tin.path()).unwrap();
-    assert_eq!(report.check_passed("coalesce_count_column"), Some(false));
-    let error = OverviewReader::open(tin.path()).unwrap_err();
-    assert!(
-        error.to_string().contains("coalesce_count_column"),
-        "{error}"
-    );
+    assert_eq!(exported_property_names(tin.path()), ["id", "ones"]);
 }
 
 /// #399: a foreign writer's `UInt32` `coalesced_count` is compared as
@@ -10394,8 +11602,8 @@ fn unsigned_coalesced_count_is_not_withheld() {
         ],
         None,
     );
-    let reader = OverviewReader::open(tin.path()).unwrap();
-    assert_eq!(reader.int_column_max("coalesced_count"), None);
+    let reader = OverviewFile::open(tin.path()).unwrap();
+    assert!(!reader.is_one_everywhere("coalesced_count"));
     let names = exported_property_names(tin.path());
     assert_eq!(names, vec!["coalesced_count", "id"]);
 }
@@ -10624,7 +11832,7 @@ fn a_sharded_tile_buffer_is_governed_by_the_universal_cap() {
     .unwrap();
 }
 
-/// #371, end to end: an overview file written before the ceiling existed
+/// #371, end to end: another writer's overview file
 /// can record an out-of-range zoom in its level metadata. Nothing derives
 /// that zoom, so the GSD check never sees it — the export itself has to
 /// refuse the file rather than write an archive whose z33 tile ids are
@@ -10633,31 +11841,13 @@ fn a_sharded_tile_buffer_is_governed_by_the_universal_cap() {
 fn export_rejects_a_level_whose_recorded_zoom_is_above_the_ceiling() {
     let a = Geometry::Point(Point::new(-120.0, 40.0));
     let schema = Arc::new(source_schema());
-    let specs = vec![
-        LevelSpec::new(gsd(2), Some(2)),
-        // What an older tylertoo would happily have written.
-        LevelSpec::new(gsd(4), Some(33)),
-    ];
+    let file = Levels {
+        levels: vec![(gsd(2), Some(2)), (gsd(4), Some(33))],
+        ..Levels::every_other(2)
+    };
     let tin = tempfile::NamedTempFile::new().unwrap();
-    let mut writer = OverviewWriter::create(
-        tin.path(),
-        &schema,
-        OverviewWriterOptions::new(Mode::Duplicating, specs),
-    )
-    .unwrap();
-    for k in 0..2 {
-        assert_eq!(
-            writer
-                .write_level(
-                    k,
-                    Some(1),
-                    std::iter::once(batch(&schema, &[0], std::slice::from_ref(&a))),
-                )
-                .unwrap(),
-            LevelWriteOutcome::Written
-        );
-    }
-    writer.finish().unwrap();
+    let level = batch(&schema, &[0], std::slice::from_ref(&a));
+    write_levels(tin.path(), file, [level.clone(), level]);
 
     let tout = tempfile::NamedTempFile::new().unwrap();
     let err = export_pmtiles(tin.path(), tout.path(), &ExportOptions::default())
@@ -10676,14 +11866,11 @@ fn export_rejects_a_level_whose_recorded_zoom_is_above_the_ceiling() {
     );
 }
 
-/// #506 follow-up (F1): `OverviewsMeta::validate` only requires `gsd` to
+/// #506 follow-up (F1): the footer's own check only requires `gsd` to
 /// be strictly decreasing across levels, not that the derived ZOOM is
 /// distinct — two GSDs close enough to round to the same integer zoom
-/// both pass it. Pre-#506 this silently wrote that zoom's tiles twice,
-/// clobbering directory entries with no error (both levels shared the
-/// same row-major key); post-#506 it instead trips the writer's
-/// ascending-tile-id `debug_assert!`. Either way it must be a clean,
-/// named `ExportError`, caught before any scan runs.
+/// both pass it. It must be a clean, named `ExportError`, caught before any
+/// scan runs.
 #[test]
 fn export_rejects_levels_whose_derived_zooms_collide() {
     // Guard the fixture's own premise: both GSDs must round to z4 and
@@ -10713,27 +11900,13 @@ fn export_rejects_levels_whose_derived_zooms_collide() {
     let schema = Arc::new(source_schema());
     // No explicit zoom on either level: both derive from gsd, and both
     // derive to z4.
-    let specs = vec![LevelSpec::new(gsd_a, None), LevelSpec::new(gsd_b, None)];
+    let file = Levels {
+        levels: vec![(gsd_a, None), (gsd_b, None)],
+        ..Levels::every_other(2)
+    };
     let tin = tempfile::NamedTempFile::new().unwrap();
-    let mut writer = OverviewWriter::create(
-        tin.path(),
-        &schema,
-        OverviewWriterOptions::new(Mode::Duplicating, specs),
-    )
-    .unwrap();
-    for k in 0..2 {
-        assert_eq!(
-            writer
-                .write_level(
-                    k,
-                    Some(1),
-                    std::iter::once(batch(&schema, &[0], std::slice::from_ref(&a))),
-                )
-                .unwrap(),
-            LevelWriteOutcome::Written
-        );
-    }
-    writer.finish().unwrap();
+    let level = batch(&schema, &[0], std::slice::from_ref(&a));
+    write_levels(tin.path(), file, [level.clone(), level]);
 
     let tout = tempfile::NamedTempFile::new().unwrap();
     let err = export_pmtiles(tin.path(), tout.path(), &ExportOptions::default())
@@ -10962,11 +12135,20 @@ fn feature_id_conflicts_with_feature_order_on_the_same_column() {
     .unwrap_err();
     assert!(matches!(
         err,
-        ExportError::FeatureIdColumn {
+        ExportError::Config(ConfigError::FeatureIdColumn {
             column,
             reason: FeatureIdColumnProblem::ConflictsWithFeatureOrder,
-        } if column == "id"
+        }) if column == "id"
     ));
+    let err = export_with_feature_id(
+        tmp.path(),
+        ExportOptions {
+            feature_id: Some("id".to_string()),
+            ..ExportOptions::default().with_string_properties(vec!["id".into()])
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("--string-property"), "{err}");
 }
 
 /// An unknown column and a non-integer column (the fixture's string
@@ -11027,22 +12209,16 @@ fn feature_id_column_named_in_exclude_property_still_works() {
 }
 
 /// Write an overview whose `id` column is nullable Int64, one batch per
-/// level, in `mode`, with two-row row groups (so several row groups per
+/// level, with two-row row groups (so several row groups per
 /// level, some of which the statistics short-circuit can skip).
-fn write_nullable_id_fixture(path: &Path, mode: Mode, levels: &[Vec<Option<i64>>]) {
+fn write_nullable_id_fixture(path: &Path, levels: &[Vec<Option<i64>>]) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, true),
         Field::new("name", DataType::Utf8, false),
         geometry_field(),
     ]));
-    let specs: Vec<LevelSpec> = (0..levels.len())
-        .map(|k| LevelSpec::new(gsd((2 + 2 * k) as u8), Some((2 + 2 * k) as u8)))
-        .collect();
-    let mut opts = OverviewWriterOptions::new(mode, specs);
-    opts.max_row_group_size = 2;
-    let mut writer = OverviewWriter::create(path, &schema, opts).unwrap();
     let mut n = 0usize;
-    for (k, ids) in levels.iter().enumerate() {
+    let batches = levels.iter().enumerate().map(|(k, ids)| {
         let geoms: Vec<Geometry<f64>> = (0..ids.len())
             .map(|i| {
                 let t = (n + i) as f64;
@@ -11051,7 +12227,7 @@ fn write_nullable_id_fixture(path: &Path, mode: Mode, levels: &[Vec<Option<i64>>
             .collect();
         n += ids.len();
         let names: Vec<String> = (0..ids.len()).map(|i| format!("f{k}_{i}")).collect();
-        let batch = RecordBatch::try_new(
+        RecordBatch::try_new(
             schema.clone(),
             vec![
                 Arc::new(Int64Array::from(ids.clone())),
@@ -11059,24 +12235,20 @@ fn write_nullable_id_fixture(path: &Path, mode: Mode, levels: &[Vec<Option<i64>>
                 Arc::new(build_geometry_array(&geoms).to_array_ref()),
             ],
         )
-        .unwrap();
-        assert_eq!(
-            writer
-                .write_level(k, Some(ids.len()), std::iter::once(batch))
-                .unwrap(),
-            LevelWriteOutcome::Written
-        );
-    }
-    writer.finish().unwrap();
+        .unwrap()
+    });
+    let file = Levels {
+        row_group_rows: 2,
+        ..Levels::every_other(levels.len())
+    };
+    write_levels(path, file, batches);
 }
 
 /// S2-2: a bad id anywhere in the file -- here in the FINEST level --
-/// fails the export before the output is created, naming the true
-/// overview-file row and its level, in both modes and on both pass-2
-/// engines (the partitioning single-read fan-out and the legacy per-wave
-/// read).
+/// fails the export before the output is created, naming its input row and
+/// its level, with and without per-wave reads.
 #[test]
-fn feature_id_bad_value_fails_up_front_with_the_overview_row_and_level() {
+fn feature_id_bad_value_fails_up_front_with_the_input_row_and_level() {
     let good = |base: i64, n: i64| (base..base + n).map(Some).collect::<Vec<_>>();
     let cases: [(Option<i64>, InvalidFeatureIdReason); 2] = [
         (None, InvalidFeatureIdReason::Null),
@@ -11087,63 +12259,64 @@ fn feature_id_bad_value_fails_up_front_with_the_overview_row_and_level() {
             },
         ),
     ];
-    for mode in [Mode::Duplicating, Mode::Partitioning] {
-        for (bad, reason) in cases.clone() {
-            // Level 0: 3 rows, level 1: 4 rows, level 2: 5 rows with the
-            // bad value at index 3 => overview-file row 3 + 4 + 3 = 10.
-            let mut finest = good(100, 5);
-            finest[3] = bad;
-            let levels = vec![good(0, 3), good(10, 4), finest];
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("ov.parquet");
-            write_nullable_id_fixture(&input, mode, &levels);
-            let opts = ExportOptions {
-                feature_id: Some("id".to_string()),
-                ..Default::default()
-            };
-            for legacy in [false, true] {
-                let out = dir.path().join(format!("out-{legacy}.pmtiles"));
-                let err = export_pmtiles_impl(
-                    &input,
-                    &out,
-                    &opts,
-                    DEFAULT_PARTITION_TARGET,
-                    legacy,
-                    None,
-                )
-                .unwrap_err();
-                match &err {
-                    ExportError::InvalidFeatureId {
-                        column,
-                        level,
-                        zoom,
-                        row,
-                        reason: got,
-                    } => {
-                        assert_eq!(column, "id");
-                        assert_eq!((*level, *zoom, *row), (2, 6, 10), "{mode:?}: {err}");
-                        assert_eq!(got, &reason);
-                    }
-                    other => panic!("{mode:?}: unexpected {other:?}"),
+    for (bad, reason) in cases.clone() {
+        // Level 0: 3 rows, level 1: 4 rows, level 2: 5 rows with the
+        // bad value at index 3 => input row 3 + 4 + 3 = 10.
+        let mut finest = good(100, 5);
+        finest[3] = bad;
+        let levels = vec![good(0, 3), good(10, 4), finest];
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("ov.parquet");
+        write_nullable_id_fixture(&input, &levels);
+        let opts = ExportOptions {
+            feature_id: Some("id".to_string()),
+            ..Default::default()
+        };
+        for per_wave in [false, true] {
+            let out = dir.path().join(format!("out-{per_wave}.pmtiles"));
+            let err = export_pmtiles_impl(
+                &input,
+                &out,
+                &opts,
+                DEFAULT_PARTITION_TARGET,
+                per_wave,
+                None,
+            )
+            .unwrap_err();
+            match &err {
+                ExportError::InvalidFeatureId {
+                    column,
+                    level,
+                    zoom,
+                    row,
+                    reason: got,
+                } => {
+                    assert_eq!(column, "id");
+                    assert_eq!((*level, *zoom, *row), (2, 6, 10), "{err}");
+                    assert_eq!(got, &reason);
                 }
-                assert!(err.to_string().contains("row 10 of the overview file"));
-                let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name().into_string().unwrap())
-                    .filter(|n| n.starts_with("out-"))
-                    .collect();
-                assert!(
-                    leftovers.is_empty(),
-                    "{mode:?}: nothing may be written before the check fails: {leftovers:?}"
-                );
+                other => panic!("unexpected {other:?}"),
             }
+            assert!(
+                err.to_string().contains(
+                    "at input row 10 (from 0, in the data that was converted; level 2, z6)"
+                ),
+                "{err}"
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.starts_with("out-"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "nothing may be written before the check fails: {leftovers:?}"
+            );
         }
     }
 }
 
-/// The same fixture with only valid ids exports, and the ids survive the
-/// partitioning single-read fan-out under both member-store backings
-/// (the spill codec carries them) byte-identically to the legacy path.
+/// A wave that skips row groups still names each row by its input row.
 #[test]
 fn pruned_export_waves_keep_distinct_source_row_addresses() {
     let input = tempfile::NamedTempFile::new().unwrap();
@@ -11155,7 +12328,7 @@ fn pruned_export_waves_keep_distinct_source_row_addresses() {
         },
     )
     .to_polygon();
-    write_mode_fixture(
+    write_grouped_fixture(
         input.path(),
         &[
             (
@@ -11173,17 +12346,13 @@ fn pruned_export_waves_keep_distinct_source_row_addresses() {
                 ],
             ),
         ],
-        Mode::Duplicating,
         1,
     );
-    let reader = OverviewReader::open(input.path()).unwrap();
-    assert_eq!(reader.num_row_groups(), 4);
-    assert_eq!(
-        reader
-            .selected_row_groups(1, Some([-157.5, -90.0, -90.0, 156.0]))
-            .unwrap(),
-        vec![2]
-    );
+    let reader = OverviewFile::open(input.path()).unwrap();
+    assert_eq!(reader.row_groups(1, None).len(), 4);
+    let west = boxed(-157.5, -80.0, -90.0, 80.0);
+    let wave = (&[west][..], file_plane(&reader));
+    assert_eq!(reader.row_groups(1, Some(wave)), [0, 2]);
     let output = tempfile::NamedTempFile::new().unwrap();
     let report = export_pmtiles_impl(
         input.path(),
@@ -11209,18 +12378,20 @@ fn pruned_export_waves_keep_distinct_source_row_addresses() {
     assert_eq!(losses[0].feature_id, Some(200));
 }
 
+/// The ids survive a level's store under both backings (the spill codec
+/// carries them), to the bytes of the per-wave reads.
 #[test]
-fn feature_id_partitioning_single_read_matches_legacy_under_both_backings() {
+fn feature_ids_survive_the_level_store_under_both_backings() {
     let tin = tempfile::NamedTempFile::new().unwrap();
-    partitioning_equivalence_fixture(tin.path());
+    equivalence_fixture(tin.path());
     let opts = ExportOptions {
         feature_id: Some("id".to_string()),
-        partition_wave: 2,
+        partition_wave: 1,
         ..Default::default()
     };
-    let t_legacy = tempfile::NamedTempFile::new().unwrap();
-    export_pmtiles_impl(tin.path(), t_legacy.path(), &opts, 1, true, None).unwrap();
-    let legacy_bytes = std::fs::read(t_legacy.path()).unwrap();
+    let t_waves = tempfile::NamedTempFile::new().unwrap();
+    export_pmtiles_impl(tin.path(), t_waves.path(), &opts, 1, true, None).unwrap();
+    let wave_bytes = std::fs::read(t_waves.path()).unwrap();
     let t_plain = tempfile::NamedTempFile::new().unwrap();
     export_pmtiles_impl(
         tin.path(),
@@ -11236,7 +12407,7 @@ fn feature_id_partitioning_single_read_matches_legacy_under_both_backings() {
     .unwrap();
     assert_ne!(
         std::fs::read(t_plain.path()).unwrap(),
-        legacy_bytes,
+        wave_bytes,
         "--feature-id must change the tiles (ids + the id tag moved out)"
     );
     for backing in [SinkBacking::Ram, SinkBacking::Spill] {
@@ -11244,8 +12415,8 @@ fn feature_id_partitioning_single_read_matches_legacy_under_both_backings() {
         export_pmtiles_impl(tin.path(), t_new.path(), &opts, 1, false, Some(backing)).unwrap();
         assert_eq!(
             std::fs::read(t_new.path()).unwrap(),
-            legacy_bytes,
-            "single-read ({backing:?}) diverges from legacy with --feature-id"
+            wave_bytes,
+            "{backing:?} diverges from the per-wave reads with --feature-id"
         );
     }
 }
@@ -11328,25 +12499,6 @@ fn batch_geometry_index_uses_the_file_resolved_name() {
     ));
 }
 
-/// #675 review: a footer naming a different geometry column than the
-/// name heuristic is flagged; an attribute the heuristic would pick, or
-/// agreement, is not.
-#[test]
-fn geometry_name_disagreement_flags_only_another_geometry_column() {
-    let stale = geometry_schema(&[("centroid", true), ("geom", true)], Some("centroid"));
-    assert_eq!(geometry_name_disagreement(&stale, 0), Some("geom"));
-    let pinned = geometry_schema(&[("centroid", true), ("geom", true)], Some("geom"));
-    assert_eq!(geometry_name_disagreement(&pinned, 1), None);
-    let shape = geometry_schema(&[("geom_type", false), ("SHAPE", true)], Some("SHAPE"));
-    assert_eq!(
-        geometry_name_disagreement(&shape, 1),
-        None,
-        "geom_type is no geometry"
-    );
-    let lone = geometry_schema(&[("id", false), ("footprint", true)], Some("footprint"));
-    assert_eq!(geometry_name_disagreement(&lone, 1), None);
-}
-
 // -------------------------------------------------------------------------
 // Publication metadata (name / description / attribution)
 // -------------------------------------------------------------------------
@@ -11398,7 +12550,7 @@ fn assert_park_metadata(map: &serde_json::Map<String, serde_json::Value>, ctx: &
 #[test]
 fn export_writes_publication_metadata_without_touching_tiles() {
     let input = tempfile::NamedTempFile::new().unwrap();
-    level_group_fixture(input.path(), Mode::Duplicating);
+    level_group_fixture(input.path());
     let dir = tempfile::tempdir().unwrap();
     let plain = ExportOptions {
         layer_name: "parks".to_string(),
@@ -11438,7 +12590,7 @@ fn export_writes_publication_metadata_without_touching_tiles() {
 #[test]
 fn interrupted_export_salvage_keeps_publication_metadata() {
     let input = tempfile::NamedTempFile::new().unwrap();
-    level_group_fixture(input.path(), Mode::Duplicating);
+    level_group_fixture(input.path());
     let opts = ExportOptions {
         layer_name: "groups".to_string(),
         partition_wave: 6,
@@ -11526,72 +12678,27 @@ fn oversized_publication_metadata_fails_before_reading_input() {
     assert!(!out.exists() && !out.with_extension("pmtiles.partial").exists());
 }
 
-/// #750: the coverage fill seeded one zoom below the finest level is
-/// lifted zoom by zoom to the coarsest level, and every coarser level
-/// draws it. The pyramid's per-zoom line reports the area it built.
+/// #870: without simplification the coarse levels' members are larger than
+/// the finest level's mean, which prices them. A measured member raises the
+/// price, waiting and encoding, and never lowers it.
 #[test]
-fn coverage_fill_is_lifted_to_every_coarser_level() {
-    let logging = crate::test_log::install();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overview.parquet");
-    let host = Geometry::Point(Point::new(12.0, 42.0));
-    let field = Geometry::Polygon(
-        geo::Rect::new(
-            geo::coord! { x: 10.0, y: 40.0 },
-            geo::coord! { x: 15.0, y: 45.0 },
-        )
-        .to_polygon(),
-    );
-    // Levels at z2, z4 and z6: the fill seeds at z5 from the z6 field.
-    write_fixture(
-        &path,
-        &[
-            (vec![0], vec![host.clone()]),
-            (vec![0], vec![host]),
-            (vec![1], vec![field]),
-        ],
-    );
-    crate::test_log::take_thread_lines();
-    let report = export_pmtiles(
-        &path,
-        dir.path().join("out.pmtiles"),
-        &ExportOptions {
-            coverage_fill: true,
-            ..ExportOptions::default()
-        },
-    )
-    .unwrap();
-    let fill = |zoom: u8| {
-        report
-            .zooms
-            .iter()
-            .find(|z| z.zoom == zoom)
-            .map(|z| z.fill_polygons)
+fn a_measured_member_raises_its_price_and_never_lowers_it() {
+    let price = MemberPrice {
+        held: 615,
+        encode: 1_295,
+        measured: 300,
     };
-    assert!(fill(2) > Some(0), "{:?}", report.zooms);
-    assert!(fill(4) > Some(0), "{:?}", report.zooms);
-    if logging {
-        let lines = crate::test_log::take_thread_lines();
-        let z2 = lines
-            .iter()
-            .find(|l| l.contains("coverage fill z2:"))
-            .expect("the pyramid logs z2");
-        assert!(
-            z2.contains("z2: 1 tiles") && !z2.contains("area 0 "),
-            "{z2}"
-        );
-        let summary = lines
-            .iter()
-            .find(|l| l.contains("vertices lifted"))
-            .expect("the fill logs its summary");
-        let vertices: usize = summary
-            .split(" vertices lifted")
-            .next()
-            .and_then(|head| head.rsplit(' ').next())
-            .and_then(|n| n.parse().ok())
-            .expect("a vertex count");
-        assert!(vertices > 0, "{summary}");
-    }
+    let dearer = MemberPrice {
+        held: 800,
+        encode: 1_480,
+        measured: 800,
+    };
+    assert_eq!(price.at_least(Some(800)), dearer);
+    assert_eq!(price.at_least(Some(255)), price);
+    assert_eq!(price.at_least(None), price);
+    let budget = MemoryBudget::with_available(Some(1 << 30));
+    let cap = |p| memory_safe_wave_members(Some(p), 0, MemoryProfile::Auto, &budget);
+    assert!(cap(dearer) < cap(price));
 }
 
 /// A level store backing the caller forced is used as is, and the
@@ -11603,7 +12710,8 @@ fn a_forced_level_store_backing_is_used_as_is() {
     let read = LevelRead {
         forced: Some(SinkBacking::Ram),
         ram_budget: 7,
-        member_bytes: Some(100),
+        member: Some(MemberPrice::flat(100)),
+        encoding: 0,
         profile: MemoryProfile::Bounded,
     };
     let (backing, grants) = level_read_backing(read, &plan, &mut budget, 0);
@@ -11626,7 +12734,8 @@ fn a_partly_granted_level_store_keeps_its_grant_resident() {
     let read = LevelRead {
         forced: None,
         ram_budget: 7,
-        member_bytes: Some(100),
+        member: Some(MemberPrice::flat(100)),
+        encoding: 0,
         profile: MemoryProfile::Auto,
     };
     // A 300 kB budget grants the 1,000-member wave and 666 of the
@@ -11644,15 +12753,39 @@ fn a_partly_granted_level_store_keeps_its_grant_resident() {
     assert_eq!(grants[1].bytes(), 66_600);
 }
 
-/// A level whose footer prices its members at zero bytes has no member
-/// size to grant from: it spills whole and holds no grant.
+/// #870: the levels before a store's level may still encode while it fills,
+/// so its wave grant carries their tiles' encode, not only packed members.
 #[test]
-fn a_level_with_zero_byte_members_spills_whole() {
+fn a_level_store_grant_covers_the_tiles_that_encode_while_it_fills() {
     let plan = LevelPlan::cut(4, partitions_with_members(&[1000, 1000]), 1, usize::MAX);
     let read = LevelRead {
         forced: None,
         ram_budget: 7,
-        member_bytes: Some(0),
+        member: Some(MemberPrice {
+            held: 100,
+            encode: 900,
+            measured: 0,
+        }),
+        encoding: 5_000,
+        profile: MemoryProfile::Auto,
+    };
+    let mut budget = MemoryBudget::with_available(Some(1 << 30));
+    let (_, grants) = level_read_backing(read, &plan, &mut budget, 8_000);
+    assert_eq!(grants[0].units, 8_000);
+    assert!(grants[0].bytes() >= 8_000 * 100 + 5_000 * 900);
+    assert_eq!(grants[1].bytes(), 2_000 * 100, "the level waits packed");
+}
+
+/// A level whose member size is unknown has nothing to grant from: it
+/// spills whole and holds no grant.
+#[test]
+fn a_level_of_unknown_member_size_spills_whole() {
+    let plan = LevelPlan::cut(4, partitions_with_members(&[1000, 1000]), 1, usize::MAX);
+    let read = LevelRead {
+        forced: None,
+        ram_budget: 7,
+        member: None,
+        encoding: 0,
         profile: MemoryProfile::Auto,
     };
     let mut budget = MemoryBudget::with_available(Some(300_000));
@@ -11679,6 +12812,29 @@ fn collect_chunks_are_one_per_pool_thread() {
     assert_eq!(rows, [1, 1, 3, 100]);
 }
 
+/// The ranges cover every row once and in order, and a huge row has a range to
+/// itself, so no other row waits for it.
+#[test]
+fn a_huge_row_is_a_clip_range_of_its_own() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let mut first = vec![7];
+    for row in 0..200 {
+        first.push(first[row] + if row == 90 { 1_000_000 } else { 10 });
+    }
+    let ranges = pool.install(|| clip_ranges(&[&first, &[5], &[0, 0, 0]]));
+    assert!(ranges.contains(&(0, 90..91)), "{ranges:?}");
+    let rows = |batch| {
+        let own = ranges.iter().filter(move |(b, _)| *b == batch);
+        own.flat_map(|(_, r)| r.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(0), (0..200).collect::<Vec<_>>());
+    assert_eq!(rows(1), Vec::<usize>::new());
+    assert_eq!(rows(2), [0, 1]);
+}
+
 /// The consumer-thread guard counts every row a chunk collects outside
 /// the pool, so a regression to the serial loop would show.
 #[test]
@@ -11696,17 +12852,16 @@ fn a_chunk_collected_off_the_pool_is_counted() {
     )
     .unwrap();
     let published = PublishedNames::identity();
-    let attrs = AttrColumns::new(&schema, 1, &published, None);
+    let attrs = AttrColumns::new(&schema, 1, &published, None, 0);
     let work = Mutex::new(ExportWorkTally::default());
-    let locator = crate::input_set::StreamRowLocator::new(&[vec![3]], None);
     let input = ChunkInput {
         work: &work,
         wave: &[],
         batch: &batch,
+        geometry: 1,
+        grid: plane().grid,
         attrs: &attrs,
-        row_gaps: &[(0, 0); 3],
-        locator: &locator,
-        first_read: 0,
+        boxes: &[GapBox::NONE; 3],
     };
     let mut items: Vec<TileMembers> = (0..3).map(|_| Vec::new()).collect();
     assert!(rayon::current_thread_index().is_none());
@@ -11734,24 +12889,28 @@ fn a_flush_writes_whole_segments_on_any_pool() {
                 usize::MAX,
             )];
             let mut store =
-                MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None)
-                    .unwrap();
+                MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
             store.buckets[0][0] = (0..2 * SPILL_SEGMENT_MEMBERS as u64)
                 .map(|seq| Member {
                     key: 0,
                     seq,
                     rank: point_rank(seq),
-                    geom: Geometry::Point(Point::new(seq as f64, 0.0)).into(),
+                    geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))),
                     props: SharedProps::new(Vec::new()),
                     id: None,
-                    gap: GAP_NONE,
-                    band: 0,
+                    bbox: GapBox::NONE,
+                    layer: 0,
                 })
+                .map(packed)
                 .collect();
             store.flush_bucket(0, 0).unwrap();
-            store.spill.as_ref().unwrap().segments[0][0]
-                .iter()
-                .map(|s| s.members)
+            std::io::Write::flush(&mut store.spill.as_mut().unwrap().writer).unwrap();
+            let spill = store.spill.as_ref().unwrap();
+            let file = std::fs::read(spill.temp.path()).unwrap();
+            (spill.segments[0][0].iter())
+                .map(|s| &file[s.offset as usize..][..s.len as usize])
+                .map(|bytes| decode_segment(bytes, &spill.names).unwrap())
+                .map(|runs| runs.iter().map(Run::len).sum::<usize>())
                 .collect::<Vec<_>>()
         });
         assert_eq!(
@@ -11764,22 +12923,21 @@ fn a_flush_writes_whole_segments_on_any_pool() {
 /// With no `--feature-id`, even later parallel chunks omit feature ids.
 #[test]
 fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
-    let tb = TileCoord::new(0, 0, 1).bounds();
+    let tb = tile_box(TileCoord::new(0, 0, 1));
     let n = 4096 + 3;
     let members: Vec<Member> = (0..n)
         .map(|i| Member {
             key: 0,
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: Geometry::Point(Point::new(
+            geom: placed(&Geometry::Point(Point::new(
                 -170.0 + (i % 300) as f64 * 0.5,
                 10.0 + (i / 300) as f64 * 0.5,
-            ))
-            .into(),
+            ))),
             props: SharedProps::new(Vec::new()),
             id: None,
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         })
         .collect();
     assert!(encode_in_parallel(&members));
@@ -11788,7 +12946,6 @@ fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
         &members,
         &tb,
         &ExportOptions::default(),
-        &[],
         &crate::diagnostics::Diagnostics::default(),
     );
     let ids: Vec<Option<u64>> = decode_tile(&built.data).layers[0]
@@ -11804,4 +12961,438 @@ fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
 #[test]
 fn stage_logs_keep_the_export_target() {
     assert_eq!(LOG_TARGET, "tylertoo_core::overview::export");
+}
+
+/// #942: `--string-property` writes a 64-bit id as its exact decimal text,
+/// in every row, and advertises the field as `String`. JS clients read MVT
+/// integers as doubles, so an id above 2^53 would otherwise round.
+#[test]
+fn string_property_writes_wide_integers_as_exact_text() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("geoid", DataType::Int64, true),
+        Field::new("cell", DataType::UInt64, true),
+        Field::new("rank", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]));
+    let big = 5_256_304_690_232_033_279_i64;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(big), None])) as ArrayRef,
+            Arc::new(arrow_array::UInt64Array::from(vec![
+                Some(u64::MAX),
+                Some(7),
+            ])),
+            Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
+            Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>; 2])),
+        ],
+    )
+    .unwrap();
+    let published = PublishedNames::identity()
+        .with_string_properties(
+            &schema,
+            3,
+            &["geoid".to_string(), "cell".to_string()],
+            &PropertySelection::default(),
+        )
+        .unwrap();
+    let mut attrs = AttrColumns::new(&schema, 3, &published, None, 0)
+        .extract(&batch)
+        .unwrap();
+    let pairs = |p: &SharedProps| -> Vec<(String, PropertyValue)> {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        pairs(&attrs.props(0)),
+        vec![
+            ("geoid".to_string(), PropertyValue::String(big.to_string())),
+            (
+                "cell".to_string(),
+                PropertyValue::String(u64::MAX.to_string())
+            ),
+            ("rank".to_string(), PropertyValue::Int(1)),
+        ]
+    );
+    // A null stays absent, as for any other column.
+    assert_eq!(
+        pairs(&attrs.props(1)),
+        vec![
+            ("cell".to_string(), PropertyValue::String("7".into())),
+            ("rank".to_string(), PropertyValue::Int(2)),
+        ]
+    );
+    let fields = field_metadata(&schema, Some(3), &published);
+    assert_eq!(fields.get("geoid").map(String::as_str), Some("String"));
+    assert_eq!(fields.get("cell").map(String::as_str), Some("String"));
+    assert_eq!(fields.get("rank").map(String::as_str), Some("Number"));
+}
+
+/// #953: a whole float reads as an integer does. A cell band's sum is a
+/// double, and the feature zooms write the same column as integers.
+#[test]
+fn string_property_writes_whole_floats_without_a_fraction() {
+    let f64s = [
+        (Some(2385.0), Some("2385")),
+        (Some(-0.0), Some("0")),
+        (Some(5e18), Some("5000000000000000000")),
+        (Some(0.5), Some("0.5")),
+        (Some(1e300), Some("1e300")),
+        (Some(f64::NAN), Some("NaN")),
+        (None, None),
+    ];
+    let (values, expected): (Vec<_>, Vec<_>) = f64s.into_iter().unzip();
+    let plain = Arc::new(arrow_array::Float64Array::from(values)) as ArrayRef;
+    let keys = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64));
+    let dictionary = arrow_cast::cast(&plain, &keys).unwrap();
+    for col in [plain, dictionary] {
+        let text = columns::as_text(&col).unwrap();
+        assert_eq!(text.as_string::<i32>().iter().collect::<Vec<_>>(), expected);
+    }
+    let f32s = Arc::new(arrow_array::Float32Array::from(vec![2.0, 0.1])) as ArrayRef;
+    let text = columns::as_text(&f32s).unwrap();
+    let text: Vec<_> = text.as_string::<i32>().iter().flatten().collect();
+    assert_eq!(text, ["2", "0.1"]);
+}
+
+/// #942: `--string-property` names published properties; a name the export
+/// does not publish is a typo and fails before any tile is written.
+#[test]
+fn string_property_rejects_unknown_column() {
+    let schema = Schema::new(vec![
+        Field::new("geoid", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]);
+    let err = PublishedNames::identity()
+        .with_string_properties(
+            &schema,
+            1,
+            &["goeid".to_string()],
+            &PropertySelection::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, ExportError::UnknownStringProperty { name, .. } if name == "goeid"),
+        "{err:?}"
+    );
+}
+
+/// #942: an integer property left as a number is watched for values a
+/// JavaScript MVT decoder reads as a rounded double: past 2^53, or below
+/// -2^52, since a negative int is zigzag-encoded (`2|v| - 1`) and decoded
+/// as a double before the sign is restored. Plain or dictionary-encoded,
+/// 64-bit or an unscaled decimal (scale <= 0), which the encoder writes as
+/// an int. A `--string-property` column reaches the tile as text, so it is
+/// not watched, and nor is a decimal with a fraction.
+#[test]
+fn wide_integer_columns_are_recorded_where_javascript_rounds_them() {
+    use arrow_array::types::Int32Type;
+    use arrow_array::{Decimal128Array, DictionaryArray, Int32Array, UInt64Array};
+
+    let edge = 1_i64 << 53;
+    let neg_edge = -(1_i64 << 52);
+    let uedge = 1_u64 << 53;
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64));
+    let decimal = |values: Vec<Option<i128>>, scale: i8| -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(20, scale)
+                .unwrap(),
+        )
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("at_edge", DataType::Int64, true),
+        Field::new("past_neg", DataType::Int64, true),
+        Field::new("min", DataType::Int64, true),
+        Field::new("u_edge", DataType::UInt64, true),
+        Field::new("u_past", DataType::UInt64, true),
+        Field::new("nulls", DataType::Int64, true),
+        Field::new("dict", dict_type, true),
+        Field::new("as_text", DataType::Int64, true),
+        Field::new("dec_edge", DataType::Decimal128(20, 0), true),
+        Field::new("dec_past", DataType::Decimal128(20, 0), true),
+        Field::new("dec_shifted", DataType::Decimal128(20, -3), true),
+        Field::new("dec_fraction", DataType::Decimal128(20, 2), true),
+        Field::new("geometry", DataType::Binary, true),
+    ]));
+    let dict = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(vec![0, 0]),
+        Arc::new(Int64Array::from(vec![edge + 1])),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(edge), Some(neg_edge)])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(1), Some(neg_edge - 1)])),
+            Arc::new(Int64Array::from(vec![Some(i64::MIN), None])),
+            Arc::new(UInt64Array::from(vec![Some(uedge), Some(0)])),
+            Arc::new(UInt64Array::from(vec![Some(uedge + 1), None])),
+            Arc::new(Int64Array::from(vec![None::<i64>, None])),
+            Arc::new(dict),
+            Arc::new(Int64Array::from(vec![Some(i64::MAX), None])),
+            decimal(vec![Some(edge.into()), Some(neg_edge.into())], 0),
+            decimal(vec![Some(i128::from(edge) + 1), None], 0),
+            // 10^13 × 10^3 = 10^16, past 2^53 once scaled.
+            decimal(vec![Some(10_i128.pow(13)), None], -3),
+            decimal(vec![Some(1 << 60), None], 2),
+            Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>; 2])),
+        ],
+    )
+    .unwrap();
+    let published = PublishedNames::identity()
+        .with_string_properties(
+            &schema,
+            12,
+            &["as_text".to_string()],
+            &PropertySelection::default(),
+        )
+        .unwrap();
+    AttrColumns::new(&schema, 12, &published, None, 0)
+        .extract(&batch)
+        .unwrap();
+    assert_eq!(
+        published.wide_integer_columns(),
+        vec![
+            "dec_past",
+            "dec_shifted",
+            "dict",
+            "min",
+            "past_neg",
+            "u_past"
+        ]
+    );
+}
+
+/// #942: an MVT export whose integer property holds a value past 2^53 says
+/// so once, as a report diagnostic naming the property, however many
+/// levels and batches hold it. `--string-property` on that column silences
+/// it, and the ids within 2^53 of an ordinary export never raise it.
+#[test]
+fn wide_integer_property_is_reported_once_per_export() {
+    use crate::diagnostics::Diagnostic;
+
+    let wide = |report: &ExportReport| -> Vec<(String, usize)> {
+        report
+            .diagnostics
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::WideIntegerProperty { name, count } => Some((name.clone(), *count)),
+                _ => None,
+            })
+            .collect()
+    };
+    let points = |n: usize| -> Vec<Geometry<f64>> {
+        (0..n)
+            .map(|i| Geometry::Point(Point::new(-3.7 + i as f64 * 0.01, 40.0)))
+            .collect()
+    };
+    let big = (1_i64 << 62) + 1;
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(
+        tin.path(),
+        &[
+            (vec![big, big + 1, big + 2], points(3)),
+            (vec![big, big + 1], points(2)),
+        ],
+    );
+    let tout = tempfile::NamedTempFile::new().unwrap();
+    let report = export_pmtiles(tin.path(), tout.path(), &ExportOptions::default()).unwrap();
+    assert_eq!(wide(&report), vec![("id".to_string(), 1)]);
+
+    let as_text = ExportOptions::default().with_string_properties(vec!["id".to_string()]);
+    let report = export_pmtiles(tin.path(), tout.path(), &as_text).unwrap();
+    assert_eq!(wide(&report), vec![]);
+
+    let narrow = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(narrow.path(), &[(vec![1, 2, 3], points(3))]);
+    let report = export_pmtiles(narrow.path(), tout.path(), &ExportOptions::default()).unwrap();
+    assert_eq!(wide(&report), vec![]);
+}
+
+/// #953: GL JS 6.21 and later turns an MLT `BigInt` property into a number,
+/// and every version does so for a feature id, so MLT warns as MVT does.
+#[cfg(feature = "mlt")]
+#[test]
+fn wide_integers_are_reported_for_mlt() {
+    use crate::diagnostics::Diagnostic;
+
+    let big = (1_i64 << 62) + 1;
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(
+        tin.path(),
+        &[(vec![big], vec![Geometry::Point(Point::new(-3.7, 40.0))])],
+    );
+    let tout = tempfile::NamedTempFile::new().unwrap();
+    let mlt = ExportOptions::default().with_tile_format(TileFormat::Mlt);
+    let report = export_pmtiles(tin.path(), tout.path(), &mlt).unwrap();
+    assert!(
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
+        "{:?}",
+        report.diagnostics
+    );
+    let as_id = ExportOptions {
+        feature_id: Some("id".into()),
+        ..mlt
+    };
+    let report = export_pmtiles(tin.path(), tout.path(), &as_id).unwrap();
+    assert!(
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideFeatureId { .. })),
+        "{:?}",
+        report.diagnostics
+    );
+    // MLT holds the value itself, exact to -2^53; MVT's zigzag form is not.
+    let wide = |id: i64, format: TileFormat| {
+        let point = Geometry::Point(Point::new(-3.7, 40.0));
+        write_fixture(tin.path(), &[(vec![id], vec![point])]);
+        let options = ExportOptions::default().with_tile_format(format);
+        let report = export_pmtiles(tin.path(), tout.path(), &options).unwrap();
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. }))
+    };
+    let below = -(1_i64 << 52) - 1;
+    assert!(wide(below, TileFormat::Mvt));
+    assert!(!wide(below, TileFormat::Mlt));
+    assert!(wide(-(1_i64 << 53) - 1, TileFormat::Mlt));
+    // Merged lines give the finest level names of its own.
+    let (lines, overview) = (
+        tempfile::NamedTempFile::new().unwrap(),
+        tempfile::NamedTempFile::new().unwrap(),
+    );
+    let line = |x: f64| LineString::from(vec![(x, 10.0), (x + 5.0, 10.0)]);
+    crate::overview::testutil::write_input_columns(
+        lines.path(),
+        &[0.0, 5.0].map(|x| Some(Geometry::LineString(line(x)))),
+        false,
+        vec![(
+            Field::new("wide", DataType::Int64, false),
+            Arc::new(Int64Array::from(vec![below, below])),
+        )],
+    );
+    let converted = crate::overview::convert::ConvertOptions::pre_964().with_levels(
+        crate::overview::convert::LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 1,
+        },
+    );
+    crate::overview::convert::convert_to_overviews(lines.path(), overview.path(), &converted)
+        .unwrap();
+    for (format, warns) in [(TileFormat::Mvt, true), (TileFormat::Mlt, false)] {
+        let options = ExportOptions::default().with_tile_format(format);
+        let report = export_pmtiles(overview.path(), tout.path(), &options).unwrap();
+        assert!(decoded_coalesced_counts(tout.path()).contains(&(0, Some(2))));
+        assert_eq!(
+            (report.diagnostics.iter())
+                .any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
+            warns,
+            "{format}"
+        );
+    }
+}
+
+/// #953: a `--feature-id` past 2^53 is reported once, however many levels
+/// hold it, and one at 2^53, which a double holds exactly, is not.
+#[test]
+fn wide_feature_id_is_reported_once_past_the_edge() {
+    use crate::diagnostics::Diagnostic;
+
+    let edge = 1_i64 << 53;
+    let point = |x: f64| Geometry::Point(Point::new(x, 40.0));
+    for (fine, expected) in [(edge, 0), (edge + 1, 1)] {
+        let tin = tempfile::NamedTempFile::new().unwrap();
+        write_fixture(
+            tin.path(),
+            &[
+                (vec![fine], vec![point(-3.7)]),
+                (vec![1, fine], vec![point(-3.6), point(-3.7)]),
+            ],
+        );
+        let tout = tempfile::NamedTempFile::new().unwrap();
+        let options = ExportOptions {
+            feature_id: Some("id".into()),
+            ..ExportOptions::default()
+        };
+        let report = export_pmtiles(tin.path(), tout.path(), &options).unwrap();
+        let wide: Vec<_> = (report.diagnostics.iter())
+            .filter(|d| {
+                matches!(
+                    d,
+                    Diagnostic::WideFeatureId { .. } | Diagnostic::WideIntegerProperty { .. }
+                )
+            })
+            .collect();
+        assert_eq!(wide.len(), expected, "{fine}: {wide:?}");
+        if let [event] = wide[..] {
+            assert!(
+                matches!(event, Diagnostic::WideFeatureId { name, count: 1, .. } if name == "id")
+            );
+        }
+    }
+}
+
+/// #922: the batches the scan holds are bounded by bytes, whatever their rows,
+/// and come out of the budget its readers are sized by.
+#[test]
+fn the_scan_holds_few_bytes_of_heavy_rows() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let rows = 5 * 8_192;
+    let rings: Vec<Geometry<f64>> = (0..rows)
+        .map(|i| {
+            let (x, y) = (f64::from(i % 300) - 150.0, f64::from(i / 300) * 0.5 - 40.0);
+            let ring = (0..100).map(|v| {
+                let (sin, cos) = (f64::from(v) * std::f64::consts::TAU / 100.0).sin_cos();
+                (x + cos, y + sin)
+            });
+            Geometry::Polygon(geo::Polygon::new(ring.collect(), vec![]))
+        })
+        .collect();
+    let ids = (0..i64::from(rows)).collect();
+    write_fixture(input.path(), &[(ids, rings)]);
+    let reader = OverviewFile::open(input.path()).unwrap();
+    let limit = usize::try_from(tylertoo_io::decoded_batch_limit()).unwrap();
+    let scan = |available: u64| {
+        let band = BandRead {
+            budget: MemoryBudget::with_available(Some(available)),
+            ..test_band(&reader)
+        };
+        let mut left = band;
+        let (group, queue) = scan_holds(&mut left, &[reader.geometry_index()]).unwrap();
+        assert!(group.max_bytes <= limit);
+        let held = band.budget.remaining() - left.budget.remaining();
+        assert!(held > group.max_bytes as u64, "the queue is charged too");
+        let flushes = SCAN_SIZE_FLUSHES.with(std::cell::Cell::get);
+        let scans = scan_all_levels(
+            &reader,
+            band,
+            file_plane(&reader),
+            &ExportOptions::default(),
+            &ExportTimers::default(),
+            None,
+            None,
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap();
+        let flushes = SCAN_SIZE_FLUSHES.with(std::cell::Cell::get) - flushes;
+        (scans, (group.max_bytes, queue, flushes))
+    };
+    let (light, (bytes, queue, flushes)) = scan(100 << 30);
+    assert_eq!((bytes, queue, flushes), (limit, 4, 1));
+    // A read share smaller than one batch.
+    let (heavy, (_, queue, flushes)) = scan(16 << 20);
+    assert_eq!((queue, flushes), (2, 5), "each batch is a group");
+    assert_eq!(light, heavy);
+}
+
+/// #922: beside the coarse fill, the samples take a quarter of what they do
+/// alone, with a memory limit or without one.
+#[test]
+fn samples_beside_the_fill_take_a_quarter() {
+    for available in [Some(64 << 30), None] {
+        let alone = MemoryBudget::with_available(available);
+        let mut beside = alone;
+        leave_a_quarter(&mut beside);
+        let tiles = |budget| tiles_a_chunk(MemoryProfile::Auto, budget, Price::model(1 << 10));
+        let (alone, beside) = (tiles(&alone), tiles(&beside));
+        assert!(beside.abs_diff(alone / 4) <= 1, "{beside} of {alone}");
+    }
 }

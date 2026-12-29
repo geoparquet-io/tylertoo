@@ -2,7 +2,7 @@
 
 Options and defaults match the CLI. Ground sample distance (GSD) is
 the meters covered by one pixel at a level. See the
-[tuning reference](https://geoparquet-io.github.io/tylertoo/OVERVIEW_TUNING/)
+[tuning reference](https://geoparquet-io.github.io/tylertoo/reference/tuning/)
 for generalization options.
 
 Diagnostics go to Python's `logging` under the `tylertoo_core` logger:
@@ -15,9 +15,10 @@ never reorders rows. `overview()` and `convert()` raise a `UserWarning`
 when the input is not sorted by location.
 
 Advice a caller owes a response to (unsorted input, a disk that may run
-out, a size valve that fell back to `valve_scope="tile"`) is a
-`UserWarning`, not a log record: raised as the call returns, whether
-it succeeds or fails, whatever the logging configuration.
+out, a size valve that fell back to `valve_scope="tile"`, an integer
+property JavaScript clients would round) is a `UserWarning`, not a log
+record: raised as the call returns, whether it succeeds or fails,
+whatever the logging configuration.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from ._tylertoo import (
     overview,
     pyramid,
     serve,
+    shard_job,
     stats,
     strip,
     validate,
@@ -52,10 +54,14 @@ __all__ = [
     "LevelReport",
     "OutOfRangeExemplar",
     "OverviewReport",
+    "PreparedShards",
     "PublicationMetadata",
     "PyramidBandReport",
     "PyramidReport",
     "RemoteFetch",
+    "ShardJobReport",
+    "ShardMergeReport",
+    "ShardedConvertReport",
     "SkippedLevel",
     "SkippedPropertyColumn",
     "SourceLoss",
@@ -71,6 +77,7 @@ __all__ = [
     "overview",
     "pyramid",
     "serve",
+    "shard_job",
     "stats",
     "strip",
     "validate",
@@ -89,7 +96,16 @@ LevelReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
         "compressed_bytes": "int",
     },
 )
-LevelReport.__doc__ = """Counts and sizes for one overview level."""
+LevelReport.__doc__ = """Counts and sizes for one overview level.
+
+Attributes:
+    level: Position among the levels that draw something, from 0, the
+        coarsest.
+    feature_count: Features that draw at this level.
+    vertex_count: Vertices of their geometries at this level.
+    uncompressed_bytes: Size of the level's own columns: its geometry
+        and per-level values.
+    compressed_bytes: Compressed size of the same columns."""
 
 
 SkippedLevel = TypedDict(  # noqa: UP013 - keys describe serialized report data
@@ -147,6 +163,7 @@ _DiagnosticDetails = TypedDict(  # noqa: UP013 - serialized report fields
         "input": "str",
         "total": "int",
         "levels": "list[int]",
+        "zooms": "list[int]",
         "gsd_min": "float",
         "gsd_max": "float",
         "input_features": "int",
@@ -216,11 +233,10 @@ OverviewReport = TypedDict(  # noqa: UP013 - keys describe serialized report dat
         "source_losses": "list[SourceLoss] | SpilledSourceLosses",
         "input_rows": "int",
         "source_row_ranges": "list[tuple[int, int]]",
-        "mode": "Literal['duplicating', 'partitioning']",
         "levels": "list[LevelReport]",
         "skipped_empty_levels": "list[SkippedLevel]",
         "input_features": "int",
-        "total_rows": "int",
+        "drawn_features": "int",
         "total_vertices": "int",
         "total_compressed_bytes": "int",
         "row_groups_total": "int",
@@ -240,6 +256,9 @@ OverviewReport = TypedDict(  # noqa: UP013 - keys describe serialized report dat
 OverviewReport.__doc__ = """Overview output counts, sizes, and input diagnostics.
 
 Attributes:
+    drawn_features: Features that draw at each level, summed over the
+        levels. The file holds each feature once.
+    total_compressed_bytes: Compressed size of all the output's columns.
     skipped_empty_levels: Planned levels with nothing visible.
     row_groups_read: Row groups selected by `bbox` and `filter`.
     antimeridian_suspect_features: Features wider than 180° of
@@ -247,6 +266,7 @@ Attributes:
     out_of_range_features: Features dropped or clipped because
         their coordinates are outside the valid range. Longitude
         past ±180° but within ±540° wraps and is not counted.
+        For EPSG:3857, y is valid up to 89.9° latitude.
     unprojectable_features: Features beyond ±85.05° latitude, which
         Web Mercator cannot tile.
     wrapped_features: Features past ±180° longitude but within
@@ -284,9 +304,6 @@ ZoomReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
         "valve_dropped_features": "int",
         "max_valve_passes": "int",
         "valve_passes": "int",
-        "fill_polygons": "int",
-        "fill_vertices": "int",
-        "fill_shed": "int",
         "stopped_tiles": "int",
         "reduced_extent_tiles": "int",
         "min_reduced_extent": "int | None",
@@ -297,10 +314,11 @@ ZoomReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
 ZoomReport.__doc__ = """Tile and feature counts for one exported zoom.
 
 Attributes:
-    reduced_extent_tiles: Tiles written at a coarser grid by the merge valve.
-    min_reduced_extent: Smallest grid used for those tiles; None otherwise.
+    reduced_extent_tiles: Tiles drawn on a coarser grid by the merge valve.
+    min_reduced_extent: Coarsest grid used for those tiles; None otherwise.
     dropped_merged_features: Whole merged features shed at the extent floor.
-    dropped_merged_sources: Source features carried by those dropped merges.
+    dropped_merged_sources: Source features carried by those dropped merges,
+        also counted in `valve_dropped_features`.
     stopped_tiles: Tiles at this zoom that end their branch, with
         nothing stored below (`variable_depth=True`); 0 otherwise."""
 
@@ -342,7 +360,6 @@ ExportReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
     {
         "diagnostics": "list[Diagnostic]",
         "source_losses": "list[SourceLoss] | SpilledSourceLosses",
-        "mode": "str",
         "min_zoom": "int",
         "max_zoom": "int",
         "zooms": "list[ZoomReport]",
@@ -363,9 +380,10 @@ ExportReport.__doc__ = """Exported tile counts and encoding diagnostics.
 
 Attributes:
     oversized_tiles: Tiles that exceeded a size limit and triggered
-        size reduction.
+        size reduction. The build prints one line with the
+        features joined and left out, and options to keep more.
     over_limit_tiles: Tiles the size valve could not bring under the
-        limit, including one-feature tiles; written as is. Unlike
+        limit; written as is. Unlike
         `oversized_tiles`, counts tiles still over the limit, not all
         tiles that triggered size reduction. The report prints one
         summary line for these tiles; its `tiles_over_limit` diagnostic
@@ -375,10 +393,14 @@ Attributes:
         floor is written over it, with a warning. Merged features are
         never split into their sources.
         `merged_tiles` counts tiles whose lone survivor is merged.
-    merged_features: Tile features merged into a neighbor to fit a
-        size limit (`size_valve="merge"`).
-    valve_dropped_features: Tile features dropped to fit a size
-        limit.
+    merged_features: Tile features absorbed into surviving groups
+        (`size_valve="merge"`). Groups join nearby lines or polygons with
+        similar values and keep one member's ID and columns. Always 0
+        with `size_valve="drop"`.
+    valve_dropped_features: Tile features dropped to fit a size limit,
+        including sources carried by dropped merges. The merge valve
+        drops features only when joining, a coarser grid, and dissolving
+        polygon borders do not suffice.
     encode_dropped_features: Features removed by clipping. A
         nonzero count logs a warning for lost content.
     encode_quantized_features: Features that collapsed at the tile
@@ -444,7 +466,99 @@ Attributes:
     filtered_rows: Input rows `filter` or `bbox` dropped before the
         split, in no layer.
     total_tiles: Distinct tiles in the merged archive.
-    diagnostics: The merge's own diagnostics."""
+    diagnostics: The merge's own diagnostics, and those of the layers in
+        `empty_layers`."""
+
+
+ShardJobReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardJobReport",
+    {
+        "job": "str",
+        "tiles": "int",
+        "duration_secs": "float",
+        "diagnostics": "list[Diagnostic]",
+    },
+)
+ShardJobReport.__doc__ = """One job of a `convert(shards=...)` run.
+
+Attributes:
+    job: `"coarse"`, or `"shard-"` followed by the shard's index.
+    tiles: Tiles in the job's archive.
+    duration_secs: Wall-clock seconds in the run that built this job.
+    diagnostics: The job's warnings and counters.
+
+A job finished by an earlier run reports what it did then."""
+
+
+ShardMergeReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardMergeReport",
+    {
+        "inputs": "int",
+        "tiles_total": "int",
+        "per_zoom_tile_counts": "dict[int, int]",
+        "min_zoom": "int",
+        "max_zoom": "int",
+        "unique_tiles": "int",
+        "bytes_written": "int",
+        "inputs_without_bounds": "list[str]",
+        "metadata": "PublicationMetadata",
+        "metadata_conflicts": "list[str]",
+        "inputs_without_metadata": "list[str]",
+        "duration_secs": "float",
+    },
+)
+ShardMergeReport.__doc__ = """The merge of a `convert(shards=...)` run.
+
+Attributes:
+    inputs: Number of archives merged.
+    tiles_total: Tiles in the output, counting each tile location.
+    per_zoom_tile_counts: Tile counts keyed by zoom.
+    min_zoom: Coarsest zoom declared by inputs that hold tiles.
+    max_zoom: Finest zoom declared by inputs that hold tiles.
+    unique_tiles: Distinct tile bodies written.
+    bytes_written: Bytes of tile data in the output.
+    inputs_without_bounds: Inputs with no usable bounds, excluded
+        from the output's bounds.
+    metadata: Publication metadata written to the output.
+    metadata_conflicts: Name or description fields that inputs
+        disagree on, left out of the output.
+    inputs_without_metadata: Inputs with absent or invalid JSON
+        metadata, which pass on no credit.
+    duration_secs: Wall-clock seconds for the merge."""
+
+
+PreparedShards = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "PreparedShards",
+    {
+        "dir": "str",
+        "jobs": "list[str]",
+    },
+)
+PreparedShards.__doc__ = """What `convert(shard_prepare=True)` prepared.
+
+Attributes:
+    dir: Path of the build directory.
+    jobs: Jobs to pass to `shard_job()`: the coarse job, the data
+        shards, then the merge."""
+
+
+ShardedConvertReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardedConvertReport",
+    {
+        "jobs": "list[ShardJobReport]",
+        "merge": "ShardMergeReport",
+        "diagnostics": "list[Diagnostic]",
+        "duration_secs": "float",
+    },
+)
+ShardedConvertReport.__doc__ = """The report of a `convert(shards=...)` run.
+
+Attributes:
+    jobs: Coarse job first, then data shards in index order.
+        Jobs finished by an earlier run report what they did then.
+    merge: Merge report, with the output's tile counts.
+    diagnostics: Combined job warnings and counters.
+    duration_secs: Wall-clock seconds for this call."""
 
 
 PyramidBandReport = TypedDict(  # noqa: UP013 - keys describe serialized report data

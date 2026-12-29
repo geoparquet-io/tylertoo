@@ -4,7 +4,7 @@ Each rule below used to be checked by the CLI, by the bindings, or by
 both, each with its own copy. Core owns them now; these tests show the
 Python surface raises the same rule, as the same class, before reading
 any input (every input below is missing on purpose). The CLI side is
-``crates/cli/tests/config_rules.rs``.
+``crates/cli/tests/cli_suite/config_rules.rs``.
 """
 
 from __future__ import annotations
@@ -144,19 +144,6 @@ def test_convert_refuses_each_rule_before_reading(
 def test_config_error_is_a_value_error() -> None:
     # Existing `except ValueError` handlers keep working.
     assert issubclass(tylertoo.ConfigError, ValueError)
-
-
-def test_overview_refuses_explicit_coalescing_in_partitioning_mode(
-    tmp_path: Path,
-) -> None:
-    # Q3: formerly a CLI-only check; Python's coalesce_lines=True was inert.
-    with pytest.raises(tylertoo.ConfigError, match="--coalesce-lines requires"):
-        tylertoo.overview(
-            MISSING,
-            str(tmp_path / "o.parquet"),
-            mode="partitioning",
-            coalesce_lines=True,
-        )
 
 
 def test_export_refuses_a_bad_spill_dir_before_reading(tmp_path: Path) -> None:

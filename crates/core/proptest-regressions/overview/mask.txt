@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 652d37f3a59ab77d3997bd78957a11ef7f6cb4a7245e99ecfc7f13a1edbd926b # shrinks to ring = [(0.0, 0.0), (0.0, -37.43809065291234), (-162.3860953314135, -58.07700865794936)], at = 0.8389111846408627, edge = 1, off = 0.0, west = false, crs = Epsg4326

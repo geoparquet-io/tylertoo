@@ -58,6 +58,7 @@ multipolygons
 noding
 nodata
 quadtree
+quadbins?
 minzoom
 basezoom
 tilesets?
@@ -155,7 +156,7 @@ Mato
 Grosso
 Goiás
 Sul
-# Places in the drop-rate measurements (corpus/SWEEPS.md Decision 11)
+# Places in the drop-rate measurements
 Baja
 # Standard acronyms and identifiers readers know without a definition.
 # Uppercase only: Vale.Terms enforces the casing written here.
@@ -179,3 +180,7 @@ WKB
 [Jj]scpd
 NVMe
 Helmert
+Rijkswaterstaat
+Nationaal
+Wegenbestand
+proptest

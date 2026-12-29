@@ -7,8 +7,8 @@
 //! the file when it ends ([`Session`]); no tile waits on another's lock.
 //! Every event carries `ev`, the OS thread id `tid`, and nanoseconds since
 //! the export started on one monotonic clock. Lines are grouped by thread,
-//! not time, between the export's `start` and `end` lines. `context/PROFILING.md` lists
-//! the events and fields; `benchmarks/tile_trace.py` reads them.
+//! not time, between the export's `start` and `end` lines.
+//! `benchmarks/tile_trace.py` reads them.
 //!
 //! Each thread keeps a stack of the traced work it is inside: tiles
 //! ([`tile`]), the closure bodies of nested parallel calls ([`Site::body`]),
@@ -236,8 +236,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(target_os = "linux")]
 fn os_tid() -> u64 {
-    // SAFETY: gettid has no preconditions and cannot fail.
-    u64::try_from(unsafe { libc::gettid() }).unwrap_or(0)
+    // The raw syscall, not libc::gettid(): glibc added that wrapper in 2.30,
+    // and the manylinux2014 wheels link against glibc 2.17.
+    // SAFETY: the gettid syscall takes no arguments and cannot fail.
+    u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap_or(0)
 }
 
 /// `CLOCK_MONOTONIC` now, for lining the trace up with `perf record -k
@@ -843,25 +845,11 @@ impl TileSpan {
 pub(crate) enum Stage {
     Coalesce,
     Build,
-    Quantize,
     Union,
     Finalize,
     Gzip,
-    /// Inside `quantize`: projecting and flattening the parts (its parallel
-    /// `quantize` site included).
-    QProject,
-    /// Inside `quantize`: the counting `strip_box_pairs` sweep.
-    QBoxPairs1,
-    /// Inside `quantize`: the storing sweep (the stored path only).
-    QBoxPairs2,
     /// One feature's geometry encode in a layer build (`encode` closure).
     EncodeGeom,
-    /// Inside a cached encode: cloning parts and cached unions.
-    EClone,
-    /// Inside a cached union: finding the interacting pairs.
-    EPairs,
-    /// Inside a cached encode: the finalized parts to commands.
-    ECommands,
     /// A layer build's serial feature add (tags interned).
     LAdd,
     /// A layer build's `layer.build()` and `finish_tile`.
@@ -871,31 +859,20 @@ pub(crate) enum Stage {
 const STAGES: [(Stage, &str); N_STAGES] = [
     (Stage::Coalesce, "coalesce"),
     (Stage::Build, "build"),
-    (Stage::Quantize, "quantize"),
     (Stage::Union, "union"),
     (Stage::Finalize, "finalize"),
     (Stage::Gzip, "gzip"),
-    (Stage::QProject, "q_project"),
-    (Stage::QBoxPairs1, "q_box_pairs_1"),
-    (Stage::QBoxPairs2, "q_box_pairs_2"),
     (Stage::EncodeGeom, "encode_geom"),
-    (Stage::EClone, "e_clone"),
-    (Stage::EPairs, "e_pairs"),
-    (Stage::ECommands, "e_commands"),
     (Stage::LAdd, "l_add"),
     (Stage::LFinish, "l_finish"),
 ];
 
-const N_STAGES: usize = 15;
+const N_STAGES: usize = 8;
 
 /// Counts a valve pass keeps beside its stage times ([`note`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Count {
-    UnionHit,
-    UnionMiss,
     Repaired,
-    /// A quantized tile took the dense (on-demand sweep) path.
-    Dense,
 }
 
 /// One valve pass's accumulators, shared with the pool threads that run
@@ -904,7 +881,7 @@ pub(crate) enum Count {
 pub(crate) struct PassAcc {
     core: [AtomicU64; N_STAGES],
     wall: [AtomicU64; N_STAGES],
-    counts: [AtomicU64; 4],
+    counts: [AtomicU64; 1],
     largest_component: AtomicU64,
 }
 
@@ -993,7 +970,7 @@ struct PassOpen {
 }
 
 /// Open pass `index` of kind `kind` (`merge`, `drop`, `halve`,
-/// `drop_merged`, `fill`) at `threshold` (the merge gap, the features
+/// `drop_merged`) at `threshold` (the merge gap, the features
 /// kept, or the extent) on this thread's tile.
 #[inline]
 pub(crate) fn pass(kind: &'static str, index: u32, threshold: u64) -> PassSpan {
@@ -1050,10 +1027,7 @@ impl PassSpan {
             "end_ns": end,
             "core_ns": stage_map(&acc.core),
             "wall_ns": stage_map(&acc.wall),
-            "union_hits": acc.counts[Count::UnionHit as usize].load(Relaxed),
-            "union_misses": acc.counts[Count::UnionMiss as usize].load(Relaxed),
             "repaired": acc.counts[Count::Repaired as usize].load(Relaxed),
-            "dense": acc.counts[Count::Dense as usize].load(Relaxed),
             "largest_component_vertices": acc.largest_component.load(Relaxed),
         });
         ctx.fields(&mut v);

@@ -8,10 +8,8 @@ use super::*;
 /// reproducible: a level whose GSD sits between two zooms maps to the nearer
 /// one.
 ///
-/// Fallible since #371: the derivation used to `clamp(0.0, 255.0)`, which let a
-/// fine enough `--gsd` reach z255 with no error and no regard for `--max-zoom`.
-/// A level above [`MAX_ZOOM`] is now rejected, naming the GSD and the zoom it
-/// implies.
+/// Fallible (#371): a level above [`MAX_ZOOM`] is rejected, naming the GSD and
+/// the zoom it implies.
 ///
 /// The degenerate GSDs are told apart rather than lumped into the ceiling
 /// message (#371). A GSD of `0`, a negative one, or `NaN` is not a ground
@@ -29,7 +27,7 @@ use super::*;
 /// Returns [`ExportError::LevelGsdNotFinitePositive`] for a GSD that is zero,
 /// negative, or NaN, and [`ExportError::LevelZoomAboveCeiling`] for a level
 /// whose zoom is above [`MAX_ZOOM`].
-pub fn zoom_for_level(meta: &OverviewsMeta, level_idx: usize) -> Result<u8, ExportError> {
+pub(super) fn zoom_for_level(meta: &LevelsMeta, level_idx: usize) -> Result<u8, ExportError> {
     let level = &meta.levels[level_idx];
     let implied: i64 = match level.zoom {
         Some(z) => i64::from(z),
@@ -73,7 +71,7 @@ pub fn zoom_for_level(meta: &OverviewsMeta, level_idx: usize) -> Result<u8, Expo
 /// #506 follow-up — see the call site in `export_pmtiles_impl`). Pulled out
 /// of it to keep that function under clippy's function-length ceiling.
 pub(super) fn resolve_level_zooms(
-    meta: &OverviewsMeta,
+    meta: &LevelsMeta,
     num_levels: usize,
 ) -> Result<Vec<u8>, ExportError> {
     let level_zooms: Vec<u8> = (0..num_levels)
@@ -120,19 +118,25 @@ pub(super) const DEFAULT_PARTITION_TARGET: usize = 32_768;
 /// of 4, quiet host).
 pub(super) const BOUNDED_MULTI_WAVE_TARGET_PERCENT: usize = 25;
 
-/// How far past its largest wave, in permille, a level group's members in
-/// flight may run, so the next wave or level is collected and starts
-/// encoding while the last partitions before it finish (#815). A bounded
-/// multi-wave level is planned with this slack priced in ([`plan_level`]),
-/// so the overlap stays inside the collect grant; under `auto` and `speed`
-/// every group takes it, within the members [`MemoryPhase::ExportCollect`]
-/// affords ([`level_group_member_cap`]). Slack 0, 12.5% and 50% gave the
+/// How far past its largest wave, in permille, a `bounded` level group's
+/// members in flight may run, so the next wave is collected and starts
+/// encoding while the last partitions before it finish (#815). A multi-wave
+/// level is planned with this slack priced in ([`plan_level`]), so the
+/// overlap stays inside the collect grant. Slack 0, 12.5% and 50% gave the
 /// same NZ wall; this is the middle.
 pub(super) const WAVE_SLACK_PERMILLE: usize = 125;
 
 /// `members` plus the [`WAVE_SLACK_PERMILLE`] slack on them.
 pub(super) fn with_wave_slack(members: usize) -> usize {
     members.saturating_add(members.saturating_mul(WAVE_SLACK_PERMILLE) / 1000)
+}
+
+/// The most members that fit `cap` with their slack; no cap stays none.
+fn without_wave_slack(cap: usize) -> usize {
+    if cap == usize::MAX {
+        return cap;
+    }
+    (cap as u128 * 1000 / (1000 + WAVE_SLACK_PERMILLE as u128)).max(1) as usize
 }
 
 /// Sentinel for [`ExportOptions::partition_wave`] requesting automatic sizing.
@@ -142,9 +146,7 @@ pub(super) fn with_wave_slack(members: usize) -> usize {
 /// the caller having to know the box (#293).
 pub const PARTITION_WAVE_AUTO: usize = 0;
 
-/// Lower clamp for the auto-sized partition wave. Matches the historical
-/// hard-coded width (#228): auto never schedules *narrower* than the tuned
-/// baseline, so a small box behaves exactly as before.
+/// Lower clamp for the auto-sized partition wave.
 pub const PARTITION_WAVE_MIN: usize = 6;
 
 /// The run's memory budget, as export probes it (#788): the cached
@@ -170,15 +172,11 @@ pub(super) fn export_collect_bytes(profile: MemoryProfile, budget: &MemoryBudget
 /// per-level estimate ([`memory_safe_wave_members`], #311) cannot be computed
 /// (finest-level row size unknown).
 ///
-/// Measured (2026-07, #293 benchmark, germany-segments 19.2M-feature z14
-/// band): widening 6 → 16 lifted peak RSS 588 → 848 MiB, i.e. ~26 MiB per
-/// wave slot. It was calibrated on **lines** and does **not** generalize: on
-/// dense finest-zoom polygon data a single dense tile is one partition holding
-/// millions of members, so the true per-slot transient runs ~120× this (#311,
-/// Brazil field boundaries: ~7.5 GiB/slot). That is why the binding memory
-/// guard is now the per-level [`memory_safe_wave_members`], which caps the
-/// members a wave actually holds ([`cut_waves`], #876); this constant survives only
-/// as the coarse upfront ceiling and the last-resort fallback.
+/// Calibrated on lines. A single dense polygon tile can be one partition
+/// holding millions of members, so the binding memory guard is the per-level
+/// [`memory_safe_wave_members`], which caps the members a wave actually holds
+/// ([`cut_waves`], #876). This constant is only the coarse upfront ceiling and
+/// the last-resort fallback.
 pub(super) const PARTITION_SLOT_TRANSIENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// In-memory inflation applied to the finest level's mean **stored**
@@ -196,59 +194,136 @@ pub(super) const MEMBER_MEMORY_INFLATION: u64 = 2;
 /// before any property (#665): the `Member` struct (128 B), allocator slack,
 /// and its share of the full-tile MVT build in [`build_mvt`].
 ///
-/// The stored-bytes term alone under-counted points about 5×. Measured
-/// (2026-11-16, release build, aarch64, `export-pmtiles` of a z0 overview
-/// holding every one of 200k and 2M world-spread points, no tile caps, peak
-/// RSS slope between the two sizes), in bytes per row stored in the overview
-/// and per member resident. Properties are packed row buffers (#874), so
-/// they cost their bytes, not a slot, a string and tag entries each:
-///
-/// | shape | stored | properties | measured | estimate |
-/// |---|---|---|---|---|
-/// | Overture-shaped, four properties | 115 | 4 | 618 | 934 |
-/// | the same, `--exclude-all-properties` | 115 | 0 | 460 | 454 |
-/// | geometry only | 57 | 0 | 432 | 338 |
-/// | four numeric | 96 | 4 | 879 | 896 |
-/// | sixteen numeric | 213 | 16 | 2,334 | 2,570 |
-/// | four strings, one a 32-character id | 107 | 4 | 647 | 918 |
-///
-/// [`MEMBER_PROPERTY_BYTES`] is the smallest round value that covers every
-/// row with properties: four numeric sets it. Before packed rows the same
-/// shapes measured 843, 483, 448, 1,061, 2,857 and 815 on this host, and
-/// the price was 208. This constant is unchanged from the old layout and
-/// does not cover the two property-less rows on this host: the old layout
-/// missed them too (483 and 448 against 460 and 432). Raising it to 336
-/// would cover them and would narrow dense property-less levels' waves.
+/// The stored-bytes term alone under-counts points. Properties are packed row
+/// buffers (#874), so they cost their bytes, not a slot, a string and tag
+/// entries each. With [`MEMBER_PROPERTY_BYTES`] the price covers rows with
+/// properties, and it can fall short for property-less ones. Raising it to
+/// cover them would narrow dense property-less levels' waves.
 pub(super) const MEMBER_BASE_BYTES: u64 = 224;
 
 /// Resident bytes each published property adds to one member (#665, #874):
 /// its tag, length and payload in the packed row, plus the MVT tag entries.
-/// Measured at 80–110 B each, numeric or string; see [`MEMBER_BASE_BYTES`]
-/// for the fit.
 pub(super) const MEMBER_PROPERTY_BYTES: u64 = 120;
+
+/// Resident bytes each published property adds to a member that waits: its
+/// tag, length and payload in the packed row, where the footer counts a
+/// repeated string once. See [`MemberPrice::held`].
+const HELD_PROPERTY_BYTES: u64 = 24;
 
 /// Extra transient bytes per member when the size valve can merge: grouping,
 /// quantized polygons, interactions and union work alongside collected members.
 ///
-/// Fitted (2026-11, dhat, debug build, two workers, 100k overlapping members
-/// per fixture, inputs allocated before profiling) on both 5-vertex squares
-/// and 40-vertex jittered-radius rings, including each ring's closing vertex.
-/// #908 added the part-join cache, the lock-free union-find and per-part
-/// validity flags (about 20 B/member on vertex-heavy, highest of three runs):
-///
-/// | fixture | peak live bytes | bytes/member |
-/// |---|---|---|
-/// | squares | 26,829,040 | 268.29 |
-/// | vertex-heavy | 58,584,390 | 585.84 |
-///
-/// With the separately charged 8 MiB gzip cache, 400 B/member estimates
-/// 48,388,608 B: measured/estimated is 0.55× and 1.21× respectively. Refit
-/// with the process-isolated `valve_encode_peak_live_bytes_matches_price`
-/// ledgers; their 0.5–1.25× bound guards both underpricing and waste
-/// returning. Drop/unlimited add nothing.
-pub(super) const VALVE_TRANSIENT_BYTES_PER_MEMBER: u64 = 400;
+/// Fitted on 5-vertex squares and on vertex-heavy rings. Refit with the
+/// process-isolated `valve_encode_peak_live_bytes_matches_price` ledgers; their
+/// bounds guard both underpricing and waste. Drop/unlimited add nothing.
+pub(super) const VALVE_TRANSIENT_BYTES_PER_MEMBER: u64 = 460;
 
-/// The shared wave/group/store fit price, including merge-valve workspace.
+/// Resident bytes of a member the export holds (#870): `held` packed, while
+/// it waits for its tile's encode, and `encode` more while the tile encodes.
+/// Only a pool's worth of tiles encode at once ([`encoding_members`]), so a
+/// wave of many small tiles costs little more than its packed members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MemberPrice {
+    pub(super) held: u64,
+    pub(super) encode: u64,
+    /// What members were measured to weigh, 0 before that.
+    pub(super) measured: u64,
+}
+
+impl MemberPrice {
+    /// From the finest level's mean stored bytes per row and the published
+    /// properties. The packed geometry is well below the stored one, so the
+    /// mean covers it and the property row.
+    ///
+    /// While its tile encodes, a member costs the whole of
+    /// [`export_member_resident_bytes`], fitted on tiles whose members all
+    /// encode at once: the encode frees the packed member.
+    pub(super) fn new(mean_stored_bytes: u64, properties: usize, opts: &ExportOptions) -> Self {
+        let held = mean_stored_bytes
+            .saturating_add(MEMBER_BASE_BYTES)
+            .saturating_add((properties as u64).saturating_mul(HELD_PROPERTY_BYTES));
+        let encoding = export_member_resident_bytes(
+            member_resident_bytes(mean_stored_bytes, properties),
+            opts,
+        );
+        Self {
+            held,
+            encode: encoding.saturating_sub(held),
+            measured: 0,
+        }
+    }
+
+    /// This price for members `measured` bytes each, when that is more: it is
+    /// the finest level's mean, and the coarse levels' features are larger
+    /// when nothing is simplified. The extra is geometry, which costs as much
+    /// again while the tile encodes ([`MEMBER_MEMORY_INFLATION`]).
+    pub(super) fn at_least(self, measured: Option<u64>) -> Self {
+        let extra = measured.map_or(0, |m| m.saturating_sub(self.held));
+        Self {
+            held: self.held.saturating_add(extra),
+            encode: self
+                .encode
+                .saturating_add(extra * (MEMBER_MEMORY_INFLATION - 1)),
+            measured: self.measured.max(measured.unwrap_or(0)),
+        }
+    }
+
+    /// Test-support: a member that costs the same whether or not it encodes.
+    #[cfg(test)]
+    pub(super) fn flat(held: u64) -> Self {
+        Self {
+            held,
+            encode: 0,
+            measured: 0,
+        }
+    }
+
+    /// The mean bytes of `members`, `encoding` of them in tiles that encode
+    /// at once.
+    pub(super) fn mean(self, members: usize, encoding: usize) -> u64 {
+        let members = members.max(1) as u64;
+        let busy = self.encode.saturating_mul((encoding as u64).min(members));
+        self.held.saturating_add(busy.div_ceil(members))
+    }
+
+    /// The most members `bytes` hold, `encoding` of them in tiles that encode
+    /// at once; at least one.
+    fn members_within(self, bytes: u64, encoding: usize) -> usize {
+        let all = bytes / self.held.saturating_add(self.encode).max(1);
+        let members = if all <= encoding as u64 {
+            all
+        } else {
+            (bytes - self.encode * encoding as u64) / self.held.max(1)
+        };
+        usize::try_from(members).unwrap_or(usize::MAX).max(1)
+    }
+
+    /// The most members [`MemoryPhase::ExportCollect`] affords under
+    /// `profile`; `usize::MAX` under `speed`.
+    fn affordable(self, encoding: usize, profile: MemoryProfile, budget: &MemoryBudget) -> usize {
+        if profile == MemoryProfile::Speed {
+            return usize::MAX;
+        }
+        self.members_within(export_collect_bytes(profile, budget), encoding)
+    }
+}
+
+/// The members of the tiles that may encode at once, from every tile's member
+/// count: the densest tiles, one for each core and a quarter more. A worker
+/// that waits inside a tile's own parallel sections can start another tile.
+pub(super) fn encoding_members(tile_counts: impl IntoIterator<Item = usize>) -> usize {
+    let cores = crate::overview::convert::run_cores().unwrap_or(PARTITION_WAVE_MIN);
+    let open = cores + cores.div_ceil(4);
+    let mut counts: Vec<usize> = tile_counts.into_iter().collect();
+    if counts.len() > open {
+        counts.select_nth_unstable_by(open, |a, b| b.cmp(a));
+        counts.truncate(open);
+    }
+    counts.into_iter().fold(0, usize::saturating_add)
+}
+
+/// The all-in price of a member whose tile encodes, including merge-valve
+/// workspace.
 pub(super) fn export_member_resident_bytes(resident: u64, opts: &ExportOptions) -> u64 {
     resident.saturating_add(if valve_merges(opts) {
         VALVE_TRANSIENT_BYTES_PER_MEMBER
@@ -260,9 +335,8 @@ pub(super) fn export_member_resident_bytes(resident: u64, opts: &ExportOptions) 
 /// Estimated resident bytes of one clipped member (#311, #665): the finest
 /// level's mean stored bytes per row times [`MEMBER_MEMORY_INFLATION`], plus
 /// [`MEMBER_BASE_BYTES`] and [`MEMBER_PROPERTY_BYTES`] per published
-/// property. It over-estimates every measured shape with properties, by up
-/// to 51%; for property-less members it falls short by up to 22% (they measure
-/// up to 28% above it; see [`MEMBER_BASE_BYTES`]).
+/// property. It over-estimates shapes with properties, and can fall short for
+/// property-less members (see [`MEMBER_BASE_BYTES`]).
 pub(super) fn member_resident_bytes(mean_stored_bytes: u64, properties: usize) -> u64 {
     mean_stored_bytes
         .saturating_mul(MEMBER_MEMORY_INFLATION)
@@ -284,12 +358,12 @@ pub(super) fn memory_safe_wave(profile: MemoryProfile, budget: &MemoryBudget) ->
 }
 
 /// The auto partition-wave decision (#303): pure so it is unit-testable
-/// across the core-count × RAM grid, mirroring #294's `auto_backing`.
+/// across the core-count × RAM grid.
 ///
 /// `max(PARTITION_WAVE_MIN, min(cores, memory_safe_wave))` — cores are the
 /// useful upper bound (a wave wider than the core count gains nothing), the
 /// memory-safe wave keeps the transient inside the RAM budget, and the floor
-/// preserves the historical width-6 baseline (its worst-case transient is
+/// is [`PARTITION_WAVE_MIN`] (its worst-case transient is
 /// small and known-safe, and narrower waves only lose throughput).
 pub(super) fn auto_partition_wave(
     cores: usize,
@@ -308,8 +382,8 @@ pub(super) fn auto_partition_wave(
 /// [`cut_waves`] sums the members a wave actually holds against this cap, so
 /// one dense partition (a tile that overshoots [`DEFAULT_PARTITION_TARGET`]
 /// is one partition, unbounded by the target) narrows only its own wave.
-/// Pricing every slot at the densest partition narrowed whole levels: on the
-/// #908 input z10 ran at wave 15 of 64, 46% slower, for no memory it needed.
+/// Pricing every slot at the densest partition would narrow whole levels for no
+/// memory they need.
 /// A wave may still fall to one partition, below [`PARTITION_WAVE_MIN`]:
 /// a serial wave that finishes beats an OOM that never does.
 ///
@@ -317,35 +391,55 @@ pub(super) fn auto_partition_wave(
 /// level), where the flat preflight already governed. With RAM unknown the
 /// budget's fallback allowance prices it; under `speed` there is no cap
 /// (#788).
+///
+/// Members are priced packed, and the `encoding` of them that may be in tiles
+/// encoding at once at what that adds ([`MemberPrice`], #870).
 pub(super) fn memory_safe_wave_members(
-    member_bytes: Option<u64>,
+    member: Option<MemberPrice>,
+    encoding: usize,
     profile: MemoryProfile,
     budget: &MemoryBudget,
 ) -> usize {
-    // A footer price: the finest level's mean stored row bytes from the
-    // footer, inflated with the optional valve workspace by
-    // [`export_member_resident_bytes`].
-    member_bytes
-        .filter(|&b| b > 0)
-        .map_or(usize::MAX, |per_member| {
-            budget.affordable(
-                profile,
-                MemoryPhase::ExportCollect,
-                Price::new(per_member, PriceBasis::Footer),
-            )
-        })
+    member.map_or(usize::MAX, |m| m.affordable(encoding, profile, budget))
+}
+
+/// Packed member bytes a level group holds in flight per wave slot under
+/// `auto` and `speed`, so they follow the cores as the wave width does
+/// ([`level_group_member_cap`]). Medians of 3 to 5 runs on 16 cores, for NZ
+/// parcels (307 B a member) and for Moldova parcels without simplification
+/// (800 B, main's peak 2.6 GB):
+///
+/// | MiB a slot | NZ | Moldova |
+/// |---|---|---|
+/// | one full wave | 50.7 s, 2.8 GB | 15.1 s, 2.7 GB |
+/// | 24 | 42.5 s, 2.9 GB | 17.4 s, 2.6 GB |
+/// | 32 | 39.3 s, 3.3 GB | 15.0 s, 2.7 GB |
+/// | 40 | 39.8 s, 3.5 GB | 12.9 s, 2.6 GB |
+/// | 48 | 39.2 s, 3.4 GB | 12.7 s, 3.4 GB |
+pub(super) const GROUP_SLOT_BYTES: u64 = 40 << 20;
+
+/// The packed bytes a member of the level groups holds: what the coarse levels'
+/// shared read measured, or else half the price; never less than the finest
+/// level's sample.
+pub(super) fn held_member_bytes(
+    store: Option<&MemberStore>,
+    member: Option<MemberPrice>,
+) -> Option<u64> {
+    let coarse = store.and_then(MemberStore::mean_member_bytes);
+    let sampled = member.map_or(0, |m| m.measured);
+    (coarse.or(member.map(|m| m.held / 2))).map(|bytes| bytes.max(sampled))
 }
 
 /// The most members one concurrent level group (#647) may hold at once.
 ///
-/// A serial export holds at most one wave of partitions. One full wave at
-/// the ceiling width, each partition at the planned target, is
-/// `ceiling × partition_target` members, so a group's collected members
-/// stay within what the serial loop already budgets for. When the member
-/// size is known, the cap also narrows to the members
-/// [`MemoryPhase::ExportCollect`] can afford under `profile` at
-/// `member_bytes` each (see [`export_member_resident_bytes`]), the same estimate
-/// [`memory_safe_wave_members`] uses; under `speed` it does not narrow.
+/// A serial export holds at most one wave of partitions: at the ceiling
+/// width, each partition at the planned target, `ceiling × partition_target`
+/// members. That is `bounded`'s cap. A partition holds at least its target,
+/// so a full wave alone passes it, and the wave behind would wait until the
+/// slowest tile of the one before encodes. `auto` and `speed` therefore hold
+/// [`GROUP_SLOT_BYTES`] of packed members a slot, at `held` bytes each
+/// ([`held_member_bytes`]), when that is more. `affordable` narrows either
+/// ([`memory_safe_wave_members`]).
 ///
 /// The cap counts members only. A group can also hold the encoded tiles of
 /// a level that finished before a coarser one, until [`GroupCommit`] writes
@@ -356,19 +450,20 @@ pub(super) fn memory_safe_wave_members(
 pub(super) fn level_group_member_cap(
     ceiling_wave: usize,
     partition_target: usize,
-    member_bytes: Option<u64>,
+    held: Option<u64>,
+    affordable: usize,
     profile: MemoryProfile,
-    budget: Option<&MemoryBudget>,
 ) -> usize {
-    let wave_cap = ceiling_wave.saturating_mul(partition_target);
-    let (Some(per_member), Some(budget)) = (member_bytes.filter(|&b| b > 0), budget) else {
-        return wave_cap;
+    let packed = match held {
+        Some(held) if profile != MemoryProfile::Bounded => {
+            (ceiling_wave as u64).saturating_mul(GROUP_SLOT_BYTES) / held.max(1)
+        }
+        _ => 0,
     };
-    wave_cap.min(budget.affordable(
-        profile,
-        MemoryPhase::ExportCollect,
-        Price::new(per_member, PriceBasis::Footer),
-    ))
+    ceiling_wave
+        .saturating_mul(partition_target)
+        .max(usize::try_from(packed).unwrap_or(usize::MAX))
+        .min(affordable)
 }
 
 /// The error for a level whose densest tile cannot fit in `limit` even when
@@ -386,7 +481,7 @@ pub(super) fn level_group_member_cap(
 /// [`member_resident_bytes`] prices every member at a whole stored row, and
 /// the members of a partition of many small tiles are often clipped pieces
 /// of large polygons, each far smaller than its row. Such a partition is left
-/// to the wave guard, as before #665.
+/// to the wave guard.
 ///
 /// The threshold is the whole figure, not [`MemoryPhase::ExportCollect`]'s
 /// the wave budget uses: this refuses only what cannot fit serially. First of
@@ -550,10 +645,9 @@ pub(super) fn resolve_and_log_partition_wave(
 ///
 /// `ceiling_wave` is the resolved `--partition-wave` upper bound. On `auto`
 /// each level narrows it further from its own densest partition (#311); an
-/// explicit wave is honoured verbatim. `member_bytes` includes merge-valve
-/// workspace; `fit_member_bytes` keeps the historical refusal price from
-/// [`member_resident_bytes`]. Under any wave, a level whose densest tile
-/// cannot fit in `fit_limit` on its own is refused
+/// explicit wave is honoured verbatim. `fit_member_bytes` keeps the
+/// refusal price from [`member_resident_bytes`]. Under any wave, a
+/// level whose densest tile cannot fit in `fit_limit` on its own is refused
 /// ([`check_levels_fit`], #665). `fit_limit` is probed fresh rather than
 /// taken from the cached `available_ram`: in a `tiles` run that figure was
 /// fixed during convert's pass 1.
@@ -597,32 +691,32 @@ pub(super) fn plan_level(
         partition_target,
         ceiling_wave,
         auto_wave,
-        member_bytes,
+        member,
         profile,
         ref budget,
         ..
     } = *inputs;
-    let plan = |target: usize, member_bytes: Option<u64>| {
+    let cap = if auto_wave {
+        let encoding = encoding_members(tile_counts.values().copied());
+        memory_safe_wave_members(member, encoding, profile, budget)
+    } else {
+        usize::MAX
+    };
+    let plan = |target: usize, cap: usize| {
         let partitions = plan_partitions(tile_counts, zoom, target);
-        let cap = if auto_wave {
-            memory_safe_wave_members(member_bytes, profile, budget)
-        } else {
-            usize::MAX
-        };
         LevelPlan::cut(zoom, partitions, ceiling_wave, cap)
     };
     // Per-level memory guard (#311): on `auto`, each wave holds only the
     // members the budget affords, so a dense finest zoom does not OOM the
     // whole run (#876: it narrows only the waves that hold dense
     // partitions). Explicit waves are honoured verbatim.
-    let mut level = plan(partition_target, member_bytes);
+    let mut level = plan(partition_target, cap);
     if profile == MemoryProfile::Bounded && level.wave_count() > 1 {
         // The waves overlap by the slack ([`group_schedule`]): priced in,
         // a wave and its slack fit the grant one wave did.
-        let slack_bytes = member_bytes.map(|b| with_wave_slack(b as usize) as u64);
         level = plan(
             partition_target * BOUNDED_MULTI_WAVE_TARGET_PERCENT / 100,
-            slack_bytes,
+            without_wave_slack(cap),
         );
     }
     if level.narrowed {
@@ -635,12 +729,14 @@ pub(super) fn plan_level(
         let narrowest = level.waves().map(<[Partition]>::len).min().unwrap_or(0);
         log::info!(target: LOG_TARGET,
             "[export] {}: {} waves of {narrowest}–{} partitions, ceiling {ceiling_wave} \
-             (densest partition {densest} members × ~{} B/member resident, {} MiB budget) \
+             (densest partition {densest} members × ~{} B/member held, {} B more while its tile \
+             encodes, {} MiB budget) \
              — #311 density guard",
             label(),
             level.wave_count(),
             level.widest_wave(),
-            member_bytes.unwrap_or(0),
+            member.map_or(0, |m| m.held),
+            member.map_or(0, |m| m.encode),
             export_collect_bytes(profile, budget) / (1024 * 1024),
         );
     }
@@ -657,7 +753,7 @@ pub(super) fn plan_level(
 /// Returns the finest zoom the export emits: the file's finest level's zoom,
 /// capped by the export's own ceiling.
 pub(super) fn emitted_max_zoom(
-    meta: &OverviewsMeta,
+    meta: &LevelsMeta,
     options: &ExportOptions,
     finest_level_zoom: u8,
 ) -> Result<u8, ExportError> {
@@ -669,8 +765,10 @@ pub(super) fn emitted_max_zoom(
             });
         }
     }
-    Ok(match options.zoom_ceiling {
-        Some(c) => finest_level_zoom.min(c),
-        None => finest_level_zoom,
-    })
+    Ok(under_ceiling(options, finest_level_zoom))
+}
+
+/// `zoom`, capped by the export's own ceiling.
+pub(super) fn under_ceiling(options: &ExportOptions, zoom: u8) -> u8 {
+    options.zoom_ceiling.map_or(zoom, |c| zoom.min(c))
 }

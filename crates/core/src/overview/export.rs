@@ -6,47 +6,34 @@
 //! therefore mechanical, two streaming passes per level (H3(b)):
 //!
 //! 1. For each overview **level**, resolve its Web Mercator **zoom** (§5.2).
-//! 2. **Scan pass**: stream the level band via [`OverviewReader::read_level`]
-//!    with `bbox=None`, decoding geometries only, to size every tile at that
-//!    zoom (per-tile member counts), count the band's rows, and expand the
-//!    overall bounds. The reader already implements the mode semantics —
-//!    `duplicating` reads exactly the level's own row-group band,
-//!    `partitioning` reads the prefix `0..=level` (features accumulate) — so
-//!    this module treats both modes identically: "read level `k`, emit tiles
-//!    at level `k`'s zoom".
+//! 2. **Scan pass**: read each level's rows and size every tile at that zoom
+//!    (per-tile member counts), count the level's features, and expand the
+//!    overall bounds.
 //! 3. **Partition pass**: split the zoom's tiles into contiguous ascending
 //!    PMTiles tile-id (Hilbert) ranges of roughly `DEFAULT_PARTITION_TARGET`
 //!    members each, then process them in **waves** of
 //!    [`resolve_partition_wave`] partitions. Each wave reads the band **once**
 //!    (row groups pruned to the wave's combined bbox), splits every feature
 //!    into its tiles with a **top-down recursive quadtree cascade** (see
-//!    `feature_tile_members`) — each feature clipped once per pyramid level
+//!    `feature_tile_pieces`) — each feature clipped once per pyramid level
 //!    into an already-reduced child region down to the target zoom, so a
 //!    vertex takes part in `O(depth)` clips rather than `O(tiles_spanned)`
 //!    (issue #226) — and *routes* each resulting member to its owning
 //!    partition (see `process_wave`). Sharing one read+decode across a wave
-//!    replaces the old per-partition re-read (issue #228): a level now costs
+//!    (issue #228) makes a level cost
 //!    `ceil(P / PARTITION_WAVE)` band reads, not `P`. The per-tile clips reuse
 //!    the [`clip_geometry_simple`] entry point, MVT-encode via `crate::mvt`,
 //!    and each finished partition's tiles stream immediately to
 //!    [`StreamingPmtilesWriter`]. Tiles are written in ascending PMTiles
 //!    tile-id order per zoom, and levels export in ascending zoom, so the
 //!    whole archive is added in globally ascending tile-id order — the
-//!    archive is genuinely `clustered: true` (#506; before that it was
-//!    row-major `(x, y)` order, an arbitrary historical layout with no such
-//!    guarantee).
+//!    archive is `clustered: true` (#506).
 //!
-//!    In **partitioning** mode the per-level wave read walks the accumulating
-//!    row-group prefix (§5.1), so a coarse row group would be re-read and
-//!    re-decoded by every finer level once per wave. Pass 2 therefore switches
-//!    to a **single-read fan-out** there (issue #235, the pass-2 analogue of
-//!    the #233 scan fix): one reader pass streams every band once, clips each
-//!    feature at every including level's zoom, and buffers the members in a
-//!    RAM/spill-backed `MemberStore` that the same wave loop drains — see
-//!    the "Pass-2 single-read fan-out" section below. Duplicating bands are
-//!    self-contained, so the per-level wave read stays.
+//!    A level of several waves is read and clipped once, into a RAM- or
+//!    spill-backed `MemberStore` that its waves drain (#740), and the coarse
+//!    levels share one read: see "Pass-2 member store" below.
 //!
-//! ## What this deliberately does NOT do (per `context/archive/CARRYOVER.md`)
+//! ## What this deliberately does NOT do
 //!
 //! - **No global cross-zoom external sort / per-tile fan-out.** Tiling is done
 //!   one zoom at a time, one tile partition at a time; each partition is
@@ -73,13 +60,10 @@
 //! PMTiles writer streams tile bytes to a temp file, keeping only directory
 //! entries. There is **no** per-zoom or global accumulation.
 //!
-//! The partitioning single-read path (#235) buffers every level's clipped
-//! members between its fill and drain phases, but its **RAM** ceiling is
-//! unchanged: the auto RAM-vs-spill policy shared with the converter's pass-2
-//! sinks (`auto_backing`) keeps small buffered sets in RAM and spills large
-//! ones to a temp file, the fill's in-RAM buckets are capped at
-//! `MEMBER_STORE_RAM_BUDGET`, and the drain holds one wave of partitions at
-//! a time — the same `O(one wave)` ceiling as the per-level read path.
+//! A member store buffers clipped members between its fill and drain phases;
+//! under spill backing its in-RAM buckets are capped at
+//! `MEMBER_STORE_RAM_BUDGET`, and the drain holds one wave of partitions at a
+//! time — the same `O(one wave)` ceiling as the per-wave read path.
 //!
 //! ## Tile-boundary duplication (expected MVT semantics)
 //!
@@ -100,26 +84,20 @@ use std::{
 };
 
 #[cfg(test)]
-use super::writer::LEVEL_COLUMN;
+use super::levels::LEVEL_COLUMN;
 #[cfg(test)]
 use crate::mvt::PropertyValue;
 #[cfg(test)]
 use arrow_array::types::{
-    Decimal128Type, Float32Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type,
-    UInt8Type,
+    Decimal128Type, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type,
+    UInt16Type, UInt32Type, UInt8Type,
 };
-use arrow_array::{
-    cast::AsArray,
-    types::{Float64Type, UInt64Type},
-    Array, RecordBatch,
-};
+use arrow_array::{cast::AsArray, types::UInt64Type, Array, RecordBatch};
 #[cfg(test)]
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{DataType, Schema};
 use crossbeam_channel::{Receiver, Sender};
 use geo::{BoundingRect, CoordsIter, Geometry, MapCoords};
-use geoarrow::array::from_arrow_array;
-use geoarrow_array::GeoArrowArray;
 #[cfg(test)]
 use prost::Message;
 use rayon::prelude::*;
@@ -134,22 +112,22 @@ use super::{
         READ_WORKERS_AUTO, SKIP_MEMORY_PREFLIGHT_ENV,
     },
     junction::{self, JunctionNodes},
-    level::{zoom_for_gsd, Crs, MemoryProfile, Mode, OverviewsMeta},
+    level::{zoom_for_gsd, MemoryProfile},
+    levels::{LevelsMeta, INPUT_ROW_COLUMN},
     memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis},
-    pipe::scoped_pipe,
-    pipeline::{
-        available_memory_bytes, probe_oom_memory_limit, sink_backing, MemoryLimit,
-        MemoryLimitSource, SinkBacking,
+    memory_limit::{
+        available_memory_bytes, memory_limit_in_force, probe_oom_memory_limit, MemoryLimit,
+        MemoryLimitSource,
     },
-    properties::PropertySelection,
-    read::{footer_price, read_in_order_capped, ReadFlow, ReadPass, ReadTuning},
-    reader::{OverviewReader, ReaderError},
+    pipe::scoped_pipe,
+    properties::{PropertyMinZoom, PropertySelection},
+    read::{footer_price, read_in_order_capped, resolved_readers, ReadFlow, ReadPass, ReadTuning},
+    reader::ReaderError,
     stream::{
         add_nanos, preflight_profile_json_path, profile_json_target, sample_rss_peak,
         write_export_profile_json, ExportPhaseWalls, ExportProfileJsonInputs, ExportTimers,
         ExportZoomProfile, RssSampler, RssSamplerReport,
     },
-    writer::INPUT_ROW_COLUMN,
 };
 #[cfg(test)]
 use crate::compression;
@@ -160,11 +138,10 @@ use crate::{
     compression::{Compression, TileGzipCache},
     dedup::TileHasher,
     input::InputError,
-    input_set::{ConvertSource, RowGroupSelection},
+    input_set::RowGroupSelection,
     mvt::{EncodedFeatureGeometry, PropertyRef},
     pmtiles_writer::StreamingPmtilesWriter,
-    tile::{tile_ranges_for_bbox, BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
-    vector_tile::tile::GeomType,
+    tile::{BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
     TilesetMetadata,
 };
 
@@ -175,34 +152,43 @@ use tile_data::TileData;
 
 mod collect;
 mod columns;
-mod coverage_fill;
 mod driver;
+pub(crate) mod drop_order;
 mod encode;
+mod file;
 mod plan;
+mod plane;
+mod run;
 mod scan;
 mod store;
+mod tally;
 mod valve;
 pub(crate) mod variable_depth;
+pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
-pub(in crate::overview) use self::scan::geometry_lnglat_bbox;
-use self::{collect::*, columns::*, driver::*, encode::*, plan::*, scan::*, store::*, valve::*};
+#[cfg(test)]
+pub(super) use self::tally::{ROOM as TALLY_ROOM, TALLIED_SCANS};
+use self::{
+    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, run::*,
+    scan::*, store::*, valve::*,
+};
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
-    encode::JointSource, scan::lnglat_bbox, valve::draws_one_point, valve::select_kept_by_size,
-    valve::valve_predicts, valve::MAX_DROP_PASSES,
+    encode::JointSource, scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally, tally::Sizing,
+    valve::point_rank, valve::valve_predicts, valve::MAX_DROP_PASSES,
 };
 pub use self::{
-    encode::FeatureOrder, plan::resolve_partition_wave, plan::zoom_for_level,
-    plan::PARTITION_WAVE_AUTO, plan::PARTITION_WAVE_MIN,
+    encode::FeatureOrder, plan::resolve_partition_wave, plan::PARTITION_WAVE_AUTO,
+    plan::PARTITION_WAVE_MIN,
 };
-use coalesce_valve::RowGapCursor;
+use coalesce_valve::GapBox;
 struct PartitionBudget {
     partition_target: usize,
     ceiling_wave: usize,
     auto_wave: bool,
-    member_bytes: Option<u64>,
-    /// The historical member price for the hard refusal, without valve workspace.
+    member: Option<MemberPrice>,
+    /// The member price for the hard refusal, without valve workspace.
     fit_member_bytes: Option<u64>,
     /// The run's profile: the per-level #311 guard sizes under it.
     profile: MemoryProfile,
@@ -210,25 +196,22 @@ struct PartitionBudget {
     fit_limit: Option<MemoryLimit>,
 }
 
-#[cfg(test)]
-use coalesce_valve::GAP_NONE;
 mod feature_id;
 use feature_id::{
     feature_id_values, resolve_feature_id, validate_feature_id_column, ResolvedFeatureId,
 };
 pub use feature_id::{FeatureIdColumnProblem, InvalidFeatureIdReason};
 
-/// Log target of every stage submodule: the stages log as `overview::export`,
-/// as they did before #916 split them out, so `RUST_LOG` filters, CLI stderr
-/// and Python logger names do not change.
+/// Log target of every stage submodule: the stages all log as
+/// `overview::export`, so one `RUST_LOG` filter or Python logger name covers
+/// them.
 const LOG_TARGET: &str = module_path!();
 
 /// Default MVT tile extent (matches [`crate::mvt::DEFAULT_EXTENT`]).
 pub(crate) const DEFAULT_EXTENT: u32 = 4096;
 
 /// Default per-tile edge buffer, in tile pixels: tippecanoe's `-b 5`
-/// (`main.cpp:3193`). Was 8 until the 5 px buffer was measured 1.7-4.8%
-/// smaller with nothing inside the tile changed (`corpus/SWEEPS.md`).
+/// (`main.cpp:3193`).
 pub(crate) const DEFAULT_TILE_BUFFER_PX: u32 = 5;
 
 /// The finest-zoom simplification factor lines get when
@@ -241,18 +224,15 @@ pub(crate) const DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR: f64 = 0.25;
 /// One full tile width (`NOMINAL_TILE_PIXELS`): at the cap a tile carries
 /// every feature of its eight neighbours, which is already more than any
 /// renderer reads across a seam. Past it a tile starts duplicating geometry
-/// from tiles it does not even border, and the cost is not just bytes —
-/// membership widening is what makes a feature belong to `O(buffer²)` tiles,
-/// so `--tile-buffer 100000` (buffer ≈ 390 tile widths) put every feature in
-/// every tile and the export went `O(features × tiles)`. tippecanoe's
-/// `--buffer` has no cap; this is a divergence, and a deliberate one, since
-/// there is no output past this value that is not also reachable below it.
+/// from tiles it does not even border, and membership widening makes a feature
+/// belong to `O(buffer²)` tiles. tippecanoe's `--buffer` has no cap; this is a
+/// deliberate divergence, since there is no output past this value that is not
+/// also reachable below it.
 ///
 /// This is the one bound. The sharded path's read-pruning margin (two pivot
 /// tiles, `shard::SHARD_BUFFER_MARGIN_TILES`; nine when the export predicts
 /// valve floors, #768) is wider than this, so the cap satisfies it; the
-/// compile-time check next to that constant keeps it so, and
-/// [`ExportError::TileBufferTooWideForShard`] is no longer raised.
+/// compile-time check next to that constant keeps it so.
 pub const MAX_TILE_BUFFER_PX: u32 = 256;
 
 /// Nominal tile size in pixels — the denominator that makes `tile_buffer` mean
@@ -295,36 +275,25 @@ pub const DEFAULT_TILE_SIZE_LIMIT: usize = 2048 * 1024;
 pub const DEFAULT_COMPRESSED_TILE_SIZE_LIMIT: usize = 500 * 1024;
 
 /// How the export brings a tile that is over its size limit back under it
-/// (#745).
+/// (#745, #939).
 ///
-/// [`SizeValve::Merge`] follows tippecanoe's `--coalesce-densest-as-needed`:
-/// the densest lines and polygons are merged into the feature kept just
-/// before them. Merging keeps the coverage's area, and the tile is measured
-/// again. If still over after all merges, the fallback can lose precision
-/// and features. Merged features are never split into their sources. In a
-/// tile of lines or polygons, only a lone feature still over the cap at the
-/// extent floor is written over it, with a warning. As in tippecanoe, a
-/// merged feature
-/// keeps the attributes of the feature it was merged into; the absorbed
-/// features' attributes are not carried. Points are never merged; a tile of
-/// points always takes [`SizeValve::Drop`], which keeps its best-ranked
-/// points. See `overview::export::coalesce_valve`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Either way a tile is measured again until it fits. Points are never joined:
+/// a tile of points always takes [`SizeValve::Drop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum SizeValve {
-    /// Merge the densest lines and polygons, re-measure, and repeat until
-    /// the tile fits (the default). If merging exhausts its gaps, drop singles,
-    /// halve the extent to 512, then drop whole features if needed. In a
-    /// tile of lines or polygons, only a lone feature still over the cap at
-    /// that floor is written over it, with a warning. Merged features are
-    /// never split into their sources.
+    /// The map stays complete (the default). Lines and polygons near each
+    /// other with like values become one feature, which has the id and the
+    /// attributes of one, usually the one that shows most. If that is not enough, like
+    /// polygons lose the borders between them, on a coarser grid if need be.
+    /// Features are dropped only from a tile that still does not fit. Only a
+    /// lone feature over the limit is written as it is, with a warning.
     #[default]
     Merge,
-    /// Drop features until the tile fits: the largest sized geometries
-    /// survive, or the best-ranked points, spread evenly. Every feature that remains
-    /// keeps exactly its own geometry and attributes; dropped ones leave
-    /// holes. The valve before #745 (which dropped once, without
-    /// re-measuring).
+    /// Every feature shown has its own shape, id and attributes, and the rest
+    /// are left out. Polygons are thinned evenly, small ones first; lines stay
+    /// where they make long roads; points are thinned evenly.
     Drop,
 }
 
@@ -371,7 +340,7 @@ impl std::str::FromStr for SizeValve {
 /// one are thinned too. [`ValveScope::Zoom`] is that threshold, predicted
 /// from the export scan, in one pass; for points it is one kept share a
 /// zoom, as `--drop-fraction-as-needed` keeps. [`ValveScope::Tile`] fits each tile
-/// alone, as tylertoo did before #768, so the density can jump at a tile
+/// alone, so the density can jump at a tile
 /// edge where one tile needed thinning and its neighbour did not.
 /// [`ValveScope::Smooth`] predicts each tile's need and starts every tile
 /// around it from that threshold faded by `1 / --valve-max-step` a tile, so
@@ -432,7 +401,7 @@ pub struct ExportOptions {
     /// At most [`MAX_TILE_BUFFER_PX`] (one tile width); wider is
     /// [`ConfigError::TileBufferTooWide`] (#433).
     #[cfg_attr(feature = "cli", arg(long, default_value_t = ExportOptions::default().tile_buffer))]
-    #[cfg_attr(feature = "cli", arg(help = "Edge buffer around each tile, in tile pixels, so features continue across tile seams. At most 256 (one tile width)", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Edge buffer around each tile, in tile pixels, so features continue across tile seams. At most {MAX_TILE_BUFFER_PX} (one tile width)"), long_help = None))]
     pub tile_buffer: u32,
     /// MVT tile extent (integer tile-local resolution). Default 4096. Must be
     /// positive ([`ConfigError::InvalidExtent`] otherwise); a value that is
@@ -455,7 +424,7 @@ pub struct ExportOptions {
         default_value = "auto",
         value_parser = super::config::cli::parse_size_auto
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Per-tile cap on the raw MVT size, such as `2M`, or 0 for no cap: a backstop behind `--max-compressed-tile-size`. `auto` is 2M, or no cap with `tiles --verbatim` and for `pyramid` bands. A tile over a cap goes through `--size-valve`. With several layers the caps apply to the joined tile", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Per-tile cap on the raw MVT size, or zero for no cap: a backstop behind `--max-compressed-tile-size`. `auto` is {}, or no cap with `tiles --verbatim` and for `pyramid` bands. A tile over a cap goes through `--size-valve`. With several layers the caps apply to the joined tile", super::convert::human_bytes(DEFAULT_TILE_SIZE_LIMIT as u64)), long_help = None))]
     pub tile_size_limit: Option<usize>,
     /// Per-tile limit on the **gzip-compressed** tile size, in bytes:
     /// tippecanoe's `-M` / `--maximum-tile-bytes` (#745). Checked alongside
@@ -468,7 +437,7 @@ pub struct ExportOptions {
         default_value = "auto",
         value_parser = super::config::cli::parse_size_auto
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Per-tile cap on the gzip-compressed tile size, like tippecanoe's `-M`, such as `500K`, or 0 for no cap. `auto` is 500K, or no cap with `tiles --verbatim` and for `pyramid` bands. Both caps apply, to the joined tile when there are several layers", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Per-tile cap on the gzip-compressed tile size, like tippecanoe's `-M`, or zero for no cap. `auto` is {}, or no cap with `tiles --verbatim` and for `pyramid` bands. Both caps apply, to the joined tile when there are several layers", super::convert::human_bytes(DEFAULT_COMPRESSED_TILE_SIZE_LIMIT as u64)), long_help = None))]
     pub compressed_tile_size_limit: Option<usize>,
     /// How a tile over a size limit is brought back under it (#745). Default
     /// [`SizeValve::Merge`].
@@ -478,7 +447,7 @@ pub struct ExportOptions {
         value_name = "merge|drop",
         default_value_t = ExportOptions::default().size_valve
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "How to reduce a tile over its cap: `merge` merges dense lines and polygons, drops singles, halves the extent down to 512, then drops whole features if needed. Merges keep the target's attributes and are never split into their sources. In a tile of lines or polygons, only a lone feature still over the cap at the extent floor is written over it, with a warning. `drop` removes features and keeps each survivor's attributes. Point tiles use dropping in both modes", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Over the size cap, `merge` (default) joins nearby lines and polygons with similar values, keeping the ID and columns of one, usually the most visible; if needed, it dissolves polygon borders, coarsens the grid, then drops features. `drop` leaves features out and keeps each survivor's own shape, ID, and columns. Both remeasure the tile after each step; a tile that cannot be made to fit is written over the cap, with a warning. Point tiles always use dropping", long_help = None))]
     pub size_valve: SizeValve,
     /// How far the size valve's threshold reaches past the tile it fits
     /// (#768). Default [`ValveScope::Smooth`].
@@ -488,7 +457,7 @@ pub struct ExportOptions {
         value_name = "smooth|tile|zoom",
         default_value_t = ExportOptions::default().valve_scope
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "How far the size valve's thinning reaches past the tile that needs it: `smooth` predicts each tile's threshold from the export scan and fades it over the tiles around, so neighbouring tiles differ by at most `--valve-max-step` (in point tiles, in the share of points they keep) and the density steps down over several tiles instead of jumping at a tile edge; tiles near a dense one are thinned too. `tile` thins each tile only as much as it needs on its own: the most detail, with visible steps at tile edges. `zoom` starts every tile from the largest threshold predicted at its zoom, like tippecanoe's one threshold per zoom: no edges, the least detail; `--preset tippecanoe` sets it; not with --tile-range", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "How far the size valve's thinning reaches past the tile that needs it: `smooth` predicts each tile's threshold from the export scan and fades it over the tiles around, so neighboring tiles differ by at most `--valve-max-step` (in point tiles, in the share of points they keep) and the density steps down over several tiles instead of jumping at a tile edge; tiles near a dense one are thinned too. `tile` thins each tile only as much as it needs on its own: the most detail, with visible steps at tile edges. `zoom` starts every tile from the largest threshold predicted at its zoom, like tippecanoe's one threshold per zoom: no edges, the least detail. On `tiles` and `export-pmtiles`, `--preset tippecanoe` sets it; not with `--tile-range`", long_help = None))]
     pub valve_scope: ValveScope,
     /// The largest density step `--valve-scope smooth` allows between
     /// neighbouring tiles (#768): a tile keeps at most this many times the
@@ -503,7 +472,7 @@ pub struct ExportOptions {
         value_name = "RATIO",
         default_value_t = ExportOptions::default().valve_max_step
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "With `--valve-scope smooth`, the largest density step allowed between neighbouring tiles: a tile keeps at most RATIO times the points its neighbour keeps, or merges at most RATIO times less hard, so the thinning around a dense tile fades over the tiles beside it. The fade reaches at most 8 tiles out: a tile thinned more than RATIO^9 fades by the larger even step that ends there. 1.25 makes edges barely visible but spreads the thinning further; larger values come closer to `--valve-scope tile`. Must be above 1", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("With `--valve-scope smooth`, the largest density step allowed between neighboring tiles: a tile keeps at most RATIO times the points its neighbor keeps, or merges at most RATIO times less hard, so the thinning around a dense tile fades over the tiles beside it. The fade reaches at most {rings} tiles out: a tile thinned more than RATIO^{exponent} fades by the larger even step that ends there. Smaller values spread the thinning further; larger values come closer to `--valve-scope tile`. Must be above one", rings = valve_predict::MAX_RINGS, exponent = valve_predict::MAX_RINGS + 1), long_help = None))]
     pub valve_max_step: f64,
     /// Tile encoding, MVT by default. Each finished MVT tile is converted
     /// to MLT with mlt-core before gzip and both size caps, so the caps
@@ -527,17 +496,8 @@ pub struct ExportOptions {
             &["web", "native", "min-size", "diffable", "fast-encoding"]
         )
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "MLT profile, non-default profiles need `--tile-format mlt`: `web` (default) targets GL JS before 6.0 with @maplibre/mlt 1.1, omits FastPFOR, FSST and shared dictionaries, and stores integer columns wider than 32 bits as doubles when every value is exact (absolute value at most 2^53), since GL JS reads 64-bit integers as BigInt and style expressions do not compare BigInt with numbers; mlt-core profiles: `native` for MapLibre Native with every codec and stored polygon triangles, `min-size` for smallest tiles, `diffable` for small binary diffs between releases, `fast-encoding` for quickest encoding", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("MLT profile, non-default profiles need `--tile-format mlt`: `web` (default) supports web renderers, omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than {small_bits} bits as doubles when every value is exact (absolute value at most {exact}), since older MapLibre GL JS versions read {large_bits}-bit integers as BigInt and style expressions do not compare BigInt with numbers; mlt-core profiles: `native` for MapLibre Native with every codec and stored polygon triangles, `min-size` for smallest tiles, `diffable` for small binary diffs between releases, `fast-encoding` for quickest encoding", small_bits = u32::BITS, large_bits = u64::BITS, exact = crate::tile_format::MAX_EXACT_DOUBLE_INTEGER), long_help = None))]
     pub mlt_profile: MltProfile,
-    /// Experimental (#750): draw, under each tile's own features below the
-    /// finest zoom, the area its child tiles cover, built from the finest
-    /// level before the export starts (`export/coverage_fill.rs`). Default
-    /// `false`. A coarse job ([`Self::zoom_ceiling`]) builds it from the
-    /// file's finest level (#771); a data shard ([`Self::tile_range`]) does
-    /// not build it.
-    #[cfg_attr(feature = "cli", arg(long))]
-    #[cfg_attr(feature = "cli", arg(help = "Fill the holes that dense small polygons (parcels, fields, small admin units) leave at coarse zooms: under each tile's features, also draw the area its child tiles cover, with the attributes of one feature it sits under, in the room the tile's own features leave. Adds 10–17% to build time on dense coverages, about 1.5x on scattered sub-pixel fields (which it may also over-draw), and holds the finest level's geometry in memory. A sharded build's coarse job draws it; data shards (`--tile-range`) do not", long_help = None))]
-    pub coverage_fill: bool,
     /// #803: end each branch of the pyramid at the coarsest zoom whose tile
     /// can carry every canonical feature under it within both size caps,
     /// tippecanoe's `--generate-variable-depth-tile-pyramid`. The archive's
@@ -581,7 +541,7 @@ pub struct ExportOptions {
         feature = "cli",
         arg(long, value_name = "FACTOR", help_heading = "Generalization")
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Simplify each finest-level (canonical) line and polygon once before clipping, with tolerance factor × GSD at that level's zoom, like --simplify-factor for coarser levels. With the default GSD base, 1 GSD is 4 tile units at extent 4096. Only vertices are removed: features, parts and rings smaller than the tolerance keep their own geometry. Leaves coarser levels unchanged, except that variable-depth stop tiles carry the simplified finest-level features. Leaves the overview file unchanged. Unset, lines get 0.25 and polygons are not simplified, since each polygon is simplified on its own and shared borders would part; `0` simplifies nothing, as `tiles --verbatim` and `pyramid` bands do. Comparable to tippecanoe's -S, which uses tile units at every zoom: -S 1 is about factor 0.25", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Simplify each finest-level (canonical) line and polygon once before clipping, with tolerance factor × GSD at that level's zoom, like `overview --simplify-factor` for coarser levels. Only vertices are removed: features, parts and rings smaller than the tolerance keep their own geometry. Leaves coarser levels unchanged, except that variable-depth stop tiles carry the simplified finest-level features. Leaves the overview file unchanged. Unset, lines get {DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR} and polygons are not simplified, since each polygon is simplified on its own and shared borders would part. Zero simplifies nothing, as `tiles --verbatim` and `pyramid` bands do."), long_help = None))]
     pub max_zoom_simplify_factor: Option<f64>,
     /// Shared-border pins at the finest level (#802, default **off**): when
     /// [`Self::max_zoom_simplify_factor`] simplifies polygons, rebuild the
@@ -612,7 +572,7 @@ pub struct ExportOptions {
     /// Output is byte-identical for every value — the wave is a scheduling
     /// concern only.
     #[cfg_attr(feature = "cli", arg(long, value_name = "N|auto", default_value = "auto", value_parser = super::config::cli::parse_partition_wave))]
-    #[cfg_attr(feature = "cli", arg(help = "Partitions to export at once, or `auto` to size the wave to the cores and free memory. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#export-waves>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Partitions to export at once, or `auto` to size the wave to the cores and free memory. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     pub partition_wave: usize,
     /// Within-tile feature order (#361). Defaults to [`FeatureOrder::Input`],
     /// the order tylertoo has always emitted.
@@ -622,7 +582,7 @@ pub struct ExportOptions {
         value_name = "input|COLUMN[:asc|:desc]",
         default_value_t = ExportOptions::default().feature_order
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Feature order within each tile: `input` preserves source row order; `COLUMN[:asc|:desc]` sorts by a property. Most renderers paint in this order unless the style overrides it. A `pyramid` band without that column keeps input order with a warning", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Feature order within each tile: use `input` to keep source row order or `COLUMN[:asc|:desc]` to sort by a property. Most renderers paint in this order unless your style overrides it. If your tiles would lack the column, `tiles` rejects it before conversion, except it checks `COL:value` counts from `--cluster-categories` after conversion because their labels come from the data. `export-pmtiles` and any `pyramid` band without the column keep input order and warn", long_help = None))]
     pub feature_order: FeatureOrder,
     /// Minimum zoom the archive declares in its metadata, even when the
     /// overview file's coarsest levels are missing (#380).
@@ -709,7 +669,7 @@ pub struct ExportOptions {
     /// `0..=u64::MAX` -- MVT's feature id is `uint64`. The whole column is
     /// checked up front, before any tile is written; a violation is an
     /// [`ExportError::FeatureIdColumn`] or [`ExportError::InvalidFeatureId`]
-    /// (naming the overview-file row and level), never a silent
+    /// (naming the converted input's row and the level), never a silent
     /// reinterpretation. String and float columns are rejected (a divergence
     /// from tippecanoe, which parses them): cast them to an integer first.
     ///
@@ -725,10 +685,49 @@ pub struct ExportOptions {
     ///
     /// Default `None`: features have no MVT id.
     #[cfg_attr(feature = "cli", arg(long, value_name = "COLUMN"))]
-    #[cfg_attr(feature = "cli", arg(help = "Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. By default features have no id", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. For IDs past 2^53, use `--string-property` with MapLibre `promoteId` instead. By default features have no id", long_help = None))]
     pub feature_id: Option<String>,
+    /// Properties written as text in every tile (tippecanoe's
+    /// `-T NAME:string`). For 64-bit ids such as quadbin or S2 cells:
+    /// JavaScript clients read MVT numbers as doubles, which round integers
+    /// past 2^53. Decided per column, so the type is the same in every
+    /// tile, level and input partition. The overview keeps the number for
+    /// convert's sort key, filter, accumulators and clustering;
+    /// `--feature-order` reads the tile's value, so it sorts this property
+    /// as text.
+    #[serde(
+        serialize_with = "super::properties::serialize_names",
+        deserialize_with = "super::properties::deserialize_names"
+    )]
+    #[cfg_attr(feature = "cli", arg(long = "string-property", action = clap::ArgAction::Append, value_name = "NAME"))]
+    #[cfg_attr(feature = "cli", arg(help = "Write this property as text in the tiles (repeatable), so JavaScript clients read a 64-bit id such as a quadbin exactly instead of rounding it past 2^53", long_help = None))]
+    pub string_properties: Vec<String>,
+    /// Properties left out below a zoom, except on features drawn large
+    /// enough (#794). A feature's size is the diagonal of the box of its
+    /// shape at that zoom, before it is cut into tiles, so every tile it
+    /// reaches agrees. A `MultiPoint` is as large as its spread, a point has
+    /// no size, and a feature split at ±180° is as wide as the world. It
+    /// is measured before `max_zoom_simplify_factor`, which draws a feature
+    /// on a band's last zoom at most 0.71 pixels times the factor smaller.
+    /// No feature is removed or reshaped, but smaller tiles can keep more of
+    /// them under a size limit.
+    ///
+    /// The archive's finest zoom, and a tile that `variable_depth` stops
+    /// early, carry every property, since maps draw them at deeper zooms too.
+    #[serde(
+        serialize_with = "super::properties::serialize_names",
+        deserialize_with = "super::properties::deserialize_names"
+    )]
+    #[cfg_attr(feature = "cli", arg(long = "property-min-zoom", action = clap::ArgAction::Append, value_name = "NAME:ZOOM[:SIZEpx]"))]
+    #[cfg_attr(feature = "cli", arg(help = "Leave a property out of the tiles below ZOOM (repeatable). With SIZE, features at least that large keep it: `name:14:32px` names large buildings, and every building from zoom 14. SIZE is the bounding-box diagonal at each zoom, in pixels of a tile 256 wide; MapLibre draws a tile at twice that. The finest zoom always carries every property", long_help = None))]
+    pub property_min_zooms: Vec<PropertyMinZoom>,
+    /// The archive's finest zoom, where that is not this file's: a pyramid
+    /// band's or a cell zoom's export writes only a part of the archive.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) top_zoom: Option<u8>,
     /// Directory for the export's member spill file (#427) -- the on-disk
-    /// backing the partitioning single-read pass 2 (#235) falls back to when
+    /// backing the pass-2 member store (#235, #740) falls back to when
     /// the buffered members would not fit the memory budget. Same name and
     /// semantics as [`ConvertOptions::spill_dir`](super::convert::ConvertOptions::spill_dir):
     /// the one scratch-disk knob, checked up front (it must be an existing
@@ -741,13 +740,13 @@ pub struct ExportOptions {
         feature = "cli",
         arg(long, value_name = "PATH", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Directory for the export's spill file, used when buffered tiles exceed the memory budget. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#spill-files>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Directory for the export's spill file, used when buffered tiles exceed the memory budget. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     #[cfg_attr(feature = "cli", arg(group = "export_only"))]
     pub spill_dir: Option<PathBuf>,
     /// Memory profile for the export (#788), the same values and rule as
     /// [`ConvertOptions::profile`](super::convert::ConvertOptions::profile).
     /// `speed` sets no limit: the member stores stay in RAM and the
-    /// partition wave is the core count. `bounded` keeps export's historical
+    /// partition wave is the core count. `bounded` keeps the smallest
     /// footprint: the stores spill and the wave keeps its memory-safe cap.
     /// `auto` keeps the stores in RAM when they fit the allowance and
     /// narrows the wave to fit it. Under every profile export still refuses
@@ -764,7 +763,7 @@ pub struct ExportOptions {
         value_parser = super::config::cli::spelled::<MemoryProfile>(&["auto", "speed", "bounded"]),
         help_heading = "Memory & performance"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Memory profile: `speed` holds everything in RAM, `bounded` spills to disk and holds the least, and `auto` sizes every buffer to the machine and spills when it must. The default mimalloc build also purges freed pages immediately under `bounded` (at a speed cost); a `--no-default-features` build uses the system allocator. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#memory-profiles>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Memory profile: `speed` holds everything in RAM, `bounded` spills to disk and holds the least, and `auto` sizes every buffer to the machine and spills when it must. The default mimalloc build also purges freed pages immediately under `bounded` (at a speed cost); a build without mimalloc uses the system allocator. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     #[cfg_attr(feature = "cli", arg(group = "export_only"))]
     pub profile: MemoryProfile,
     /// Worker threads in the global Rayon pool (#876). `None` (default):
@@ -782,7 +781,7 @@ pub struct ExportOptions {
         feature = "cli",
         arg(long, value_name = "N", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Worker threads for the whole run. Default: every core under `auto` and `speed`, at most 40 under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#worker-threads>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {workers_max} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", workers_max = super::convert::WORKER_THREADS_MAX), long_help = None))]
     #[cfg_attr(feature = "cli", arg(group = "export_only"))]
     pub workers: Option<usize>,
     /// Bytes of memory the run may use (#876), in place of the detected
@@ -796,7 +795,7 @@ pub struct ExportOptions {
         value_parser = super::config::cli::parse_size_bytes,
         help_heading = "Memory & performance"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Memory the run may use, such as `24G`, in place of the detected available memory (cgroup limit or `MemAvailable`); overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#memory-limit>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Memory the run may use, in place of the detected available memory (cgroup limit or `MemAvailable`); overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     #[cfg_attr(feature = "cli", arg(group = "export_only"))]
     pub memory_limit: Option<usize>,
     /// Top-level `name`, `description` and `attribution` written to the
@@ -820,7 +819,6 @@ with_setters!(ExportOptions {
     with_valve_max_step => valve_max_step: f64,
     with_tile_format => tile_format: TileFormat,
     with_mlt_profile => mlt_profile: MltProfile,
-    with_coverage_fill => coverage_fill: bool,
     with_simple_clip_fastpath => simple_clip_fastpath: bool,
     with_max_zoom_simplify_factor => max_zoom_simplify_factor: Option<f64>,
     with_shared_nodes => shared_nodes: bool,
@@ -831,12 +829,16 @@ with_setters!(ExportOptions {
     with_tile_range => tile_range: Option<crate::shard::TileRange>,
     with_zoom_ceiling => zoom_ceiling: Option<u8>,
     with_feature_id => feature_id: Option<String>,
+    with_string_properties => string_properties: Vec<String>,
+    with_property_min_zooms => property_min_zooms: Vec<PropertyMinZoom>,
     with_spill_dir => spill_dir: Option<PathBuf>,
     with_profile => profile: MemoryProfile,
     with_workers => workers: Option<usize>,
     with_memory_limit => memory_limit: Option<usize>,
     with_metadata => metadata: TilesetMetadata,
     with_variable_depth => variable_depth: bool,
+} internal {
+    top_zoom,
 });
 
 impl Default for ExportOptions {
@@ -852,7 +854,6 @@ impl Default for ExportOptions {
             valve_max_step: 2.0,
             tile_format: TileFormat::Mvt,
             mlt_profile: MltProfile::Web,
-            coverage_fill: false,
             variable_depth: false,
             simple_clip_fastpath: true,
             max_zoom_simplify_factor: None,
@@ -864,6 +865,9 @@ impl Default for ExportOptions {
             tile_range: None,
             zoom_ceiling: None,
             feature_id: None,
+            string_properties: Vec::new(),
+            property_min_zooms: Vec::new(),
+            top_zoom: None,
             spill_dir: None,
             profile: MemoryProfile::Auto,
             workers: None,
@@ -922,6 +926,40 @@ impl ExportOptions {
 
     pub(crate) fn check(&self) -> Result<(), ConfigError> {
         super::config::check_run_resources(self.workers, self.memory_limit)?;
+        if let Some(column) = &self.feature_id {
+            let reason = match &self.feature_order {
+                FeatureOrder::Column { name, .. } if name == column => {
+                    Some(FeatureIdColumnProblem::ConflictsWithFeatureOrder)
+                }
+                _ if self.string_properties.contains(column) => {
+                    Some(FeatureIdColumnProblem::ConflictsWithStringProperty)
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return Err(ConfigError::FeatureIdColumn {
+                    column: column.clone(),
+                    reason,
+                });
+            }
+        }
+        for (i, rule) in self.property_min_zooms.iter().enumerate() {
+            let name = &rule.name;
+            let why = if self.property_min_zooms[..i].iter().any(|r| r.name == *name) {
+                "has two rules; give it one"
+            } else if self.feature_id.as_ref() == Some(name) {
+                "is the --feature-id column, which is no property"
+            } else if matches!(&self.feature_order, FeatureOrder::Column { name: n, .. } if n == name)
+            {
+                "is the --feature-order column, which every feature needs; drop one of the two"
+            } else {
+                continue;
+            };
+            return Err(ConfigError::invalid_spec(
+                "--property-min-zoom / property_min_zooms",
+                format!("--property-min-zoom / property_min_zooms: {name:?} {why}"),
+            ));
+        }
         for (option, zoom) in [
             ("--min-zoom / min_zoom", self.min_zoom),
             ("--zoom-ceiling / zoom_ceiling", self.zoom_ceiling),
@@ -1073,14 +1111,6 @@ pub struct ZoomReport {
     /// when every tile fit at once. What the size valve costs, where
     /// `max_valve_passes` shows only its worst tile.
     pub valve_passes: u64,
-    /// #750 coverage-fill polygons drawn into this zoom's tiles; 0 without
-    /// [`ExportOptions::coverage_fill`] and at the finest zoom.
-    pub fill_polygons: usize,
-    /// Vertices of those fill polygons: the fill's share of the encode work.
-    pub fill_vertices: usize,
-    /// Fill polygons left out to stay within the fill's share of a tile's
-    /// size limit, smallest first.
-    pub fill_shed: usize,
     /// #803 stopped tiles at this zoom, counted in `tile_count`: tiles that
     /// hold every finest-level feature under them, with nothing stored
     /// below. 0 without [`ExportOptions::variable_depth`].
@@ -1092,10 +1122,17 @@ pub struct ZoomReport {
     /// How many of `over_limit_tiles` hold merged features (#873).
     #[serde(skip)]
     over_limit_merged: usize,
-    /// #873 tiles at this zoom that the merge valve re-encoded at a reduced
-    /// extent (halved down to 512) to fit their cap.
+    /// Features each tile lost to the valve: its id, those joined, and those
+    /// left out. For a merge of layers, which may replace the tile (#939).
+    #[serde(skip)]
+    reduced: Vec<(u64, (usize, usize))>,
+    #[serde(skip)]
+    undrawn: Vec<u64>,
+    /// #873 tiles at this zoom that the merge valve drew on a coarser grid
+    /// (halved down to 512) to fit their cap. A tile may state a larger
+    /// extent: such a grid is written on one twice as fine (#922).
     pub reduced_extent_tiles: usize,
-    /// The smallest extent among those tiles; `None` when there are none.
+    /// The coarsest grid among those tiles; `None` when there are none.
     pub min_reduced_extent: Option<u32>,
     /// #873 merged features the merge valve dropped at the extent floor.
     pub dropped_merged_features: usize,
@@ -1112,8 +1149,6 @@ pub struct ExportReport {
     pub source_losses: crate::diagnostics::SourceLosses,
     /// Aggregated diagnostics for this export only.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
-    /// Level materialization mode of the source overview file.
-    pub mode: String,
     /// The declared minimum zoom (coarsest level's zoom unless widened by
     /// [`ExportOptions::min_zoom`]) — what the CLI prints as the export's
     /// zoom range and what `vector_layers[].minzoom` advertises. The PMTiles
@@ -1208,20 +1243,6 @@ pub enum ExportError {
     /// Opening or reading the overview file failed.
     #[error("overview reader error: {0}")]
     Reader(#[from] ReaderError),
-    /// An export phase's required resident state exceeds its memory grant.
-    /// The display text retains the historical budget diagnostic, without
-    /// the preflight escape hatch: `TYLERTOO_SKIP_MEMORY_PREFLIGHT` covers
-    /// the up-front checks only, never this one.
-    #[error("io error: {phase} needs {needed} bytes but only {available} bytes are available; use a bigger machine or reduce the input with --bbox/--filter.")]
-    #[non_exhaustive]
-    BudgetExceeded {
-        /// Export phase that cannot fit.
-        phase: &'static str,
-        /// Required resident bytes.
-        needed: u64,
-        /// Granted workspace bytes.
-        available: u64,
-    },
     /// I/O error (writing the PMTiles archive).
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -1233,15 +1254,6 @@ pub enum ExportError {
     /// A core-library error (geometry decode, PMTiles write).
     #[error("{0}")]
     Core(#[from] crate::Error),
-    /// The input CRS is neither EPSG:4326 nor EPSG:3857.
-    #[error("unsupported CRS {crs:?} in {path}: export requires EPSG:4326 or EPSG:3857")]
-    #[non_exhaustive]
-    UnsupportedCrs {
-        /// The rejected CRS identifier.
-        crs: String,
-        /// The overview file (#452).
-        path: String,
-    },
     /// The file has no geometry column.
     #[error(
         "{} has no geometry column",
@@ -1265,11 +1277,9 @@ pub enum ExportError {
 
     /// A level resolves to a zoom above [`crate::tile::MAX_ZOOM`] (#371).
     ///
-    /// Two ways in. The `--gsd` door: an explicit GSD ladder records no `zoom`
-    /// on its levels, so the exporter derives one from the GSD, and that
-    /// derivation used to clamp to `u8::MAX` — a `--gsd 0.000005` exported at
-    /// z255 regardless of `--max-zoom`. And a recorded `zoom` out of range,
-    /// which an overview file written before the ceiling existed can carry.
+    /// Two ways in: an explicit GSD ladder records no `zoom` on its levels, so
+    /// the exporter derives one from the GSD, and another writer's overview
+    /// file can carry a recorded `zoom` out of range.
     /// Either way the level is named along with the zoom it resolves to.
     #[error(
         "overview level {level} (gsd {gsd} m) resolves to zoom {implied} — above the \
@@ -1316,11 +1326,9 @@ pub enum ExportError {
 
     /// `--tile-buffer` is wider than a shard's read-pruning margin (#498).
     ///
-    /// No longer raised since #433: the universal cap
-    /// ([`MAX_TILE_BUFFER_PX`], enforced as
-    /// [`ConfigError::TileBufferTooWide`]) is at most the
-    /// shard margin, so a buffer that would trip this trips that first. Kept
-    /// so code matching on it keeps compiling.
+    /// Never raised: the universal cap ([`MAX_TILE_BUFFER_PX`], enforced as
+    /// [`ConfigError::TileBufferTooWide`]) is at most the shard margin. Kept so
+    /// code matching on it keeps compiling.
     #[error(
         "--tile-buffer {buffer} is too wide for a sharded build: a shard prunes its input to \
          the row groups within {max} tile pixels of its range, so a wider buffer could pull \
@@ -1361,10 +1369,10 @@ pub enum ExportError {
     /// canonical one. It can only be exported with a zoom ceiling at or
     /// coarser than `recorded`.
     #[error(
-        "the overview file is partial: it was built with a zoom ceiling of z{recorded} (the \
-         coarse job of a sharded build), so it holds no level finer than z{recorded}{}. Export \
+        "{}{}. Export \
          it with a zoom ceiling of at most z{recorded}, or re-run the convert without the \
          ceiling for a complete pyramid",
+        super::levels::partial(*recorded),
         match requested {
             Some(c) => format!(" and cannot be exported up to z{c}"),
             None => " and cannot be exported as a whole pyramid".to_string(),
@@ -1398,13 +1406,8 @@ pub enum ExportError {
     /// threshold, both pass that check and both resolve here to the same
     /// zoom. Export keys each level's tiles by PMTiles tile id within that
     /// level's own zoom and streams levels ascending (#506); a duplicate
-    /// zoom would write that zoom's tile ids a second time. Before #506 this
-    /// silently clobbered directory entries (both levels used the same
-    /// row-major `(x, y)` key, so the second level's write just overwrote
-    /// the first level's slot in the directory — latent tile-data
-    /// corruption with no error). Since #506 it instead trips the writer's
-    /// ascending-tile-id `debug_assert!` in a debug build. Neither is
-    /// acceptable: reject it here, with a real error, before any scan runs.
+    /// zoom would write that zoom's tile ids a second time. Reject it here,
+    /// with a real error, before any scan runs.
     #[error(
         "overview levels {previous_level} (gsd {previous_gsd} m) and {level} (gsd {gsd} m) \
          both resolve to zoom {zoom}; every level must resolve to a distinct, strictly \
@@ -1441,6 +1444,32 @@ pub enum ExportError {
     #[non_exhaustive]
     UnknownProperty { name: String, available: String },
 
+    /// `--string-property` names no property the export publishes (#942).
+    #[error(
+        "--string-property {name:?} is not a property this export writes \
+         (exported: {available})"
+    )]
+    #[non_exhaustive]
+    UnknownStringProperty { name: String, available: String },
+
+    /// `--property-min-zoom` names no property the export publishes (#794).
+    #[error(
+        "--property-min-zoom {name:?} is not a property this export writes \
+         (exported: {available}){}",
+        PropertyMinZoom::px_hint(name)
+    )]
+    #[non_exhaustive]
+    UnknownPropertyMinZoom { name: String, available: String },
+
+    /// `tiles --feature-order` names no property the tiles carry (#949).
+    /// `export-pmtiles` and `pyramid` keep the input order and warn.
+    #[error(
+        "--feature-order column {name:?} is not a property the tiles carry \
+         (available: {available})"
+    )]
+    #[non_exhaustive]
+    FeatureOrderColumn { name: String, available: String },
+
     /// `--include-property` names a column the file has but the export
     /// cannot encode (#434): a binary column, or another Arrow type with
     /// neither an MVT scalar nor a JSON rendering. Distinguished from
@@ -1475,9 +1504,8 @@ pub enum ExportError {
     PropertyRequiredByKnob { name: String, knob: String },
 
     /// `--feature-id` (#443) names a column that cannot supply MVT feature
-    /// ids at all: absent, not an integer type, also the `--feature-order`
-    /// column, or aggregated by `--accumulate-attribute`. Raised before any
-    /// row is read.
+    /// ids at all: absent, not an integer type, or aggregated by
+    /// `--accumulate-attribute`. Raised before any row is read.
     #[error("--feature-id column {column:?} {reason}")]
     #[non_exhaustive]
     FeatureIdColumn {
@@ -1492,19 +1520,19 @@ pub enum ExportError {
     /// levels -- is checked up front, before any tile is written, so this
     /// arrives in seconds rather than after the coarser levels export.
     #[error(
-        "--feature-id column {column:?} {reason} at row {row} of the overview file (level \
-         {level}, z{zoom}; the overview file's own row order, not the source file's): every \
-         exported feature needs a non-negative integer id"
+        "--feature-id column {column:?} {reason} at input row {row} (from 0, in the \
+         data that was converted; level {level}, z{zoom}): every exported feature needs a \
+         non-negative integer id"
     )]
     #[non_exhaustive]
     InvalidFeatureId {
         /// The `--feature-id` column, as the caller named it.
         column: String,
-        /// The overview level whose row group holds the row.
+        /// The coarsest level that draws the row.
         level: usize,
         /// That level's Web Mercator zoom.
         zoom: u8,
-        /// 0-based row index in the overview file.
+        /// The row's index in the input that was converted, from 0.
         row: u64,
         /// What is wrong with the value.
         reason: InvalidFeatureIdReason,
@@ -1519,15 +1547,16 @@ pub enum ExportError {
         "overview level {level} (z{zoom}) cannot fit in memory: its densest tile, \
          z{zoom}/{x}/{y}, holds {members} features, an estimated {}, more than the {} of \
          {limit_source}. Export holds a whole tile in memory at once and never splits one, so \
-         no --partition-wave value fits it. Rebuild the overview (`tiles` or `overview`) to \
+         changing export concurrency cannot make it fit. Rebuild the overview (`tiles` or `overview`) to \
          keep fewer features at this zoom: with --verbatim, turn thinning back on for the \
-         dense geometry type alone (--point-thinning 4, --line-thinning 1 or \
-         --polygon-thinning 1, the defaults) and the rest stays verbatim; or drop --verbatim; \
+         dense geometry type alone (--point-thinning, --line-thinning, or \
+         --polygon-thinning) and the rest stays verbatim; or drop --verbatim; \
          or raise --min-zoom above z{zoom} so the dense coarse zooms are not built. If the \
-         machine does have the memory, set {SKIP_MEMORY_PREFLIGHT_ENV}=1 to downgrade this to \
-         a warning and attempt the export (#665)",
+         machine does have the memory, set {SKIP_MEMORY_PREFLIGHT_ENV}=true to downgrade this to \
+         a warning and attempt the export. See {}",
         human_bytes(*.estimate_bytes),
-        human_bytes(*.available_bytes)
+        human_bytes(*.available_bytes),
+        super::convert::MEMORY_SIZING_DOC
     )]
     #[non_exhaustive]
     TileExceedsMemory {
@@ -1558,6 +1587,22 @@ pub enum ExportError {
     },
 }
 
+/// Representative rendered memory error for frontend advice checks.
+#[doc(hidden)]
+pub fn tile_memory_message_for_docs() -> String {
+    ExportError::TileExceedsMemory {
+        level: 0,
+        zoom: 6,
+        x: 0,
+        y: 0,
+        members: 1000,
+        estimate_bytes: 8 << 30,
+        available_bytes: 4 << 30,
+        limit_source: "test limit",
+    }
+    .to_string()
+}
+
 #[doc(hidden)]
 impl From<arrow_schema::ArrowError> for ExportError {
     fn from(e: arrow_schema::ArrowError) -> Self {
@@ -1577,6 +1622,11 @@ impl crate::error::Classify for ExportError {
                 ErrorKind::Usage
             }
             ExportError::UnknownProperty { .. }
+            | ExportError::UnknownStringProperty { .. }
+            | ExportError::UnknownPropertyMinZoom { .. }
+            | ExportError::FeatureOrderColumn { .. }
+            | ExportError::FeatureIdColumn { .. }
+            | ExportError::InvalidFeatureId { .. }
             | ExportError::UnsupportedProperty { .. }
             | ExportError::CoveringProperty { .. }
             | ExportError::PropertyRequiredByKnob { .. }
@@ -1619,8 +1669,6 @@ struct EncodedTile {
     oversized: bool,
     /// What the size valve did to the tile (#745).
     valve: ValveTally,
-    /// The tile's coverage fill (#750).
-    fill: FillTally,
 }
 
 /// Arrow batch size for the partition read passes (the parquet reader default
@@ -1659,7 +1707,14 @@ pub fn export_pmtiles(
     output_path: impl AsRef<Path>,
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
-    export_pmtiles_with_partition_target(input_path, output_path, options, DEFAULT_PARTITION_TARGET)
+    let report = export_pmtiles_with_partition_target(
+        input_path,
+        output_path,
+        options,
+        DEFAULT_PARTITION_TARGET,
+    )?;
+    crate::diagnostics::Diagnostics::log_reduced(&report.diagnostics);
+    Ok(report)
 }
 
 /// A tile's `(merge, drop)` valve floors ([`predicted_valve_floors`]).
@@ -1682,23 +1737,22 @@ pub fn predicted_valve_floors(
     // The export it predicts validates and applies these first.
     options.validate()?;
     let diagnostics = crate::diagnostics::Diagnostics::default();
-    let reader = OverviewReader::open(overview)?;
-    let crs = crs_from_descriptor(reader.resolved_schema(), overview, &diagnostics)?;
+    let reader = OverviewFile::open(overview)?;
     let zooms = resolve_level_zooms(reader.meta(), reader.num_levels())?;
+    let plane = reader.plane(zooms[zooms.len() - 1], options)?;
     let mut budget = export_budget();
     let band = BandRead {
-        source: reader.source(),
+        file: &reader,
         budget,
         profile: options.profile,
     };
     let cols = resolve_export_columns((&reader, band), options, &zooms)?;
     let (_, floors) = scan_with_floors(
         &reader,
-        crs,
+        plane,
         (&cols.published, cols.feature_id.as_ref()),
         (options, &zooms),
         &mut budget,
-        (&ExportTimers::default(), None),
         &diagnostics,
     )?;
     Ok(floors
@@ -1714,12 +1768,15 @@ pub fn predicted_valve_floors(
 }
 
 /// Intermediate archives run their ordinary valves; only over-limit tile
-/// reporting at shared zooms belongs to the merge.
+/// reporting at shared zooms belongs to the merge. The user warnings `run`
+/// has logged are not repeated.
 pub(crate) fn export_pmtiles_for_join(
     input: &Path,
     output: &Path,
     options: &ExportOptions,
     shared_zooms: &[u8],
+    run: &crate::diagnostics::Diagnostics,
+    tally: Option<ScanTally>,
 ) -> Result<(ExportReport, JointMembers), ExportError> {
     let config = options.validate()?;
     export_pmtiles_validated(
@@ -1728,8 +1785,8 @@ pub(crate) fn export_pmtiles_for_join(
         &config,
         DEFAULT_PARTITION_TARGET,
         &Pass2Knobs::production(false, None),
-        &mut export_budget(),
-        shared_zooms,
+        (&mut export_budget(), tally),
+        (shared_zooms, run),
     )
     .map(|run| (run.report, run.joint_members))
 }
@@ -1879,17 +1936,16 @@ fn open_writer(
     Ok(writer)
 }
 
-/// Full implementation with the #235 test knobs: `force_legacy_pass2` pins the
-/// pre-#235 per-level wave-read pass 2 (the byte-identity oracle the
-/// single-read fan-out is tested against; also the production duplicating
-/// path), and `backing_override` forces the member store's RAM/spill backing
+/// Full implementation with two test knobs: `per_wave_reads` reads a level
+/// once a wave, not once into a member store (#740), the byte-identity oracle
+/// of the store, and `backing_override` forces the store's RAM/spill backing
 /// instead of the auto decision. Production callers pass `(false, None)`.
 fn export_pmtiles_impl(
     input_path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
     options: &ExportOptions,
     partition_target: usize,
-    force_legacy_pass2: bool,
+    per_wave_reads: bool,
     backing_override: Option<SinkBacking>,
 ) -> Result<ExportReport, ExportError> {
     export_pmtiles_run(
@@ -1897,15 +1953,15 @@ fn export_pmtiles_impl(
         output_path,
         options,
         partition_target,
-        &Pass2Knobs::production(force_legacy_pass2, backing_override),
+        &Pass2Knobs::production(per_wave_reads, backing_override),
     )
     .map(|run| run.report)
 }
 
 impl Pass2Knobs {
-    fn production(force_legacy_pass2: bool, backing_override: Option<SinkBacking>) -> Self {
+    fn production(per_wave_reads: bool, backing_override: Option<SinkBacking>) -> Self {
         Self {
-            force_legacy_pass2,
+            per_wave_reads,
             backing_override,
             concurrent_levels: true,
             checkpoint_interval: CHECKPOINT_INTERVAL,
@@ -1926,7 +1982,7 @@ impl Pass2Knobs {
 /// Production runs `concurrent_levels: true`, [`CHECKPOINT_INTERVAL`] and
 /// no `fail_level`.
 struct Pass2Knobs {
-    force_legacy_pass2: bool,
+    per_wave_reads: bool,
     backing_override: Option<SinkBacking>,
     /// `false` pins the strictly serial level loop, the byte-identity
     /// oracle for the concurrent level groups.
@@ -1972,12 +2028,6 @@ struct Pass2Run {
     /// The zoom each checkpoint was capped at, in order.
     #[cfg(test)]
     checkpoint_zooms: Vec<u8>,
-    /// Whether the levels read from the single-read member store (#235).
-    #[cfg(test)]
-    single_read: bool,
-    /// The single-read store's backing, when it ran.
-    #[cfg(test)]
-    store_backing: Option<SinkBacking>,
     /// The resolved partition-wave ceiling.
     #[cfg(test)]
     ceiling_wave: usize,
@@ -2009,8 +2059,8 @@ fn export_pmtiles_run(
         &validated,
         partition_target,
         knobs,
-        &mut budget,
-        &[],
+        (&mut budget, None),
+        (&[], &crate::diagnostics::Diagnostics::default()),
     )
 }
 
@@ -2024,11 +2074,11 @@ fn export_pmtiles_validated(
     config: &super::config::ValidatedConfig<'_, ExportOptions>,
     partition_target: usize,
     knobs: &Pass2Knobs,
-    budget: &mut MemoryBudget,
-    shared_zooms: &[u8],
+    (budget, tally): (&mut MemoryBudget, Option<ScanTally>),
+    (shared_zooms, run): (&[u8], &crate::diagnostics::Diagnostics),
 ) -> Result<Pass2Run, ExportError> {
-    let diagnostics = &crate::diagnostics::Diagnostics::default();
-    super::pipeline::memory_diagnostic(diagnostics);
+    let diagnostics = &crate::diagnostics::Diagnostics::default().logging_with(run);
+    super::memory_limit::memory_diagnostic(diagnostics);
     diagnostics.set_python_loss_budget(budget.python_loss_allowance());
     let options = config.options();
     diagnostics.set_accounting_spill_dir(options.spill_dir.as_deref());
@@ -2045,26 +2095,24 @@ fn export_pmtiles_validated(
     let _tile_trace = crate::tile_trace::Session::start(diagnostics);
     let input_path = input_path.as_ref();
 
-    let reader = OverviewReader::open(input_path)?;
+    let reader = OverviewFile::open(input_path)?;
     let meta = reader.meta().clone();
     if options.variable_depth {
-        variable_depth::check_file(&meta, reader.mode())?;
+        variable_depth::check_file(&meta)?;
     }
-    let crs = crs_from_descriptor(reader.resolved_schema(), input_path, diagnostics)?;
-
     let num_levels = reader.num_levels();
     // #371: every level's zoom is resolved (and ceiling-checked) before any
     // scan runs — a level whose GSD implies a zoom past `MAX_ZOOM` fails here
     // rather than producing an archive with wrapped tile ids.
     //
-    // #506 follow-up: `OverviewsMeta::validate` (run by `OverviewReader::open`
+    // #506 follow-up: the footer's own check (run by `OverviewFile::open`
     // above) only requires `gsd` to be strictly decreasing across levels, not
     // that the ZOOM each one derives to is distinct — two GSDs close enough
     // to round to the same integer zoom both pass that check. Resolve every
     // level's zoom here and require strict ascent before any scan runs; see
-    // [`ExportError::LevelZoomsNotAscending`] for what a collision used to do
-    // silently (pre-#506) and what it does now if left unrejected.
+    // [`ExportError::LevelZoomsNotAscending`].
     let level_zooms = resolve_level_zooms(&meta, num_levels)?;
+    let plane = reader.plane(level_zooms[num_levels - 1], options)?;
     // #498: the zooms this export will actually emit, which is what #380's
     // declared-minimum rules must be measured against. A data shard starts at
     // the pivot however coarse the overview file is (the coarser levels belong
@@ -2083,8 +2131,8 @@ fn export_pmtiles_validated(
     // #498: the read-pruning safety bound. A shard's convert prunes input row
     // groups against its tile range widened by at least
     // `SHARD_BUFFER_MARGIN_TILES` pivot tiles; a buffer wider than that margin would let a feature render
-    // into a shard's tile from a row group the shard never read. Since #433
-    // the universal `MAX_TILE_BUFFER_PX` cap (checked in `validate` above) is
+    // into a shard's tile from a row group the shard never read. The
+    // universal `MAX_TILE_BUFFER_PX` cap (checked in `validate` above) is
     // at most that margin, so no buffer that reaches here can breach it; the
     // `const` assertion beside `MAX_SHARD_TILE_BUFFER_PX` keeps that true.
     debug_assert!(options.tile_buffer <= crate::shard::MAX_SHARD_TILE_BUFFER_PX);
@@ -2139,7 +2187,7 @@ fn export_pmtiles_validated(
         (
             &reader,
             BandRead {
-                source: reader.source(),
+                file: &reader,
                 budget: *budget,
                 profile: options.profile,
             },
@@ -2147,8 +2195,16 @@ fn export_pmtiles_validated(
         options,
         &level_zooms,
     )?;
+    if let Some(fid) = feature_id.as_ref().filter(|fid| fid.wide) {
+        diagnostics.once(crate::diagnostics::Diagnostic::WideFeatureId {
+            count: 1,
+            name: fid.name.clone(),
+        });
+    }
     let fit_member_bytes = export_member_bytes(&reader, &published, mean_member_bytes);
-    let member_bytes = fit_member_bytes.map(|bytes| export_member_resident_bytes(bytes, options));
+    let member = export_member_price(&reader, &published, mean_member_bytes, options);
+    let sampled = sampled_member_bytes(&reader, &published)?;
+    let member = member.map(|m| m.at_least(sampled));
 
     // Writer: field metadata + layer name are derived from the first level's
     // schema (property columns, level/covering excluded).
@@ -2177,20 +2233,39 @@ fn export_pmtiles_validated(
     // `--feature-order level` work on an input whose own `level` column was
     // renamed to clear the reserved one: the source name is restored on
     // export, so that is the key the tile carries and the key to sort on.
-    warn_if_order_column_is_absent(reader.schema(), &published, &options.feature_order);
+    // `tiles` refuses such a name before its convert ([`check_columns`]), or
+    // a `COL:value` one after it ([`check_category_order`]).
+    if let FeatureOrder::Column { name, .. } = &options.feature_order {
+        if order_column_is_absent(reader.schema(), &published, &options.feature_order) {
+            diagnostics.once(crate::diagnostics::Diagnostic::FeatureOrderColumnAbsent {
+                count: 1,
+                name: name.clone(),
+                layer: options.layer_name.clone(),
+                available: published_property_names(reader.schema(), &published),
+            });
+        }
+    }
+    let finest = level_zooms.last().copied();
+    if let Some(top) =
+        columns::top_zoom(&meta, &level_zooms, options).filter(|t| finest == Some(*t))
+    {
+        for rule in options.property_min_zooms.iter().filter(|r| r.zoom > top) {
+            diagnostics.once(crate::diagnostics::Diagnostic::PropertyMinZoomPastTop {
+                count: 1,
+                name: rule.name.clone(),
+                zoom: rule.zoom,
+                top,
+            });
+        }
+    }
     writer.set_fields(field_metadata(
         reader.schema(),
-        reader.resolved_schema().geometry_index(),
+        Some(reader.geometry_index()),
         &published,
     ));
 
     // Pass 1 (scan), **all levels in one streaming read of the file** (issue
-    // #233). Scanning each level independently re-reads and re-decodes every
-    // coarse row group from every finer level's accumulating prefix (§5.1) —
-    // `Σ_k |prefix_k|` decodes. Instead read each band once and fan its
-    // features to the tile-size accumulators of every level whose prefix
-    // includes it. O(#tiles) memory per level; the per-level `LevelScan`s are
-    // byte-identical to independent per-level scans.
+    // #233): each level's rows once.
     // #571: the continuous RSS sampler starts HERE, with the scan it is
     // meant to watch, iff profiling is on (no thread otherwise). It is handed
     // to `ExportProgress` below; an early `?` return drops it, which stops
@@ -2201,24 +2276,40 @@ fn export_pmtiles_validated(
     // #803: rule A′ is gathered in the same read.
     let mut vd_scan = options
         .variable_depth
-        .then(|| {
-            variable_depth::VdScan::new(&meta, reader.geo_metadata_json(), level_zooms.clone())
-        })
+        .then(|| variable_depth::VdScan::new(&meta, level_zooms.clone()))
         .transpose()?;
     // #768: the valve floors, from the whole scan (before a shard restricts
     // it). Each tile's need comes from its own members alone, so a shard,
     // which holds every row of the tiles in its range and of their
     // neighbours (`shard::SHARD_READ_MARGIN_TILES`), predicts the floors the
     // full build does.
-    let (mut scans, floors) = scan_with_floors(
+    let (mut scans, ahead) = scan_before_floors(
         &reader,
-        crs,
-        (&published, feature_id.as_ref()),
+        plane,
         (options, &level_zooms),
-        budget,
+        (budget, tally),
         (&timers, vd_scan.as_mut()),
         diagnostics,
     )?;
+    let predict = |ahead: &FloorsAhead, beside| {
+        let cols = (&published, feature_id.as_ref());
+        let levels = (options, &level_zooms[..]);
+        ahead.predict(beside, (&reader, plane, cols), levels, diagnostics)
+    };
+    // PERF (#922): the floors are predicted while the coarse levels fill, which
+    // does not read them. Not where nothing is filled; `bounded` holds one
+    // phase's members at a time, and the pins need the predictor's memory.
+    let mut ahead = Some(ahead);
+    let mut floors = None;
+    if options.profile == MemoryProfile::Bounded
+        || options.variable_depth
+        || !reader.shares_reads()
+        || collect::pins_finest_level(&meta, options)
+    {
+        let predicted = predict(&ahead.take().expect("just scanned"), false)?;
+        budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());
+        floors = Some(predicted);
+    }
 
     // #498: a sharded build's export owns a slice of the tile space, not all
     // of it. Restricting the SCAN — the per-zoom tile-count map every
@@ -2231,12 +2322,12 @@ fn export_pmtiles_validated(
         (
             &reader,
             BandRead {
-                source: reader.source(),
+                file: &reader,
                 budget: *budget,
                 profile: options.profile,
             },
         ),
-        crs,
+        plane,
         options,
         budget,
         diagnostics,
@@ -2268,15 +2359,12 @@ fn export_pmtiles_validated(
     // before the scan (`None` when profiling is off).
     let mut progress = ExportProgress::new(num_levels, timers, rss_sampler, knobs);
 
-    // Plan every level's partitions and wave width up front. The partitioning
-    // single-read fill (#235) routes members by (level, partition, wave), so
-    // the drain loop below must consume the exact same plan it was filled
-    // against; hoisting the planning out of the level loop guarantees that.
+    // Plan every level's partitions and wave width up front.
     let partition_budget = PartitionBudget {
         partition_target,
         ceiling_wave,
         auto_wave,
-        member_bytes,
+        member,
         fit_member_bytes,
         profile: options.profile,
         budget: *budget,
@@ -2299,36 +2387,16 @@ fn export_pmtiles_validated(
     let wave_starts: Vec<Vec<usize>> = plans.iter().map(|p| p.wave_starts.clone()).collect();
     progress.end_scan(t_scan);
 
-    // Pass 2 read strategy (#235): in partitioning mode a level's render set
-    // is the accumulating row-group prefix (§5.1), so the legacy per-level
-    // wave read re-reads and re-decodes every coarse row group once per finer
-    // level per wave. Instead read every band exactly once, clip each feature
-    // at every including level's zoom during that single pass, and buffer the
-    // clipped members in a per-(level, wave) store whose RAM footprint is
-    // bounded by the same auto RAM-vs-spill policy as the converter's pass-2
-    // sinks. Duplicating bands are self-contained — the per-level wave read
-    // already touches each row group for exactly one level — so the legacy
-    // path is kept there (and as the tests' byte-identity oracle).
     // #647: consecutive small levels run as one concurrent group. On `auto`
     // the cap sizes from the same RAM budget as the #311 per-level guard.
     // An explicit wave sizes the cap from its width alone, as #311 does.
-    // `concurrent_levels: false` (cap 0) is the serial test oracle. Sized
-    // before the store's grant below, like every other plan decision.
-    let group_cap = level_group_member_cap(
-        ceiling_wave,
-        partition_target,
-        member_bytes.filter(|_| auto_wave),
-        options.profile,
-        auto_wave.then_some(&*budget),
-    );
-    let group_cap = if knobs.concurrent_levels {
-        group_cap
-    } else {
-        0
-    };
-    let single_read = matches!(reader.mode(), Mode::Partitioning) && !knobs.force_legacy_pass2;
-    // The not-yet-flushed buffer of whichever member store runs: the
-    // export-wide one (#235), or one multi-wave level's at a time (#740).
+    // What the budget affords is asked of it as it is before the store's
+    // grant below, like every other plan decision; the cap itself waits for
+    // the coarse levels' measured members.
+    let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
+    let mut ungranted = *budget;
+    // The not-yet-flushed buffer of whichever member store runs: the coarse
+    // levels' shared one, or one multi-wave level's at a time (#740).
     // A fixed 128 MiB under every profile (want = floor): the budget makes
     // no decision here, it only charges the buffer so later grants see it.
     // A filling store narrows it from measured members (#788 step 3).
@@ -2341,8 +2409,7 @@ fn export_pmtiles_validated(
     );
     let store_ram = usize::try_from(store_grant.bytes()).unwrap_or(usize::MAX);
     // #733: the tile-gzip cache's payload, granted once before any tile is
-    // encoded, in slices of one shard's share of the 8 MiB the Madagascar
-    // repeats were measured to need. A tighter budget gets fewer slices,
+    // encoded, in slices of one shard's share. A tighter budget gets fewer slices,
     // down to one.
     let gzip_grant = budget.fit(
         options.profile,
@@ -2358,77 +2425,22 @@ fn export_pmtiles_validated(
     let gzip_cache = Arc::new(TileGzipCache::new(
         usize::try_from(gzip_grant.bytes()).unwrap_or(usize::MAX),
     ));
-    let mut store = if single_read {
-        let backing = knobs.backing_override.unwrap_or_else(|| {
-            fill_backing(
-                &scans,
-                num_levels,
-                options.profile,
-                budget,
-                mean_member_bytes,
-            )
-        });
-        // #571: entered only when the fill runs, so a duplicating-mode export
-        // (no fill) has no `fill` entry in `phase_peaks_mib`.
-        progress.enter_phase("fill");
-        let t_fill = Instant::now();
-        let store = fill_member_store(
-            &reader,
-            &FanoutCtx {
-                // shortcut: like the levels' band reads below, the fill's
-                // read-ahead (at most `BAND_READ_AHEAD_BATCHES` per reader)
-                // is not charged to the budget; charge a `grant_read_ahead`
-                // if a profile shows the fill's peak RSS growing.
-                band: BandRead {
-                    source: reader.source(),
-                    budget: *budget,
-                    profile: options.profile,
-                },
-                crs,
-                plans: &plans,
-                opts: options,
-                published: &published,
-                feature_id: feature_id.as_ref(),
-                timers: &progress.profile.timers,
-                pins: pins.as_ref(),
-            },
-            StoreBacking {
-                backing,
-                ram_budget: store_ram,
-                resident: 0,
-            },
-            diagnostics,
-        )?;
-        progress.end_fill(t_fill);
-        Some(store)
-    } else {
-        None
-    };
-    #[cfg(test)]
-    let store_backing = store.as_ref().map(|s| {
-        if s.spill.is_some() {
-            SinkBacking::Spill
-        } else {
-            SinkBacking::Ram
-        }
-    });
     // #571: the per-level wave loop — the analogous phase to convert's
     // pass-2 output sink, and where a single dense level's clip/encode
     // buffers can peak between the (rare) checkpoint boundaries.
     progress.enter_phase("levels");
 
     let t_levels = Instant::now();
-    // #740: without the export-wide store, a level split into several waves
-    // reads its band once into a one-level store instead of once per wave.
+    // #740: a level split into several waves reads its band once into a one-level store instead of once per wave.
     // The store holds every wave of the level (up to 5.7 waves' members on
     // NZ z14) where the wave sizing budgets for one, so its backing is the
     // budget's: in RAM when the level fits, otherwise spilling what the
-    // grant does not cover ([`level_read_backing`]). The forced legacy read
-    // keeps the per-wave reads (the tests' oracle).
-    let level_read = (store.is_none() && !knobs.force_legacy_pass2).then_some(LevelRead {
+    // grant does not cover ([`level_read_backing`]).
+    let level_read = (!knobs.per_wave_reads).then_some(LevelRead {
         forced: knobs.backing_override,
         ram_budget: store_ram,
-        member_bytes,
+        member,
+        encoding,
         profile: options.profile,
     });
     #[cfg(test)]
@@ -2454,11 +2466,10 @@ fn export_pmtiles_validated(
     let template = ExportLevelCtx {
         reader: &reader,
         band: BandRead {
-            source: reader.source(),
-            // shortcut: the read-ahead is sized from the budget as the levels
-            // start and is not charged to it (the old one-thread pipe was not
-            // either); charge a `grant_read_ahead` per band read if a profile
-            // shows the levels' peak RSS growing.
+            file: &reader,
+            // shortcut: the read-ahead is sized from the budget as the levels start and
+            // is not charged to it; charge a `grant_read_ahead` per band read if a
+            // profile shows the levels' peak RSS growing.
             budget: *budget,
             profile: options.profile,
         },
@@ -2466,18 +2477,17 @@ fn export_pmtiles_validated(
         plan: &unplanned.1,
         level_idx: 0,
         num_levels,
-        crs,
+        plane,
         published: &published,
         feature_id: feature_id.as_ref(),
         options,
         gzip_cache: &gzip_cache,
         start,
-        fills: None,
         terminals: &[],
         level_read,
-        member_bytes,
+        member,
         pins: pins.as_ref(),
-        floors: Some(&floors),
+        floors: None,
         #[cfg(test)]
         work: &work,
     };
@@ -2492,6 +2502,89 @@ fn export_pmtiles_validated(
             ..template
         })
         .collect();
+    // The coarse levels of a file in input order share one read. Not with
+    // variable depth, which plans its finer levels as it goes.
+    let mut coarse_fill = None;
+    // The predictor's state is still held beside the fill.
+    let mut fill_band = template.band;
+    if let Some(ahead) = &ahead {
+        let held = ahead.resident_bytes();
+        fill_band.budget.reserve_up_to(MemoryPhase::Scan, held);
+    }
+    if let Some(member) =
+        member.filter(|_| level_read.is_some() && reader.shares_reads() && !options.variable_depth)
+    {
+        let one_reader = plans.len() > 1
+            && memory_limit_in_force(None)
+            && reads_with_one(template.band, plans.len() - 2)?;
+        let boxes = drawn_boxes(&levels, &progress.profile.timers);
+        let read = reader.decoded_bytes((&boxes, plane)).map_err(read_error)?;
+        let (limit, backing) = coarse_backing(options.profile, store_ram, one_reader, read);
+        let coarse = coarse_levels(&plans, member, limit);
+        coarse_fill = (coarse > 0).then_some((coarse, backing));
+    }
+    let mut beside = None;
+    let store = rayon::in_place_scope(|scope| {
+        if let Some(ahead) = ahead.take() {
+            let filling = coarse_fill.is_some();
+            let beside = &mut beside;
+            scope.spawn(move |_| *beside = Some(predict(&ahead, filling)));
+        }
+        let Some((coarse, backing)) = coarse_fill else {
+            return Ok(None);
+        };
+        let levels: Vec<_> = (levels[..coarse].iter())
+            .map(|level| ExportLevelCtx {
+                band: fill_band,
+                ..*level
+            })
+            .collect();
+        fill_coarse_levels(
+            &levels,
+            &plans[..coarse],
+            backing,
+            &progress.profile.timers,
+            diagnostics,
+        )
+        .map(Some)
+    });
+    if let Some(predicted) = beside.transpose()? {
+        for budget in [&mut *budget, &mut ungranted] {
+            budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());
+        }
+        floors = Some(predicted);
+    }
+    let mut store = store?;
+    let template = ExportLevelCtx {
+        floors: floors.as_ref(),
+        ..template
+    };
+    let levels: Vec<ExportLevelCtx<'_>> = (levels.iter())
+        .map(|level| ExportLevelCtx {
+            floors: floors.as_ref(),
+            ..*level
+        })
+        .collect();
+    // `concurrent_levels: false` (cap 0) is the serial test oracle.
+    let group_cap = if knobs.concurrent_levels {
+        let member = member.filter(|_| auto_wave);
+        let measured = store.as_ref().and_then(MemberStore::mean_member_bytes);
+        let affordable = memory_safe_wave_members(
+            member.map(|m| m.at_least(measured)),
+            encoding,
+            options.profile,
+            &ungranted,
+        );
+        level_group_member_cap(
+            ceiling_wave,
+            partition_target,
+            member.and_then(|_| held_member_bytes(store.as_ref(), member)),
+            affordable,
+            options.profile,
+        )
+    } else {
+        0
+    };
     let (level_groups, gate) = group_schedule(group_cap, &plans, partition_target, options.profile);
     let mem = LevelMemory {
         store: store.as_mut(),
@@ -2528,7 +2621,7 @@ fn export_pmtiles_validated(
                     probe: variable_depth::Probe {
                         reader: &reader,
                         band: template.band,
-                        crs,
+                        plane,
                         published: &published,
                         feature_id: feature_id.as_ref(),
                         options,
@@ -2565,17 +2658,18 @@ fn export_pmtiles_validated(
     // findings into the profile `emit` is about to write.
     progress.finish_rss_sampler();
 
-    let mode = format!("{:?}", reader.mode()).to_lowercase();
     progress.profile.emit(
         &ExportProfileTarget {
             output: output_path.as_ref(),
             layer_name: &options.layer_name,
-            mode: &mode,
             partition_wave_width: ceiling_wave,
             start,
         },
         diagnostics,
     );
+    for name in published.wide_integer_columns() {
+        diagnostics.once(crate::diagnostics::Diagnostic::WideIntegerProperty { count: 1, name });
+    }
 
     #[cfg(test)]
     let work = work.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -2586,41 +2680,48 @@ fn export_pmtiles_validated(
             zoom.over_limit_merged = 0;
         }
     }
+    let reduced = zooms
+        .iter_mut()
+        .filter(|zoom| shared_zooms.contains(&zoom.zoom))
+        .flat_map(|zoom| std::mem::take(&mut zoom.reduced))
+        .collect();
+    // Move the existing scan counts, retaining only zooms the join can
+    // retry. No additional overview scan or count-map copy is needed.
+    let mut tile_counts: BTreeMap<_, _> = scans
+        .into_iter()
+        .zip(&level_zooms)
+        .filter(|(_, z)| {
+            shared_zooms.contains(z)
+                && coarsest_zoom <= **z
+                && **z <= max_zoom
+                && !options.variable_depth
+        })
+        .flat_map(|(scan, _)| scan.tile_counts)
+        .collect();
+    for id in zooms
+        .iter_mut()
+        .flat_map(|z| std::mem::take(&mut z.undrawn))
+    {
+        tile_counts.entry(id).and_modify(|count| *count = 0);
+    }
     Ok(Pass2Run {
-        // Move the existing scan counts, retaining only zooms the join can
-        // retry. No additional overview scan or count-map copy is needed.
         joint_members: JointMembers {
             member_bytes: fit_member_bytes,
-            tile_counts: scans
-                .into_iter()
-                .zip(&level_zooms)
-                .filter(|(_, z)| {
-                    shared_zooms.contains(z)
-                        && coarsest_zoom <= **z
-                        && **z <= max_zoom
-                        && !options.coverage_fill
-                        && !options.variable_depth
-                })
-                .flat_map(|(scan, _)| scan.tile_counts)
-                .collect(),
+            reduced,
+            tile_counts,
         },
         report: ExportReport::from_zooms(
-            mode,
             (min_zoom, max_zoom),
             zooms,
             skipped_property_columns,
             start,
         )
         .with_variable_depth(probed)
-        .with_diagnostics(diagnostics)?,
+        .with_diagnostics((options.size_valve, shared_zooms), diagnostics)?,
         #[cfg(test)]
         level_groups,
         #[cfg(test)]
         checkpoint_zooms: progress.checkpoint_zooms,
-        #[cfg(test)]
-        single_read,
-        #[cfg(test)]
-        store_backing,
         #[cfg(test)]
         ceiling_wave,
         #[cfg(test)]
@@ -2635,6 +2736,7 @@ fn export_pmtiles_validated(
 impl ExportReport {
     fn with_diagnostics(
         mut self,
+        (valve, shared): (SizeValve, &[u8]),
         sink: &crate::diagnostics::Diagnostics,
     ) -> Result<Self, ExportError> {
         use crate::diagnostics::Diagnostic;
@@ -2644,6 +2746,16 @@ impl ExportReport {
         sink.record(Diagnostic::EncodeQuantized {
             count: self.encode_quantized_features,
         });
+        // At a shared zoom the merge counts, once it knows the tile it writes.
+        for z in self.zooms.iter().filter(|z| !shared.contains(&z.zoom)) {
+            let merged = z.reduced.iter().map(|lost| lost.1 .0).sum();
+            let left_out: usize = z.reduced.iter().map(|lost| lost.1 .1).sum();
+            sink.record(Diagnostic::FeaturesReduced {
+                count: merged + left_out,
+                valve,
+                merged,
+            });
+        }
         sink.record(Diagnostic::Merged {
             count: self.merged_features,
         });
@@ -2696,7 +2808,6 @@ impl ExportReport {
     /// Pulled out of `export_pmtiles_run` to keep it under clippy's
     /// function-length ceiling.
     fn from_zooms(
-        mode: String,
         (min_zoom, max_zoom): (u8, u8),
         zooms: Vec<ZoomReport>,
         skipped_property_columns: Vec<SkippedPropertyColumn>,
@@ -2705,7 +2816,6 @@ impl ExportReport {
         Self {
             diagnostics: Vec::new(),
             source_losses: Default::default(),
-            mode,
             min_zoom,
             max_zoom,
             total_tiles: zooms.iter().map(|z| z.tile_count).sum(),
@@ -2744,20 +2854,62 @@ impl ExportReport {
 /// One member's estimated resident size (#665): [`member_resident_bytes`]
 /// over the finest level's mean stored row size and the properties every
 /// member carries. The [`check_levels_fit`] refusal uses this price; wave,
-/// group and store fits add merge-valve workspace through
-/// [`export_member_resident_bytes`]. Neither affects output bytes.
-/// Pulled out of `export_pmtiles_run` to keep it
-/// under clippy's function-length ceiling.
+/// group and store fits use [`export_member_price`]. Neither affects output
+/// bytes.
 fn export_member_bytes(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     published: &PublishedNames,
     mean_stored_bytes: Option<u64>,
 ) -> Option<u64> {
-    let properties = reader
-        .resolved_schema()
-        .geometry_index()
-        .map_or(0, |g| property_columns(reader.schema(), g, published).len());
+    let properties = published_properties(reader, published);
     mean_stored_bytes.map(|mean| member_resident_bytes(mean, properties))
+}
+
+/// What the planner takes a member to cost; `None`, as for a file of empty
+/// rows, when the footer does not tell.
+fn export_member_price(
+    reader: &OverviewFile,
+    published: &PublishedNames,
+    mean_stored_bytes: Option<u64>,
+    options: &ExportOptions,
+) -> Option<MemberPrice> {
+    let properties = published_properties(reader, published);
+    mean_stored_bytes.map(|mean| MemberPrice::new(mean, properties, options))
+}
+
+/// The mean bytes of the finest level's members without their geometry, over
+/// one batch: the footer counts a repeated string once, every member holds it.
+fn sampled_member_bytes(
+    reader: &OverviewFile,
+    published: &PublishedNames,
+) -> Result<Option<u64>, ExportError> {
+    // Not the export's own: a sampled row may lie outside its tile range.
+    let published = &PublishedNames {
+        wide_columns: Arc::default(),
+        ..published.clone()
+    };
+    let level = reader.num_levels() - 1;
+    let groups = reader.rows_of_groups(level);
+    let Some(group) = groups.get(groups.len() / 2) else {
+        return Ok(None);
+    };
+    let mut mean = None;
+    reader.read_rows(level, std::slice::from_ref(group), None, |batch, _| {
+        let geometry = reader.geometry_index();
+        let rows =
+            AttrColumns::new(&batch.schema(), geometry, published, None, level).extract(batch)?;
+        let bytes: usize = rows.rows.iter().map(|r| r.len()).sum();
+        mean = bytes
+            .checked_div(batch.num_rows())
+            .map(|b| (b + MEMBER_PRICE) as u64);
+        Ok(ReadFlow::Stop)
+    })?;
+    Ok(mean)
+}
+
+/// How many properties every member carries.
+fn published_properties(reader: &OverviewFile, published: &PublishedNames) -> usize {
+    property_columns(reader.schema(), reader.geometry_index(), published).len()
 }
 
 #[cfg(test)]
@@ -2766,7 +2918,15 @@ mod encode_cost_tests;
 mod packed_props;
 
 #[cfg(test)]
+mod check_columns_tests;
+#[cfg(test)]
+mod once_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 #[path = "export/valve_cost_tests.rs"]
 mod valve_cost_tests;
+
+#[cfg(all(test, feature = "cli"))]
+#[path = "help_tests.rs"]
+mod help_tests;

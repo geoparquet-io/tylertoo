@@ -39,9 +39,19 @@ use crate::tile::TileBounds;
 use geo::{BoundingRect, Coord, Geometry, LineString, MultiLineString, MultiPolygon, Polygon};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::core::solver::Solver;
 use i_overlay::float::clip::FloatClip;
 use i_overlay::float::overlay::FloatOverlay;
 use i_overlay::string::clip::ClipRule;
+
+/// `i_overlay` on the calling thread alone. Its parallel solver joins on the
+/// current rayon pool, where a waiting worker steals other tiles' work, so
+/// only the giant tile unions use it, on a pool of their own
+/// (`mvt::tile_polygon`).
+pub(crate) const SERIAL_SOLVER: Solver = Solver {
+    multithreading: None,
+    ..Solver::AUTO
+};
 
 // ============================================================================
 // Type Aliases
@@ -250,7 +260,7 @@ pub fn clip_polygon_ioverlay(
         &[subj],
         &[clip],
         Default::default(),
-        Default::default(),
+        SERIAL_SOLVER,
     );
     let result: IOverlayShapes = overlay.overlay(OverlayRule::Intersect, FillRule::EvenOdd);
 
@@ -301,7 +311,7 @@ pub fn clip_multipolygon_ioverlay(
         &subj_shapes,
         &[clip],
         Default::default(),
-        Default::default(),
+        SERIAL_SOLVER,
     );
     let result: IOverlayShapes = overlay.overlay(OverlayRule::Intersect, FillRule::EvenOdd);
 
@@ -317,8 +327,8 @@ pub fn clip_multipolygon_ioverlay(
 /// ([`clip_polygon_ioverlay`], [`clip_multipolygon_ioverlay`],
 /// [`clip_multilinestring_ioverlay`], and `clip.rs`'s polygon paths) drop the
 /// feature from that tile; [`repair_polygon_ioverlay`] hand their input back unmerged or unrepaired.
-/// Either way the input never reached the engine, and before #707 nothing
-/// said so: the feature vanished from every tile at every zoom with exit 0.
+/// Either way the input never reached the engine, and nothing else reports it
+/// (#707).
 pub(crate) fn count_guard_drop(diagnostics: &crate::diagnostics::Diagnostics) {
     diagnostics.record(crate::diagnostics::Diagnostic::ClipGuardDropped { count: 1 });
 }
@@ -368,7 +378,7 @@ fn polygon_representable(poly: &Polygon<f64>) -> bool {
 /// that lie inside or on the bounds, in the engine's own order, with
 /// zero-length pieces and consecutive duplicate vertices dropped. A part
 /// can be split at an interior vertex where the engine nodes it (see the
-/// pinned cases in `tests/line_clip_pinned.rs`). An empty result means
+/// pinned cases in `tests/core_suite/line_clip_pinned.rs`). An empty result means
 /// nothing of the input lies within the bounds.
 // `pub` only for the hostile-geometry harness (`tests/hostile_geometry_eval.rs`),
 // which scores the raw line clipper as its own engine column (#205); not
@@ -416,7 +426,7 @@ pub fn clip_multilinestring_ioverlay(
         invert: false,
         boundary_included: true,
     };
-    let paths = subject.clip_by(&clip, FillRule::EvenOdd, clip_rule);
+    let paths = subject.clip_by_with_solver(&clip, FillRule::EvenOdd, clip_rule, SERIAL_SOLVER);
 
     MultiLineString::new(
         paths

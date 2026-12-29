@@ -47,8 +47,9 @@ pub enum MltProfile {
     /// Compatibility with GL JS before 6.0 and its @maplibre/mlt 1.1
     /// decoder: no `FastPFOR`, `FSST` or shared dictionaries. Integer columns
     /// wider than 32 bits become doubles when every value is exact
-    /// (absolute value at most 2^53), since GL JS reads 64-bit integers as
-    /// `BigInt` and style expressions do not compare `BigInt` with numbers.
+    /// (absolute value at most 2^53), since MapLibre GL JS before 6.21 reads
+    /// 64-bit integers as `BigInt`, which style expressions do not compare
+    /// with numbers. Version 6.21 and later use numbers, rounding past 2^53.
     #[default]
     Web,
     /// mlt-core's MapLibre Native profile: every codec, and stored
@@ -158,8 +159,8 @@ fn mvt_to_mlt(mvt: &[u8], profile: MltProfile) -> Result<Vec<u8>, String> {
         MltProfile::Diffable => EncoderConfig::from_profile(Profile::Diffable),
         MltProfile::FastEncoding => EncoderConfig::from_profile(Profile::FastEncoding),
     }
-    // Feature order is draw order (--feature-order, coverage fill under
-    // the features): no profile may reorder features to save bytes.
+    // Feature order is draw order (--feature-order): no profile may reorder
+    // features to save bytes.
     .with_spatial_morton_sort(false)
     .with_spatial_hilbert_sort(false)
     .with_id_sort(false);
@@ -174,14 +175,17 @@ fn mvt_to_mlt(mvt: &[u8], profile: MltProfile) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Largest integer magnitude exactly representable as a double.
+pub(crate) const MAX_EXACT_DOUBLE_INTEGER: i128 = 1 << f64::MANTISSA_DIGITS;
+
 /// `layer` with each integer column the encoder would store as 64-bit (a
 /// value outside both `i32` and `u32` ranges) turned into doubles, when
-/// every value is exact in one (|v| <= 2^53). GL JS reads a 64-bit integer
-/// as a `BigInt`, which style expressions do not compare with numbers.
+/// every value is exact in one (|v| <= 2^53). MapLibre GL JS before 6.21 reads
+/// 64-bit integers as `BigInt`, which style expressions do not compare with
+/// numbers. Version 6.21 and later use numbers, rounding past 2^53.
 #[cfg(feature = "mlt")]
 fn doubles_for_gl_js(layer: mlt_core::TileLayer) -> mlt_core::MltResult<mlt_core::TileLayer> {
     use mlt_core::{PropKind, PropValue};
-    const EXACT: i128 = 1 << 53;
     let int = |v: &PropValue| match v {
         PropValue::I64(v) => v.map(i128::from),
         PropValue::U64(v) => v.map(i128::from),
@@ -203,7 +207,7 @@ fn doubles_for_gl_js(layer: mlt_core::TileLayer) -> mlt_core::MltResult<mlt_core
             };
             let fits_32 = (min >= 0 && max <= i128::from(u32::MAX))
                 || (min >= i128::from(i32::MIN) && max <= i128::from(i32::MAX));
-            !fits_32 && min >= -EXACT && max <= EXACT
+            !fits_32 && min >= -MAX_EXACT_DOUBLE_INTEGER && max <= MAX_EXACT_DOUBLE_INTEGER
         })
         .collect();
     if !widen.contains(&true) {
@@ -343,8 +347,8 @@ mod tests {
         );
     }
 
-    /// Feature order is draw order (`--feature-order`, coverage fill), so
-    /// no profile may sort features by id or along a space-filling curve.
+    /// Feature order is draw order (`--feature-order`), so no profile may
+    /// sort features by id or along a space-filling curve.
     #[test]
     fn every_profile_keeps_feature_order() {
         let mut b = TileLayer::builder("l", 4096).unwrap();

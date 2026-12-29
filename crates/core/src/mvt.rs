@@ -11,15 +11,13 @@
 //!
 //! Reference: <https://github.com/mapbox/vector-tile-spec>
 
-use std::collections::HashMap;
-
 use geo::{
     orient::{Direction, Orient},
     CoordsIter, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
 };
 
 use crate::{
-    box_pairs::{par_strip_box_pairs, strip_box_pairs},
+    box_pairs::{par_meeting_pairs, PAR_BOXES},
     tile::TileBounds,
     vector_tile::{
         tile::{Feature, GeomType, Layer, Value},
@@ -27,6 +25,10 @@ use crate::{
     },
 };
 
+mod drawn;
+#[cfg(test)]
+pub(crate) use drawn::polygons_are_valid;
+pub(crate) use drawn::{parts, Outlines, Packed, Touching};
 mod streaming_layer;
 mod tag_index;
 mod tile_polygon;
@@ -106,11 +108,9 @@ pub fn command_decode(command: u32) -> (u32, u32) {
 /// - Exterior rings: clockwise in geo coords (positive area after Y-flip)
 /// - Interior rings: counter-clockwise in geo coords (negative after Y-flip)
 ///
-/// (An earlier version used `Direction::Default`, reasoning visually that
-/// "geographic CCW appears CW after the Y-flip" — true on screen, but the
-/// spec's definition is the algebraic sign on the stored coordinates, which
-/// the flip negates. That emitted spec-inverted windings; fixed as part of
-/// issue #112, whose decoder follows the spec sign.)
+/// (Reasoning visually that "geographic CCW appears CW after the Y-flip" gives
+/// the wrong answer: the spec's definition is the algebraic sign on the stored
+/// coordinates, which the flip negates.)
 ///
 /// # Arguments
 /// * `polygon` - The polygon to orient
@@ -137,24 +137,6 @@ pub fn orient_multi_polygon_for_mvt(multi: &MultiPolygon) -> MultiPolygon {
 // ============================================================================
 // Coordinate Transformation
 // ============================================================================
-
-/// Transform geographic coordinates (lng/lat) to tile-local coordinates.
-///
-/// Tile coordinates range from 0 to extent (typically 4096).
-/// The tile bounds define the geographic extent being mapped.
-///
-/// # Arguments
-/// * `lng` - Longitude in degrees
-/// * `lat` - Latitude in degrees
-/// * `bounds` - The geographic bounds of the tile
-/// * `extent` - The tile extent (default 4096)
-///
-/// # Returns
-/// (x, y) in tile-local coordinates, where (0,0) is top-left
-pub fn geo_to_tile_coords(lng: f64, lat: f64, bounds: &TileBounds, extent: u32) -> (i32, i32) {
-    let (x, y) = geo_to_tile_coords_unrounded(lng, lat, bounds, extent);
-    (snap_tile_coord(x), snap_tile_coord(y))
-}
 
 /// Magnitude bound on a snapped tile coordinate: every integer tile
 /// coordinate this module produces lies in `[-TILE_COORD_CLAMP,
@@ -186,13 +168,16 @@ pub fn geo_to_tile_coords(lng: f64, lat: f64, bounds: &TileBounds, extent: u32) 
 /// practical use (65536 + buffer).
 ///
 /// Only input outside the tile — reachable through the public
-/// [`encode_polygon`] / [`encode_multi_polygon`] / [`geo_to_tile_coords`]
+/// [`encode_polygon`] / [`encode_multi_polygon`]
 /// entry points, never from the export path, which clips first — is
 /// affected: anything within the tile plus buffer rounds exactly as before.
 pub const TILE_COORD_CLAMP: i32 = 1 << 24;
 
-/// Round one projected tile-unit coordinate to `i32`, clamped to
+/// Round one projected tile-unit coordinate to `i32`, a half up, clamped to
 /// ±[`TILE_COORD_CLAMP`].
+///
+/// `f64::round` takes a half away from zero, so tiles would disagree on a half
+/// unit in the north or west buffer.
 ///
 /// Non-finite input is handled explicitly rather than left to the `as`
 /// cast's saturation rules: `+inf` (and any finite value past the clamp)
@@ -208,95 +193,50 @@ fn snap_tile_coord(v: f64) -> i32 {
     // correctly, so the cast below always sees a finite value within the
     // clamp — it never saturates.
     let c = f64::from(TILE_COORD_CLAMP);
-    v.round().clamp(-c, c) as i32
+    // Not `(v + 0.5).floor()`: that sum rounds the number below 0.5 up to 1.
+    let below = v.floor();
+    (below + f64::from(v - below >= 0.5)).clamp(-c, c) as i32
 }
 
-/// One tile's lon/lat → tile-unit transform, with the parts that depend only
-/// on the tile precomputed.
-///
-/// PERF (#535): the transform needs three Mercator Y fractions —
-/// `bounds.lat_max`, `bounds.lat_min` and the coordinate's own latitude — and
-/// each one is a `tan` plus an `asinh`. The first two are constant for the
-/// whole tile, but the per-coordinate entry point recomputed them on **every**
-/// vertex, so two thirds of the transcendental work was redundant: profiling a
-/// 3.07 M-feature z0–13 export put `tan`/`log1p`/`hypot` under
-/// [`mercator_y_fraction`] at ~6 % of all active CPU. Building this once per
-/// tile and reusing it across every ring of every feature leaves one `tan` +
-/// `asinh` per coordinate.
-///
-/// The stored spans are the same subtractions the per-coordinate form did, and
-/// the ratios are still `(v - lo) / span` divisions (not
-/// multiply-by-reciprocal), so every projected coordinate is **bit-identical**
-/// to the pre-#535 value.
+/// One tile's map from a position to tile units, with (0, 0) the tile's north
+/// west corner. Linear on both axes: the export hands geometry and `bounds`
+/// over in Web Mercator world units (`crate::world`), `lng_*` being x and
+/// `lat_*` y, growing north.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TileProjector {
-    lng_min: f64,
-    lng_span: f64,
-    merc_top: f64,
-    merc_span: f64,
-    extent_f: f64,
+    west: f64,
+    north: f64,
+    scale_x: f64,
+    scale_y: f64,
 }
 
 impl TileProjector {
     #[inline]
     pub(crate) fn new(bounds: &TileBounds, extent: u32) -> Self {
-        let merc_top = mercator_y_fraction(bounds.lat_max);
-        let merc_bottom = mercator_y_fraction(bounds.lat_min);
         Self {
-            lng_min: bounds.lng_min,
-            lng_span: bounds.lng_max - bounds.lng_min,
-            merc_top,
-            merc_span: merc_bottom - merc_top,
-            extent_f: extent as f64,
+            west: bounds.lng_min,
+            north: bounds.lat_max,
+            // Exact on the export's plane, where a tile is 2^k wide.
+            scale_x: f64::from(extent) / (bounds.lng_max - bounds.lng_min),
+            scale_y: f64::from(extent) / (bounds.lat_max - bounds.lat_min),
         }
     }
 
-    /// Unrounded tile-unit position of a lon/lat coordinate.
+    /// Unrounded tile-unit position.
     #[inline]
-    pub(crate) fn project(&self, lng: f64, lat: f64) -> (f64, f64) {
-        let x_ratio = (lng - self.lng_min) / self.lng_span;
-        let y_ratio = (mercator_y_fraction(lat) - self.merc_top) / self.merc_span;
-        (x_ratio * self.extent_f, y_ratio * self.extent_f)
+    pub(crate) fn project(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            (x - self.west) * self.scale_x,
+            (self.north - y) * self.scale_y,
+        )
     }
 
     /// [`Self::project`] snapped to integer tile units.
     #[inline]
-    pub(crate) fn round(&self, lng: f64, lat: f64) -> (i32, i32) {
-        let (x, y) = self.project(lng, lat);
+    pub(crate) fn round(&self, x: f64, y: f64) -> (i32, i32) {
+        let (x, y) = self.project(x, y);
         (snap_tile_coord(x), snap_tile_coord(y))
     }
-}
-
-/// Web Mercator Y fraction of a latitude: 0.0 at the top of the Mercator
-/// world (+85.0511°), 0.5 at the equator, 1.0 at the bottom (−85.0511°).
-///
-/// Latitude is clamped to ±89.9° only to keep `tan` finite; callers passing
-/// buffered coordinates slightly outside the Mercator range still get
-/// monotonic (out-of-range) fractions rather than infinities.
-#[inline]
-pub(crate) fn mercator_y_fraction(lat: f64) -> f64 {
-    let lat = lat.clamp(-89.9, 89.9);
-    (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0
-}
-
-/// f64 (unrounded) core of [`geo_to_tile_coords`], shared with the
-/// simplification and feature-drop paths so filtering/simplification sees the
-/// exact coordinates MVT encoding will produce.
-///
-/// Longitude is linear in Web Mercator X, so X interpolates linearly between
-/// the tile's degree bounds. Latitude is NOT linear in Web Mercator Y: tile
-/// bounds are Mercator-derived (see `TileCoord::bounds`), so Y must
-/// interpolate in Mercator fraction space. Linear latitude interpolation
-/// displaces features toward the poles — ~470/4096 units at z0 for 40.7°N —
-/// shrinking below one unit only around z12.
-#[inline]
-pub(crate) fn geo_to_tile_coords_unrounded(
-    lng: f64,
-    lat: f64,
-    bounds: &TileBounds,
-    extent: u32,
-) -> (f64, f64) {
-    TileProjector::new(bounds, extent).project(lng, lat)
 }
 
 // ============================================================================
@@ -305,7 +245,7 @@ pub(crate) fn geo_to_tile_coords_unrounded(
 
 /// Encode a Point geometry to MVT geometry commands.
 pub fn encode_point(point: &Point, bounds: &TileBounds, extent: u32) -> Vec<u32> {
-    let (x, y) = geo_to_tile_coords(point.x(), point.y(), bounds, extent);
+    let (x, y) = TileProjector::new(bounds, extent).round(point.x(), point.y());
 
     vec![
         command_encode(CMD_MOVE_TO, 1),
@@ -445,8 +385,7 @@ fn quantize_ring(ring: &LineString, proj: &TileProjector) -> Option<TileRing> {
     }
     let first = out[0];
     out.push(first);
-    // A coarse zoom snaps most vertices together; the valve's
-    // `QuantizedPolygons` keeps every ring of the tile for all its passes.
+    // A coarse zoom snaps most vertices together.
     if out.len() * 2 < out.capacity() {
         out.shrink_to_fit();
     }
@@ -562,10 +501,6 @@ fn ring_box(ring: &TileRing) -> (i32, i32, i32, i32) {
 /// the other to inside it at a shared vertex, or one lies in the other's
 /// fill. Touching at a point is not an interaction, and an island inside a
 /// hole is a valid multipolygon, not an overlap.
-///
-/// Until #748 this tested the exteriors' edges and each exterior's first
-/// vertex only, which missed two parts that share two vertices and overlap
-/// between them (Madagascar adm4 feature 7844 at 4/10/8).
 #[cfg(test)]
 fn parts_interact(a: &[TileRing], b: &[TileRing]) -> bool {
     clean_parts_interact(a, b, part_clean(a) && part_clean(b))
@@ -597,15 +532,19 @@ fn resolve_part_overlaps(parts: Vec<Vec<TileRing>>) -> Vec<Vec<TileRing>> {
     if parts.len() < 2 {
         return parts;
     }
+    let parts = parts.into_iter().map(Part::Owned).collect();
     union_interacting_with(parts, interacting_pairs, union_group)
 }
+
+/// One part of a feature.
+type Part<'a> = std::borrow::Cow<'a, [TileRing]>;
 
 /// Join a candidate pair, testing interaction only if it can connect two
 /// previously separate components.
 type PartJoin<'a> = dyn FnMut(usize, usize, &dyn Fn() -> bool) + 'a;
 
 /// Feed `join` the pairs that connect the interacting parts.
-fn interacting_pairs(parts: &[Vec<TileRing>], join: &mut PartJoin<'_>) {
+fn interacting_pairs(parts: &[Part<'_>], join: &mut PartJoin<'_>) {
     for (i, j) in joining_pairs(parts) {
         join(i as usize, j as usize, &|| true);
     }
@@ -614,25 +553,25 @@ fn interacting_pairs(parts: &[Vec<TileRing>], join: &mut PartJoin<'_>) {
 /// Pairs of interacting parts that join `parts` into its components, at
 /// most one per part. The box sweep runs on rayon's workers (#908); which
 /// pairs it keeps depends on their timing, the components they give do not.
-fn joining_pairs(parts: &[Vec<TileRing>]) -> Vec<(u32, u32)> {
+fn joining_pairs<P: AsRef<[TileRing]> + Sync>(parts: &[P]) -> Vec<(u32, u32)> {
     #[cfg(test)]
     crate::valve_counter::note(|c| c.part_sweeps += 1);
-    let boxes: Vec<_> = parts.iter().map(|p| ring_box(&p[0])).collect();
+    let boxes: Vec<_> = parts.iter().map(|p| ring_box(&p.as_ref()[0])).collect();
     // Each part checked alone once, not once per pair it is in.
-    let clean: Vec<bool> = {
-        use rayon::prelude::*;
+    let clean: Vec<bool> = if parts.len() < PAR_BOXES {
+        parts.iter().map(|p| part_clean(p.as_ref())).collect()
+    } else {
+        #[cfg(test)]
+        crate::valve_counter::note(|c| c.forked_part_checks += 1);
         crate::tile_trace::wait("part_clean", |site| {
-            parts
-                .par_iter()
-                .map(|p| site.body(|| part_clean(p)))
-                .collect()
+            crate::owner_map::owner_map(parts, |p| site.body(|| part_clean(p.as_ref())))
         })
     };
     let components = uf_rush::UFRush::new(parts.len());
     // Tested only while the two are apart; `unite` is true for one join.
-    par_strip_box_pairs(&boxes, |i, j| {
+    par_meeting_pairs(&boxes, |i, j| {
         (!components.same(i, j)
-            && clean_parts_interact(&parts[i], &parts[j], clean[i] && clean[j])
+            && clean_parts_interact(parts[i].as_ref(), parts[j].as_ref(), clean[i] && clean[j])
             && components.unite(i, j))
         .then_some((i as u32, j as u32))
     })
@@ -644,9 +583,9 @@ fn joining_pairs(parts: &[Vec<TileRing>]) -> Vec<(u32, u32)> {
 /// The output depends only on which pairs interact, not on their order, and
 /// the pairs are joined as they come rather than stored.
 fn union_interacting_with(
-    parts: Vec<Vec<TileRing>>,
-    pairs: impl FnOnce(&[Vec<TileRing>], &mut PartJoin<'_>),
-    union: impl FnMut(&[usize], &[Vec<TileRing>]) -> Vec<Vec<TileRing>>,
+    parts: Vec<Part<'_>>,
+    pairs: impl FnOnce(&[Part<'_>], &mut PartJoin<'_>),
+    union: impl Fn(&[usize], &[Part<'_>]) -> Vec<Vec<TileRing>> + Sync,
 ) -> Vec<Vec<TileRing>> {
     crate::tile_trace::stage(crate::tile_trace::Stage::Union, || {
         union_interacting_parts(parts, pairs, union)
@@ -655,9 +594,9 @@ fn union_interacting_with(
 
 /// [`union_interacting_with`]'s work, timed there as the valve's union stage.
 fn union_interacting_parts(
-    parts: Vec<Vec<TileRing>>,
-    pairs: impl FnOnce(&[Vec<TileRing>], &mut PartJoin<'_>),
-    mut union: impl FnMut(&[usize], &[Vec<TileRing>]) -> Vec<Vec<TileRing>>,
+    parts: Vec<Part<'_>>,
+    pairs: impl FnOnce(&[Part<'_>], &mut PartJoin<'_>),
+    union: impl Fn(&[usize], &[Part<'_>]) -> Vec<Vec<TileRing>> + Sync,
 ) -> Vec<Vec<TileRing>> {
     // Union-find over the parts.
     let mut root: Vec<usize> = (0..parts.len()).collect();
@@ -677,595 +616,43 @@ fn union_interacting_parts(
         }
     });
     if !joined {
-        return parts;
+        return parts.into_iter().map(Part::into_owned).collect();
     }
     let mut groups: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
     for i in 0..parts.len() {
         let r = find(&mut root, i);
         groups[r].push(i);
     }
-    let mut out = Vec::with_capacity(parts.len());
-    let mut done = vec![false; parts.len()];
+    // Each component goes out in the place of its first part.
+    let mut firsts: Vec<Vec<usize>> = Vec::new();
     for i in 0..parts.len() {
-        if done[i] {
-            continue;
-        }
-        let group = &groups[find(&mut root, i)];
-        if group.len() < 2 {
-            out.push(parts[i].clone());
-            done[i] = true;
-            continue;
-        }
-        out.extend(union(group, &parts));
-        for &k in group {
-            done[k] = true;
+        let r = find(&mut root, i);
+        if groups[r].first() == Some(&i) {
+            firsts.push(std::mem::take(&mut groups[r]));
         }
     }
-    out
+    let piece = |group: &Vec<usize>| match group[..] {
+        [only] => vec![parts[only].to_vec()],
+        _ => union(group, &parts),
+    };
+    if parts.len() < PAR_BOXES {
+        return firsts.iter().flat_map(piece).collect();
+    }
+    crate::tile_trace::wait("unions", |site| {
+        crate::owner_map::owner_map(&firsts, |group| site.body(|| piece(group)))
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// One component of interacting parts, unioned by the owner's integer
 /// overlay ([`tile_polygon::repair_polygons`]). Depends only on the parts,
 /// in order.
-fn union_group(group: &[usize], parts: &[Vec<TileRing>]) -> Vec<Vec<TileRing>> {
+fn union_group(group: &[usize], parts: &[Part<'_>]) -> Vec<Vec<TileRing>> {
     let members: Vec<&[TileRing]> = group.iter().map(|&k| &parts[k][..]).collect();
     crate::tile_trace::note_component(|| members.iter().flat_map(|p| p.iter()).map(Vec::len).sum());
     tile_polygon::repair_polygons(&members)
-}
-
-/// How many box-meeting pairs per part to store. A coverage has about six
-/// neighbours per part; heavily overlapping polygons can have thousands.
-/// Above this cap, keep quantization but sweep pairs on demand.
-const MAX_CANDIDATES_PER_PART: u32 = 64;
-
-/// A tile's polygonal features projected and quantized once, with bounded
-/// interaction caching for repeated size-valve groupings (#758).
-///
-/// The merge valve (`overview::export::merge_to_fit`) encodes a tile once
-/// per pass, merging more features into each other every time. A merged
-/// feature is a MultiPolygon of its members' polygons, and encoding it
-/// quantizes each polygon, unions the parts that interact, and hands the
-/// result to the validity owner. Neither the quantized parts nor whether two
-/// parts interact depend on the grouping, so this quantizes once per tile.
-/// In stored-pairs mode, each pair is tested at most once, when a pass first
-/// puts both in one feature; dense tiles sweep candidates on demand instead. A component of
-/// interacting parts unions to the same pieces whichever pass asks, so a
-/// component the previous pass already unioned is not unioned again.
-/// [`Self::encode`] returns exactly what
-/// [`EncodedFeatureGeometry::encode`] returns for the merged geometry.
-#[expect(
-    clippy::disallowed_types,
-    reason = "#779: per-operation caches, worker coordination and profiling; no diagnostic globals"
-)]
-pub(crate) struct QuantizedPolygons {
-    /// Per feature, `None` when it is not polygonal.
-    features: Vec<Option<QuantizedFeature>>,
-    /// Every feature's quantized parts, feature by feature.
-    parts: Vec<Vec<TileRing>>,
-    /// Per part, its feature's merge key: parts with different keys are
-    /// never grouped, so they are never tested against each other.
-    keys: Vec<u64>,
-    /// Per part, the parts with its merge key whose boxes meet its own, each
-    /// with its pair's slot in [`Self::interacts`].
-    /// `None` above the pair cap: sweep within each merged feature instead.
-    candidates: Option<Vec<Vec<(u32, u32)>>>,
-    /// Per candidate pair, whether its parts interact ([`parts_interact`]):
-    /// 0 not tested yet, 1 no, 2 yes. Only pairs a pass puts in one feature
-    /// are ever tested.
-    interacts: Vec<std::sync::atomic::AtomicU8>,
-    /// Per part, whether it passes the owner's check alone ([`part_clean`]),
-    /// coded as in [`Self::interacts`]: a part in many candidate pairs is
-    /// checked once (#908).
-    clean: Vec<std::sync::atomic::AtomicU8>,
-    /// Unioned components, keyed by their parts' indices in [`Self::parts`],
-    /// kept as long as a [`PassCache`] keeps them.
-    unions: std::sync::Mutex<UnionCache>,
-    /// Per feature, the finalize verdict (#748) of the feature alone: 0 not
-    /// known, 1 valid, 2 repaired (the repair is in [`Self::verdicts`]). A
-    /// pass that encodes it alone again neither checks nor repairs it.
-    lone: Vec<std::sync::atomic::AtomicU8>,
-    /// By leading feature, the merged groups found valid and the lone
-    /// features' repairs, so the next pass replays them.
-    verdicts: std::sync::Mutex<PassCache<u32, GroupVerdict>>,
-    /// By leading feature, in dense mode, the pairs that joined a merged
-    /// group's parts, so a pass that merges the same group again replays
-    /// them instead of sweeping it (#908).
-    joins: std::sync::Mutex<PassCache<u32, GroupJoins>>,
-}
-
-/// The pairs, as local part numbers, that joined `group`'s parts: at most
-/// one per part, and the components they give are the group's.
-struct GroupJoins {
-    group: Box<[u32]>,
-    pairs: std::sync::Arc<[(u32, u32)]>,
-}
-
-/// `test()`, remembered in `state`: 0 not tested yet, 1 false, 2 true.
-/// Threads that race test it twice and store the same answer.
-#[expect(
-    clippy::disallowed_types,
-    reason = "#779: a per-operation cache slot of QuantizedPolygons; no diagnostic globals"
-)]
-fn remembered(state: &std::sync::atomic::AtomicU8, test: impl FnOnce() -> bool) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    match state.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let answer = test();
-            state.store(if answer { 2 } else { 1 }, Relaxed);
-            answer
-        }
-    }
-}
-
-/// A merged group found valid, or a lone feature's repair.
-struct GroupVerdict {
-    group: Box<[u32]>,
-    repair: Option<std::sync::Arc<tile_polygon::Repair>>,
-}
-
-#[derive(Default)]
-struct UnionCache {
-    unions: PassCache<Vec<u32>, std::sync::Arc<Vec<Vec<TileRing>>>>,
-    hits: usize,
-}
-
-/// The size valve's rule for what a pass may reuse (#758): an entry stays
-/// for the pass that last inserted or used it and the next, then is
-/// dropped, so a union or verdict no pass asks for again does not pile up.
-struct PassCache<K, V> {
-    /// Each entry with the pass that last inserted or used it.
-    entries: HashMap<K, (u32, V)>,
-    pass: u32,
-}
-
-impl<K, V> Default for PassCache<K, V> {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            pass: 0,
-        }
-    }
-}
-
-impl<K: std::hash::Hash + Eq, V> PassCache<K, V> {
-    /// The entry under `key` when `fits` accepts it, which counts as a use.
-    fn get(&mut self, key: &K, fits: impl FnOnce(&V) -> bool) -> Option<&V> {
-        let pass = self.pass;
-        let (used, value) = self.entries.get_mut(key).filter(|(_, v)| fits(v))?;
-        *used = pass;
-        Some(value)
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        self.entries.insert(key, (self.pass, value));
-    }
-
-    fn remove(&mut self, key: &K) {
-        self.entries.remove(key);
-    }
-
-    /// Start a new pass: drop what the pass that just ended did not use.
-    fn next_pass(&mut self) {
-        let last = self.pass;
-        self.entries.retain(|_, (used, _)| *used == last);
-        self.pass += 1;
-    }
-}
-
-struct QuantizedFeature {
-    /// The feature's parts in [`QuantizedPolygons::parts`].
-    parts: std::ops::Range<usize>,
-    /// Alone, does it resolve overlaps between its parts? A MultiPolygon
-    /// does ([`encode_multi_polygon`]); a Polygon does not ([`encode_polygon`]).
-    multi: bool,
-    /// Did it have coordinates at all (#431)?
-    has_coords: bool,
-}
-
-impl QuantizedPolygons {
-    /// Quantize `features`, each a geometry and its merge key: features with
-    /// different keys are never grouped, so their parts' interactions are
-    /// not looked for.
-    ///
-    /// Above [`MAX_CANDIDATES_PER_PART`], retain the quantized parts without
-    /// storing pairs: encoding sweeps boxes and tests interactions lazily.
-    /// Returns `None` only when the part count does not fit in `u32`.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "#779: initializes per-input or per-tile worker caches"
-    )]
-    pub(crate) fn new<'a>(
-        features: impl IntoIterator<Item = (&'a Geometry, u64)>,
-        bounds: &TileBounds,
-        extent: u32,
-    ) -> Option<Self> {
-        #[cfg(test)]
-        let mut count_new = crate::valve_counter::quantized_new();
-        let proj = TileProjector::new(bounds, extent);
-        let (geometries, feature_keys): (Vec<&Geometry>, Vec<u64>) = features.into_iter().unzip();
-        // Per feature: its quantized parts, `multi` and `has_coords`.
-        type Quantized = (Vec<Vec<TileRing>>, bool, bool);
-        let mut features = Vec::with_capacity(geometries.len());
-        let mut parts = Vec::new();
-        let mut keys = Vec::new();
-        // Keep projection parallel without staging every feature's outer
-        // polygon Vec beside the flattened parts of the whole tile.
-        crate::tile_trace::stage(crate::tile_trace::Stage::QProject, || {
-            for (geometries, feature_keys) in geometries.chunks(4096).zip(feature_keys.chunks(4096))
-            {
-                let quantize = |g: &&Geometry| {
-                    #[cfg(test)]
-                    let _count_rings = crate::valve_counter::quantizing();
-                    let (parts, multi) = match g {
-                        Geometry::Polygon(p) => (quantized_polygons(p, &proj), false),
-                        Geometry::MultiPolygon(mp) => (
-                            mp.0.iter()
-                                .flat_map(|p| quantized_polygons(p, &proj))
-                                .collect(),
-                            true,
-                        ),
-                        Geometry::Rect(r) => (quantized_polygons(&r.to_polygon(), &proj), false),
-                        Geometry::Triangle(t) => {
-                            (quantized_polygons(&t.to_polygon(), &proj), false)
-                        }
-                        _ => return None,
-                    };
-                    Some((parts, multi, g.coords_count() > 0))
-                };
-                let quantized: Vec<Option<Quantized>> =
-                    crate::tile_trace::wait("quantize", |site| {
-                        crate::owner_map::owner_map(geometries, |g| site.body(|| quantize(g)))
-                    });
-                let count = quantized.iter().flatten().map(|(p, _, _)| p.len()).sum();
-                parts.reserve(count);
-                keys.reserve(count);
-                for (q, &key) in quantized.into_iter().zip(feature_keys) {
-                    features.push(q.map(|(p, multi, has_coords)| {
-                        let start = parts.len();
-                        keys.extend(std::iter::repeat_n(key, p.len()));
-                        parts.extend(p);
-                        QuantizedFeature {
-                            parts: start..parts.len(),
-                            multi,
-                            has_coords,
-                        }
-                    }));
-                }
-            }
-        });
-        let features_len = features.len();
-        let parts_len = parts.len();
-        drop(geometries);
-        drop(feature_keys);
-        // The box-meeting pairs that share a key; the exact test waits until
-        // a pass puts both parts in one feature.
-        let n = u32::try_from(parts.len()).ok()?;
-        let max_slots = MAX_CANDIDATES_PER_PART.saturating_mul(n.max(64));
-        let boxes: Vec<_> = parts.iter().map(|p| ring_box(&p[0])).collect();
-        let mut slots = 0u32;
-        // Count first: dense tiles use on-demand sweeps and must never
-        // allocate millions of pairs only to discard them at the cap.
-        // Per-part degrees also give exact capacities on the stored path.
-        let mut degrees = vec![0usize; parts.len()];
-        let too_many = crate::tile_trace::stage(crate::tile_trace::Stage::QBoxPairs1, || {
-            strip_box_pairs(&boxes, |i, j| {
-                if keys[i] == keys[j] {
-                    degrees[i] += 1;
-                    degrees[j] += 1;
-                    slots += 1;
-                }
-                slots > max_slots
-            })
-        });
-        #[cfg(test)]
-        crate::valve_counter::note(|c| c.candidate_pairs += slots as usize);
-        let candidates = if too_many {
-            crate::tile_trace::note(crate::tile_trace::Count::Dense);
-            slots = 0;
-            None
-        } else {
-            let mut candidates: Vec<_> = degrees.into_iter().map(Vec::with_capacity).collect();
-            slots = 0;
-            crate::tile_trace::stage(crate::tile_trace::Stage::QBoxPairs2, || {
-                strip_box_pairs(&boxes, |i, j| {
-                    if keys[i] == keys[j] {
-                        candidates[i].push((j as u32, slots));
-                        candidates[j].push((i as u32, slots));
-                        slots += 1;
-                    }
-                    false
-                })
-            });
-            Some(candidates)
-        };
-        #[cfg(test)]
-        count_new.success();
-        Some(Self {
-            features,
-            parts,
-            keys,
-            candidates,
-            interacts: (0..slots)
-                .map(|_| std::sync::atomic::AtomicU8::new(0))
-                .collect(),
-            clean: (0..parts_len)
-                .map(|_| std::sync::atomic::AtomicU8::new(0))
-                .collect(),
-            unions: std::sync::Mutex::default(),
-            lone: (0..features_len)
-                .map(|_| std::sync::atomic::AtomicU8::new(0))
-                .collect(),
-            verdicts: std::sync::Mutex::default(),
-            joins: std::sync::Mutex::default(),
-        })
-    }
-
-    /// Do parts `a` and `b`, a candidate pair in `slot`, interact? Tested
-    /// once and remembered. Any thread may test a pair no thread has
-    /// recorded yet; the answer is the same either way, so none waits.
-    fn interact(&self, a: usize, b: usize, slot: u32) -> bool {
-        remembered(&self.interacts[slot as usize], || {
-            let clean = |i: usize| remembered(&self.clean[i], || part_clean(&self.parts[i]));
-            clean_parts_interact(&self.parts[a], &self.parts[b], clean(a) && clean(b))
-        })
-    }
-
-    /// Start a new pass: unions and verdicts the last pass used stay
-    /// available, older ones are dropped ([`PassCache`]).
-    pub(crate) fn next_pass(&mut self) {
-        let unions = self.unions.get_mut().expect("union cache");
-        unions.unions.next_pass();
-        self.verdicts.get_mut().expect("verdicts").next_pass();
-        self.joins.get_mut().expect("joins").next_pass();
-    }
-
-    /// Components served from the cache so far.
-    #[cfg(test)]
-    fn union_hits(&self) -> usize {
-        self.unions.lock().expect("union cache").hits
-    }
-
-    /// [`union_group`] of a component, from the cache when this pass or the
-    /// last one unioned the same parts. `globals` maps the feature's local
-    /// part numbers to [`Self::parts`].
-    fn union_cached(
-        &self,
-        group: &[usize],
-        parts: &[Vec<TileRing>],
-        globals: &[usize],
-    ) -> Vec<Vec<TileRing>> {
-        // Part indices fit in u32: `new` declines a tile with more parts.
-        let key: Vec<u32> = group.iter().map(|&k| globals[k] as u32).collect();
-        // The lock is held only to look up and insert; the pieces, which can
-        // be most of a tile, are copied outside it.
-        let found = {
-            let mut cache = self.unions.lock().expect("union cache");
-            let found = cache.unions.get(&key, |_| true).cloned();
-            if found.is_some() {
-                cache.hits += 1;
-            }
-            found
-        };
-        if let Some(u) = found {
-            crate::tile_trace::note(crate::tile_trace::Count::UnionHit);
-            return crate::tile_trace::stage(crate::tile_trace::Stage::EClone, || {
-                u.as_ref().clone()
-            });
-        }
-        crate::tile_trace::note(crate::tile_trace::Count::UnionMiss);
-        let pieces = std::sync::Arc::new(union_group(group, parts));
-        self.unions
-            .lock()
-            .expect("union cache")
-            .unions
-            .insert(key, std::sync::Arc::clone(&pieces));
-        crate::tile_trace::stage(crate::tile_trace::Stage::EClone, || pieces.as_ref().clone())
-    }
-
-    /// The encoded geometry of `group` (feature indices, the kept feature
-    /// first, then those merged into it in order), as
-    /// [`EncodedFeatureGeometry::encode`] encodes the feature alone or the
-    /// MultiPolygon of the group's polygons. `None` if a feature in the
-    /// group is not polygonal.
-    pub(crate) fn encode(
-        &self,
-        group: &[usize],
-        diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> Option<EncodedFeatureGeometry> {
-        let feats: Vec<&QuantizedFeature> = group
-            .iter()
-            .map(|&i| self.features[i].as_ref())
-            .collect::<Option<_>>()?;
-        let encoded = |commands: Vec<u32>| {
-            if !commands.is_empty() {
-                EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)])
-            } else if feats.iter().any(|f| f.has_coords) {
-                EncodedFeatureGeometry::Quantized
-            } else {
-                EncodedFeatureGeometry::Unencodable
-            }
-        };
-        use std::sync::atomic::Ordering::Relaxed;
-        // A group leads with its kept feature, which leads no other group
-        // in a pass.
-        let leader = group[0];
-        let lone = group.len() == 1;
-        let known = if lone && self.lone[leader].load(Relaxed) == 1 {
-            Some(None)
-        } else if !lone || self.lone[leader].load(Relaxed) == 2 {
-            let mut verdicts = self.verdicts.lock().expect("verdicts");
-            verdicts
-                .get(&(leader as u32), |v| {
-                    v.group
-                        .iter()
-                        .map(|&i| i as usize)
-                        .eq(group.iter().copied())
-                })
-                .map(|v| v.repair.clone())
-        } else {
-            None
-        };
-        if let Some(Some(repair)) = &known {
-            repair.record(diagnostics);
-            return Some(encoded(crate::tile_trace::stage(
-                crate::tile_trace::Stage::ECommands,
-                || encode_finalized(&repair.parts),
-            )));
-        }
-        let globals: Vec<usize> = feats.iter().flat_map(|f| f.parts.clone()).collect();
-        // Parts with different keys are never tested against each other, so
-        // a group that mixed keys would leave their overlaps unresolved.
-        debug_assert!(
-            globals
-                .windows(2)
-                .all(|w| self.keys[w[0]] == self.keys[w[1]]),
-            "a merged group spans merge keys"
-        );
-        let polys: Vec<Vec<TileRing>> =
-            crate::tile_trace::stage(crate::tile_trace::Stage::EClone, || {
-                globals.iter().map(|&g| self.parts[g].clone()).collect()
-            });
-        let resolve = !matches!(feats[..], [only] if !only.multi);
-        let polys = if resolve {
-            union_interacting_with(
-                polys,
-                |parts, join| {
-                    crate::tile_trace::stage(crate::tile_trace::Stage::EPairs, || {
-                        if let Some(candidates) = &self.candidates {
-                            self.pairs_within(&globals, candidates)
-                                .iter()
-                                .for_each(|&(i, j)| join(i, j, &|| true));
-                        } else {
-                            self.dense_pairs(leader, group, parts, join);
-                        }
-                    })
-                },
-                |group, parts| self.union_cached(group, parts, &globals),
-            )
-        } else {
-            polys
-        };
-        if known.is_some() {
-            // Valid when this group was last finalized.
-            return Some(encoded(crate::tile_trace::stage(
-                crate::tile_trace::Stage::ECommands,
-                || encode_finalized(&polys),
-            )));
-        }
-        let (parts, repair) = match tile_polygon::finalize(polys) {
-            tile_polygon::Finalized::Valid(parts) => (parts, None),
-            tile_polygon::Finalized::Repaired(repair) => {
-                repair.record(diagnostics);
-                let repair = std::sync::Arc::new(repair);
-                (Vec::new(), Some(repair))
-            }
-        };
-        let commands = crate::tile_trace::stage(crate::tile_trace::Stage::ECommands, || {
-            encode_finalized(repair.as_ref().map_or(&parts, |r| &r.parts))
-        });
-        if lone {
-            self.lone[leader].store(if repair.is_some() { 2 } else { 1 }, Relaxed);
-        }
-        // A merged feature's repair is not kept: it can be most of the tile,
-        // and the next pass usually merges it further. A lone feature's
-        // repair is small and stays until it is merged.
-        if lone == repair.is_some() {
-            self.verdicts.lock().expect("verdicts").insert(
-                leader as u32,
-                GroupVerdict {
-                    group: group.iter().map(|&i| i as u32).collect(),
-                    repair,
-                },
-            );
-        } else if !lone {
-            self.verdicts
-                .lock()
-                .expect("verdicts")
-                .remove(&(leader as u32));
-        }
-        Some(encoded(commands))
-    }
-
-    /// Dense mode's pairs for the merged `group` led by `leader`: the pairs
-    /// that joined it when this pass or the last one merged the same
-    /// features, else a sweep, whose joining pairs are kept for the next.
-    /// Only connectivity reaches the output, so replaying the joins gives
-    /// the sweep's components.
-    fn dense_pairs(
-        &self,
-        leader: usize,
-        group: &[usize],
-        parts: &[Vec<TileRing>],
-        join: &mut PartJoin<'_>,
-    ) {
-        let same_group = |j: &GroupJoins| {
-            j.group
-                .iter()
-                .map(|&i| i as usize)
-                .eq(group.iter().copied())
-        };
-        let known = self
-            .joins
-            .lock()
-            .expect("joins")
-            .get(&(leader as u32), same_group)
-            .map(|j| std::sync::Arc::clone(&j.pairs));
-        if let Some(pairs) = known {
-            for &(i, j) in pairs.iter() {
-                join(i as usize, j as usize, &|| true);
-            }
-            return;
-        }
-        let pairs: std::sync::Arc<[(u32, u32)]> = joining_pairs(parts).into();
-        for &(i, j) in pairs.iter() {
-            join(i as usize, j as usize, &|| true);
-        }
-        self.joins.lock().expect("joins").insert(
-            leader as u32,
-            GroupJoins {
-                group: group.iter().map(|&i| i as u32).collect(),
-                pairs,
-            },
-        );
-    }
-
-    /// The interacting pairs among the parts `globals`, numbered by their
-    /// position in it.
-    fn pairs_within(
-        &self,
-        globals: &[usize],
-        candidates: &[Vec<(u32, u32)>],
-    ) -> Vec<(usize, usize)> {
-        let local: HashMap<usize, usize> =
-            globals.iter().enumerate().map(|(i, &g)| (g, i)).collect();
-        // The candidates inside the group, then the test on each: in
-        // parallel for a large group, which can hold most of the tile.
-        let mut todo: Vec<(usize, usize, usize, usize, u32)> = Vec::new();
-        for (&g, &i) in &local {
-            for &(h, slot) in &candidates[g] {
-                if let Some(&j) = local.get(&(h as usize)) {
-                    if i < j {
-                        todo.push((i, j, g, h as usize, slot));
-                    }
-                }
-            }
-        }
-        let hit = |&(i, j, g, h, slot): &(usize, usize, usize, usize, u32)| {
-            self.interact(g, h, slot).then_some((i, j))
-        };
-        if todo.len() >= 256 {
-            use rayon::prelude::*;
-            // #876: timed as a wall only; most tests are answered from
-            // the cache in less time than a timed body costs.
-            crate::tile_trace::wait("pairs_within", |_| {
-                todo.par_iter().filter_map(hit).collect()
-            })
-        } else {
-            todo.iter().filter_map(hit).collect()
-        }
-    }
 }
 
 /// Quantize every ring of `polygon`: the polygon in tile units (exterior
@@ -1327,9 +714,8 @@ fn encode_tile_ring(
 ///
 /// This is the only place polygon commands are produced, and every caller's
 /// parts go through [`tile_polygon::finalize_polygons`] here first: whatever
-/// path built them (plain encode, the merge valve's cached unions, the
-/// coverage fill, placeholder squares, `--verbatim`), what leaves is a valid
-/// OGC MultiPolygon in tile space, or a counted failure (#748).
+/// path built them (plain encode, the merge valve's cached unions, placeholder
+/// squares, `--verbatim`), what leaves is a valid OGC MultiPolygon in tile space, or a counted failure (#748).
 fn encode_tile_polygons(
     polys: Vec<Vec<TileRing>>,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -1404,39 +790,6 @@ pub fn encode_multi_polygon(
     encode_tile_polygons(resolve_part_overlaps(polys), diagnostics)
 }
 
-/// Encode polygons already in integer tile units (each one an exterior
-/// followed by its holes, rings open or closed) as one MultiPolygon command
-/// stream: resolve overlapping parts, make valid and orient exactly as
-/// [`encode_multi_polygon`] does. Empty when nothing has area. The #750
-/// coverage fill is built in tile units, so it skips the projection.
-pub(crate) fn encode_tile_unit_polygons<'a>(
-    polygons: impl IntoIterator<Item = &'a Vec<Vec<(i32, i32)>>>,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Vec<u32> {
-    let close = |ring: &Vec<(i32, i32)>| -> Option<TileRing> {
-        let mut r: TileRing = Vec::with_capacity(ring.len() + 1);
-        for &q in ring {
-            if r.last() != Some(&q) {
-                r.push(q);
-            }
-        }
-        if r.first() != r.last() {
-            r.push(r[0]);
-        }
-        (r.len() >= 4).then_some(r)
-    };
-    let polys: Vec<Vec<TileRing>> = polygons
-        .into_iter()
-        .filter_map(|rings| {
-            let exterior = close(rings.first()?)?;
-            let mut rs = vec![exterior];
-            rs.extend(rings[1..].iter().filter_map(close));
-            Some(rs)
-        })
-        .collect();
-    encode_tile_polygons(resolve_part_overlaps(polys), diagnostics)
-}
-
 /// Encode a single-type `geo::Geometry` to MVT geometry commands and return the
 /// geometry type.
 ///
@@ -1496,7 +849,7 @@ pub fn encode_geometry(
 /// (`read_json.cpp`, `serialize_geojson_feature`). We group by kind instead
 /// so the collection contributes at most three features per tile and its
 /// `--feature-id` is shared by as few features as possible; the rendered
-/// content is the same. See `context/ARCHITECTURE.md` (#431).
+/// content is the same.
 pub fn flatten_geometry_collection(gc: &geo::GeometryCollection<f64>) -> Vec<Geometry> {
     let mut polygons: Vec<Polygon> = Vec::new();
     let mut lines: Vec<LineString> = Vec::new();
@@ -1661,11 +1014,8 @@ fn exact_f32(d: f64) -> Option<f32> {
 /// Deduplication key for a non-string [`PropertyValue`]: the variant it is
 /// written as plus the value's exact bits.
 ///
-/// PERF (#461/#535): the layer's value table used to be keyed on
-/// `format!("{value:?}")`, which allocated and formatted a `String` for every
-/// property of every feature of every tile — float properties went through
-/// `grisu` shortest-roundtrip formatting each time. This keys on the bits
-/// instead: no allocation, no formatting, same dedup.
+/// PERF (#461/#535): keyed on the bits rather than on `format!("{value:?}")`,
+/// so a lookup allocates and formats nothing.
 ///
 /// It reproduces the `Debug`-string equivalence exactly. Distinct variants can
 /// never collide (their `Debug` output carried the variant name, this carries
@@ -1712,7 +1062,7 @@ impl ScalarKey {
 
 /// One input feature's encoded MVT geometry, before its tags are interned.
 /// See [`LayerBuilder::add_encoded_feature`].
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum EncodedFeatureGeometry {
     /// One `(commands, type)` per MVT feature to emit: one for a single
     /// geometry, or one per geometry kind a `GeometryCollection` holds
@@ -1758,6 +1108,56 @@ impl EncodedFeatureGeometry {
             Self::Unencodable
         } else {
             Self::Quantized
+        }
+    }
+}
+
+impl EncodedFeatureGeometry {
+    /// Encode the polygons, or the lines, of `members` as one feature: what
+    /// [`Self::encode`] gives for the multi-geometry of their parts, in
+    /// order, without building it.
+    pub(crate) fn encode_merged<'a>(
+        members: impl Iterator<Item = &'a Geometry>,
+        bounds: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Self {
+        let proj = TileProjector::new(bounds, extent);
+        let mut polys: Vec<Vec<TileRing>> = Vec::new();
+        let (mut lines, mut cursor) = (Vec::new(), (0i32, 0i32));
+        let mut line = |l: &LineString| {
+            if l.0.len() >= 2 {
+                append_linestring(l, &proj, &mut cursor, &mut lines);
+            }
+        };
+        let mut has_coords = false;
+        for g in members {
+            has_coords |= g.coords_count() > 0;
+            match g {
+                Geometry::Polygon(p) => polys.extend(quantized_polygons(p, &proj)),
+                Geometry::MultiPolygon(mp) => {
+                    polys.extend(mp.0.iter().flat_map(|p| quantized_polygons(p, &proj)));
+                }
+                Geometry::Rect(r) => polys.extend(quantized_polygons(&r.to_polygon(), &proj)),
+                Geometry::Triangle(t) => polys.extend(quantized_polygons(&t.to_polygon(), &proj)),
+                Geometry::LineString(l) => line(l),
+                Geometry::MultiLineString(ml) => ml.0.iter().for_each(&mut line),
+                Geometry::Line(l) => line(&LineString::from(*l)),
+                Geometry::Point(_) | Geometry::MultiPoint(_) | Geometry::GeometryCollection(_) => {}
+            }
+        }
+        let encoded = if lines.is_empty() {
+            let parts = resolve_part_overlaps(polys);
+            (encode_tile_polygons(parts, diagnostics), GeomType::Polygon)
+        } else {
+            (lines, GeomType::Linestring)
+        };
+        if !encoded.0.is_empty() {
+            Self::Parts(vec![encoded])
+        } else if has_coords {
+            Self::Quantized
+        } else {
+            Self::Unencodable
         }
     }
 }
@@ -1951,7 +1351,6 @@ mod tests {
     use geo::{line_string, point, polygon};
 
     use super::*;
-    use crate::tile::TileCoord;
 
     // ------------------------------------------------------------------------
     // Zigzag Encoding Tests
@@ -2059,214 +1458,8 @@ mod tests {
     // ------------------------------------------------------------------------
 
     // ------------------------------------------------------------------------
-    // QuantizedPolygons (#758): any grouping encodes as the merged geometry
+    // Merged parts (#758): any grouping encodes as the merged geometry
     // ------------------------------------------------------------------------
-
-    /// What the size valve encodes for a group of features today: the one
-    /// feature's own geometry, or a MultiPolygon of every feature's
-    /// polygons in group order (`coalesce_valve::concat_geometry`).
-    fn merged_reference(geoms: &[Geometry], group: &[usize]) -> EncodedFeatureGeometry {
-        if let [only] = group {
-            return EncodedFeatureGeometry::encode(
-                &geoms[*only],
-                &test_bounds(),
-                4096,
-                &crate::diagnostics::Diagnostics::default(),
-            );
-        }
-        let mut polys = Vec::new();
-        for &i in group {
-            match &geoms[i] {
-                Geometry::Polygon(p) => polys.push(p.clone()),
-                Geometry::MultiPolygon(mp) => polys.extend(mp.0.iter().cloned()),
-                Geometry::Rect(r) => polys.push(r.to_polygon()),
-                Geometry::Triangle(t) => polys.push(t.to_polygon()),
-                other => panic!("not polygonal: {other:?}"),
-            }
-        }
-        EncodedFeatureGeometry::encode(
-            &Geometry::MultiPolygon(MultiPolygon(polys)),
-            &test_bounds(),
-            4096,
-            &crate::diagnostics::Diagnostics::default(),
-        )
-    }
-
-    fn square(x: f64, y: f64, side: f64) -> Polygon {
-        polygon![(x: x, y: y), (x: x + side, y: y), (x: x + side, y: y + side), (x: x, y: y + side)]
-    }
-
-    #[test]
-    fn quantized_polygons_encode_any_group_as_the_merged_geometry() {
-        // A coverage of edge-sharing squares, overlaps, a multipolygon whose
-        // parts overlap, a hole with an island in it, a Rect, a polygon that
-        // collapses at the extent, an empty one, and a line.
-        let mut geoms: Vec<Geometry> = Vec::new();
-        for i in 0..4 {
-            for j in 0..3 {
-                geoms.push(square(0.1 + 0.1 * f64::from(i), 0.1 + 0.1 * f64::from(j), 0.1).into());
-            }
-        }
-        geoms.push(square(0.15, 0.15, 0.12).into()); // 12: overlaps four squares
-        geoms.push(MultiPolygon(vec![square(0.6, 0.6, 0.2), square(0.7, 0.7, 0.2)]).into());
-        geoms.push(
-            Polygon::new(
-                square(0.55, 0.05, 0.3).exterior().clone(),
-                vec![square(0.6, 0.1, 0.2).exterior().clone()],
-            )
-            .into(),
-        ); // 14: a frame
-        geoms.push(square(0.65, 0.15, 0.05).into()); // 15: an island in its hole
-        geoms.push(
-            geo::Rect::new(
-                geo::coord! { x: 0.5, y: 0.4 },
-                geo::coord! { x: 0.62, y: 0.5 },
-            )
-            .into(),
-        );
-        geoms.push(square(0.9, 0.1, 1e-6).into()); // 17: collapses
-        geoms.push(Polygon::new(LineString::new(vec![]), vec![]).into()); // 18: empty
-        geoms.push(line_string![(x: 0.1, y: 0.9), (x: 0.9, y: 0.9)].into()); // 19
-
-        let mut q = QuantizedPolygons::new(geoms.iter().map(|g| (g, 0)), &test_bounds(), 4096)
-            .expect("a few overlaps");
-        assert!(
-            q.encode(&[19], &crate::diagnostics::Diagnostics::default())
-                .is_none(),
-            "a line is not cached"
-        );
-        assert!(
-            q.encode(&[0, 19], &crate::diagnostics::Diagnostics::default())
-                .is_none(),
-            "nor a group holding one"
-        );
-        let polygonal: Vec<usize> = (0..19).collect();
-        let mut groups: Vec<Vec<usize>> = polygonal.iter().map(|&i| vec![i]).collect();
-        groups.push(polygonal.clone());
-        groups.push(polygonal.iter().rev().copied().collect());
-        groups.extend([
-            vec![0, 1],
-            vec![1, 0],
-            vec![0, 4, 8],
-            vec![12, 0, 1, 3, 4],
-            vec![13, 2],
-            vec![14, 15],
-            vec![15, 14, 16],
-            vec![17, 18],
-            vec![17, 0],
-            vec![5, 13, 9, 14, 15, 16, 11],
-        ]);
-        // Three passes, as the valve runs them: the second reuses the first's
-        // unions, the third finds them carried over from the second.
-        for pass in 0..3 {
-            for g in &groups {
-                assert_eq!(
-                    q.encode(g, &crate::diagnostics::Diagnostics::default())
-                        .expect("polygonal"),
-                    merged_reference(&geoms, g),
-                    "pass {pass}, group {g:?}"
-                );
-            }
-            q.next_pass();
-        }
-        assert!(q.union_hits() > 0, "later passes reuse unions");
-    }
-
-    /// #758: a valve pass that encodes a group exactly as the pass before
-    /// did neither checks nor repairs it again: its verdict, repair and
-    /// diagnostics are replayed.
-    #[test]
-    fn quantized_polygons_do_not_recheck_an_unchanged_group() {
-        let bowtie: Polygon = polygon![
-            (x: 0.6, y: 0.1), (x: 0.8, y: 0.3), (x: 0.8, y: 0.1), (x: 0.6, y: 0.3)
-        ];
-        let geoms: Vec<Geometry> = vec![
-            square(0.1, 0.1, 0.1).into(), // 0 and 1 share an edge: unioned
-            square(0.2, 0.1, 0.1).into(),
-            square(0.5, 0.5, 0.1).into(),
-            bowtie.into(), // repaired
-            square(0.1, 0.6, 0.1).into(),
-            square(0.3, 0.6, 0.1).into(),
-        ];
-        let mut q = QuantizedPolygons::new(geoms.iter().map(|g| (g, 0)), &test_bounds(), 4096)
-            .expect("a few parts");
-        let groups = [vec![0, 1], vec![2], vec![3], vec![4, 5]];
-        let encode_all = |q: &QuantizedPolygons| {
-            let diagnostics = crate::diagnostics::Diagnostics::default();
-            tile_polygon::CHECKS.with(|c| c.set(0));
-            let got: Vec<_> = groups
-                .iter()
-                .map(|g| q.encode(g, &diagnostics).expect("polygonal"))
-                .collect();
-            (
-                got,
-                diagnostics.snapshot(),
-                tile_polygon::CHECKS.with(|c| c.get()),
-            )
-        };
-        let (first, reported, checks) = encode_all(&q);
-        assert!(checks > 0);
-        assert!(!reported.is_empty(), "the bowtie is repaired");
-        for (g, got) in groups.iter().zip(&first) {
-            assert_eq!(*got, merged_reference(&geoms, g), "group {g:?}");
-        }
-        // Kept: the merged groups found valid and the lone repair (the
-        // bowtie); a valid lone feature costs one byte, not an entry.
-        let mut kept: Vec<u32> = q.verdicts.lock().unwrap().entries.keys().copied().collect();
-        kept.sort_unstable();
-        assert_eq!(kept, [0, 3, 4]);
-        for pass in 1..3 {
-            q.next_pass();
-            let (again, reported_again, checks) = encode_all(&q);
-            assert_eq!(again, first, "pass {pass}");
-            assert_eq!(reported_again, reported, "pass {pass}");
-            assert_eq!(checks, 0, "pass {pass} checked an unchanged group");
-        }
-        // A changed group is checked afresh.
-        q.next_pass();
-        let diagnostics = crate::diagnostics::Diagnostics::default();
-        tile_polygon::CHECKS.with(|c| c.set(0));
-        let merged = q.encode(&[2, 3], &diagnostics).expect("polygonal");
-        assert!(tile_polygon::CHECKS.with(|c| c.get()) > 0);
-        assert_eq!(merged, merged_reference(&geoms, &[2, 3]));
-    }
-
-    /// #758: a tile of heavily overlapping polygons has touching pairs in
-    /// the square of its part count; caching them would cost more than it
-    /// saves, so retain quantization without storing pairs.
-    #[test]
-    fn quantized_polygons_sweep_a_tile_of_overlapping_parts() {
-        let stacked: Vec<Geometry> = (0..300)
-            .map(|i| square(0.2 + 1e-4 * f64::from(i), 0.2, 0.3).into())
-            .collect();
-        let mut q = QuantizedPolygons::new(stacked.iter().map(|g| (g, 0)), &test_bounds(), 4096)
-            .expect("dense tiles retain quantized parts");
-        assert!(q.candidates.is_none());
-        assert!(q.interacts.is_empty());
-        let groups = [
-            (0..300).collect::<Vec<_>>(),
-            (0..300).rev().collect(),
-            (0..300).step_by(3).collect(),
-            vec![299],
-        ];
-        for _ in 0..3 {
-            for group in &groups {
-                assert_eq!(
-                    q.encode(group, &crate::diagnostics::Diagnostics::default())
-                        .unwrap(),
-                    merged_reference(&stacked, group),
-                );
-            }
-            q.next_pass();
-        }
-        // A coverage of the same size is cached.
-        let grid: Vec<Geometry> = (0..300)
-            .map(|i| square(0.01 * f64::from(i % 20), 0.01 * f64::from(i / 20), 0.01).into())
-            .collect();
-        assert!(
-            QuantizedPolygons::new(grid.iter().map(|g| (g, 0)), &test_bounds(), 4096).is_some()
-        );
-    }
 
     /// #908: the parallel sweep's joins give the components an all-pairs
     /// test gives, on enough parts to take the parallel path (squares that
@@ -2334,115 +1527,21 @@ mod tests {
         assert_eq!(got, expected);
     }
 
-    /// #908: a dense tile re-encodes the same merged groups on later
-    /// passes. Each distinct group is swept once while the pass cache keeps
-    /// it; a group with other members is swept again.
+    /// A small feature's parts are checked where the caller runs.
     #[test]
-    fn quantized_polygons_sweep_a_repeated_group_once() {
-        let stacked: Vec<Geometry> = (0..300)
-            .map(|i| square(0.2 + 1e-4 * f64::from(i), 0.2, 0.3).into())
-            .collect();
-        let all: Vec<usize> = (0..300).collect();
-        let thirds: Vec<usize> = (0..300).step_by(3).collect();
-        let (all_ref, thirds_ref) = (
-            merged_reference(&stacked, &all),
-            merged_reference(&stacked, &thirds),
-        );
-        let (_, counts) = crate::valve_counter::measure(|| {
-            let mut q =
-                QuantizedPolygons::new(stacked.iter().map(|g| (g, 0)), &test_bounds(), 4096)
-                    .expect("dense tiles retain quantized parts");
-            assert!(q.candidates.is_none());
-            for (group, reference) in [
-                (&all, &all_ref),
-                (&all, &all_ref),
-                (&all, &all_ref),
-                (&thirds, &thirds_ref),
-                (&thirds, &thirds_ref),
-            ] {
-                assert_eq!(
-                    &q.encode(group, &crate::diagnostics::Diagnostics::default())
-                        .unwrap(),
-                    reference,
-                );
-                q.next_pass();
-            }
-        });
-        assert_eq!(counts.part_sweeps, 2, "{counts:#?}");
-    }
-
-    #[test]
-    fn quantized_polygons_swept_pairs_preserve_holes_and_disjoint_parts() {
-        // The stack selects sweep mode for the tile. The frame, its island,
-        // and a square touching its corner include box-meeting negatives;
-        // another square overlaps the frame but leaves the island alone.
-        let mut geoms: Vec<Geometry> = (0..300).map(|_| square(0.1, 0.1, 0.1).into()).collect();
-        geoms.extend([
-            Polygon::new(
-                square(0.5, 0.5, 0.3).exterior().clone(),
-                vec![square(0.55, 0.55, 0.2).exterior().clone()],
-            )
-            .into(),
-            square(0.6, 0.6, 0.05).into(),
-            square(0.8, 0.8, 0.1).into(),
-            square(0.77, 0.6, 0.1).into(),
-        ]);
-        let mut q =
-            QuantizedPolygons::new(geoms.iter().map(|g| (g, 0)), &test_bounds(), 4096).unwrap();
-        assert!(q.candidates.is_none());
-        for _ in 0..3 {
-            for group in [
-                vec![300, 301],
-                vec![300, 302],
-                vec![303, 301, 300, 302],
-                vec![0, 1, 300, 301, 302, 303],
-                (0..geoms.len()).rev().collect(),
-            ] {
-                assert_eq!(
-                    q.encode(&group, &crate::diagnostics::Diagnostics::default())
-                        .unwrap(),
-                    merged_reference(&geoms, &group),
-                );
-            }
-            q.next_pass();
+    fn only_a_large_feature_forks_its_part_checks() {
+        let parts = |n: i32| -> Vec<Vec<TileRing>> {
+            (0..n)
+                .map(|i| {
+                    let (x, y) = (10 * (i % 64), 10 * (i / 64));
+                    vec![vec![(x, y), (x + 5, y), (x + 5, y + 5), (x, y + 5), (x, y)]]
+                })
+                .collect()
+        };
+        for (n, forks) in [(2, 0), (511, 0), (512, 1)] {
+            let (_, counts) = crate::valve_counter::measure(|| joining_pairs(&parts(n)));
+            assert_eq!(counts.forked_part_checks, forks, "{n} parts");
         }
-    }
-
-    /// Features merge only within their merge key (band), so pairs across
-    /// keys are never tested; each group with one key still encodes exactly.
-    #[test]
-    fn quantized_polygons_keep_merge_keys_apart() {
-        let geoms: Vec<Geometry> = (0..6)
-            .map(|i| square(0.1 + 0.08 * f64::from(i), 0.1, 0.1).into())
-            .collect();
-        let q = QuantizedPolygons::new(
-            geoms.iter().enumerate().map(|(i, g)| (g, (i % 2) as u64)),
-            &test_bounds(),
-            4096,
-        )
-        .expect("a few overlaps");
-        for g in [vec![0, 2, 4], vec![1, 3, 5], vec![2, 4]] {
-            assert_eq!(
-                q.encode(&g, &crate::diagnostics::Diagnostics::default())
-                    .unwrap(),
-                merged_reference(&geoms, &g),
-                "{g:?}"
-            );
-        }
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "spans merge keys")]
-    fn quantized_polygons_refuse_a_group_across_merge_keys() {
-        let geoms: Vec<Geometry> = vec![square(0.1, 0.1, 0.2).into(), square(0.2, 0.1, 0.2).into()];
-        let q = QuantizedPolygons::new(
-            geoms.iter().enumerate().map(|(i, g)| (g, i as u64)),
-            &test_bounds(),
-            4096,
-        )
-        .expect("two parts");
-        let _ = q.encode(&[0, 1], &crate::diagnostics::Diagnostics::default());
     }
 
     fn test_bounds() -> TileBounds {
@@ -2454,130 +1553,18 @@ mod tests {
         }
     }
 
+    /// The box's corners and centre, y growing south.
     #[test]
-    fn test_geo_to_tile_coords_center() {
-        let bounds = test_bounds();
-        let (x, y) = geo_to_tile_coords(0.5, 0.5, &bounds, 4096);
-        // Center should be (2048, 2048)
-        assert_eq!(x, 2048);
-        assert_eq!(y, 2048);
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_origin() {
-        let bounds = test_bounds();
-        // Bottom-left corner (lng_min, lat_min) → (0, extent) since Y is flipped
-        let (x, y) = geo_to_tile_coords(0.0, 0.0, &bounds, 4096);
-        assert_eq!(x, 0);
-        assert_eq!(y, 4096);
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_top_right() {
-        let bounds = test_bounds();
-        // Top-right corner (lng_max, lat_max) → (extent, 0)
-        let (x, y) = geo_to_tile_coords(1.0, 1.0, &bounds, 4096);
-        assert_eq!(x, 4096);
-        assert_eq!(y, 0);
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_top_left() {
-        let bounds = test_bounds();
-        // Top-left corner (lng_min, lat_max) → (0, 0)
-        let (x, y) = geo_to_tile_coords(0.0, 1.0, &bounds, 4096);
-        assert_eq!(x, 0);
-        assert_eq!(y, 0);
-    }
-
-    /// Web-Mercator-correct expected tile-local Y for a latitude at a zoom,
-    /// computed independently of production code:
-    /// merc fraction y = (1 - ln(tan(φ) + 1/cos(φ)) / π) / 2,
-    /// tile-local = (y * 2^z - `tile_y`) * extent.
-    fn expected_mercator_tile_y(lat: f64, zoom: u8, tile_y: u32, extent: u32) -> i32 {
-        let phi = lat.to_radians();
-        let merc = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0;
-        // #371: u64 tile-grid math — `1u32 << zoom` masks in release at z32.
-        ((merc * crate::tile::tiles_per_axis(zoom) as f64 - tile_y as f64) * extent as f64).round()
-            as i32
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_mercator_y_z0() {
-        // NYC (40.7128°N, -74.0060°W) in the single z0 tile. Latitude must be
-        // placed with Web Mercator Y, not linear interpolation between the
-        // tile's degree bounds. Linear interpolation puts this ~472 units too
-        // far north (y≈1068 instead of 1540), i.e. renders NYC at ~65°N.
-        let (lng, lat) = (-74.0060, 40.7128);
-        let tile = TileCoord::new(0, 0, 0);
-        let bounds = tile.bounds();
-        let extent = 4096;
-
-        let expected_y = expected_mercator_tile_y(lat, 0, 0, extent);
-        let expected_x = (((lng + 180.0) / 360.0) * extent as f64).round() as i32;
-
-        let (x, y) = geo_to_tile_coords(lng, lat, &bounds, extent);
-        assert!(
-            (x - expected_x).abs() <= 1,
-            "z0 X: got {x}, expected {expected_x}"
-        );
-        assert!(
-            (y - expected_y).abs() <= 1,
-            "z0 Y must be Web Mercator: got {y}, expected {expected_y}"
-        );
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_mercator_y_z2() {
-        // Same point in its z2 tile (x=1, y=1). Linear interpolation still
-        // misplaces latitude by tens of units at z2.
-        let (lng, lat) = (-74.0060, 40.7128);
-        let tile = TileCoord::new(1, 1, 2);
-        let bounds = tile.bounds();
-        let extent = 4096;
-
-        let expected_y = expected_mercator_tile_y(lat, 2, 1, extent);
-        let (_, y) = geo_to_tile_coords(lng, lat, &bounds, extent);
-        assert!(
-            (y - expected_y).abs() <= 1,
-            "z2 Y must be Web Mercator: got {y}, expected {expected_y}"
-        );
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_mercator_y_z12_regression() {
-        // Fine-zoom regression pin: at z12 a tile spans so few degrees that
-        // mercator and linear agree to sub-unit precision — fine zooms were
-        // visually correct before the mercator fix and must not shift.
-        let (lng, lat) = (-74.0060_f64, 40.7128_f64);
-        let zoom = 12u8;
-        // #371: u64 tile-grid math — `1u32 << zoom` masks in release at z32.
-        let n = crate::tile::tiles_per_axis(zoom);
-        let tx = (((lng + 180.0) / 360.0) * n as f64).floor() as u32;
-        let phi = lat.to_radians();
-        let merc = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0;
-        let ty = (merc * n as f64).floor() as u32;
-        let tile = TileCoord::new(tx, ty, zoom);
-        let bounds = tile.bounds();
-        let extent = 4096;
-
-        let expected_y = expected_mercator_tile_y(lat, zoom, ty, extent);
-        // The pre-fix linear-interpolation value, pinned so the fix provably
-        // does not move fine-zoom output by more than 1 unit.
-        let linear_y = (((bounds.lat_max - lat) / (bounds.lat_max - bounds.lat_min))
-            * extent as f64)
-            .round() as i32;
-        assert!(
-            (expected_y - linear_y).abs() <= 1,
-            "test premise: mercator and linear must agree at z12 \
-             (mercator {expected_y} vs linear {linear_y})"
-        );
-
-        let (_, y) = geo_to_tile_coords(lng, lat, &bounds, extent);
-        assert!(
-            (y - expected_y).abs() <= 1,
-            "z12 Y: got {y}, expected {expected_y} (pre-fix {linear_y})"
-        );
+    fn the_projector_maps_the_box_onto_the_tile() {
+        let proj = TileProjector::new(&test_bounds(), 4096);
+        for ((x, y), tile) in [
+            ((0.5, 0.5), (2048, 2048)),
+            ((0.0, 0.0), (0, 4096)),
+            ((1.0, 1.0), (4096, 0)),
+            ((0.0, 1.0), (0, 0)),
+        ] {
+            assert_eq!(proj.round(x, y), tile);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -3351,13 +2338,7 @@ mod tests {
     fn lnglat(x: f64, y: f64) -> (f64, f64) {
         let b = unit_bounds();
         let lng = b.lng_min + x / 4096.0 * (b.lng_max - b.lng_min);
-        let top = mercator_y_fraction(b.lat_max);
-        let bottom = mercator_y_fraction(b.lat_min);
-        let f = top + y / 4096.0 * (bottom - top);
-        let lat = (std::f64::consts::PI * (1.0 - 2.0 * f))
-            .sinh()
-            .atan()
-            .to_degrees();
+        let lat = b.lat_max - y / 4096.0 * (b.lat_max - b.lat_min);
         (lng, lat)
     }
     fn poly_in_tile_units(exterior: &[(f64, f64)]) -> Polygon<f64> {
@@ -3397,10 +2378,7 @@ mod tests {
                         .collect::<Vec<_>>(),
                 )
             };
-            let center = (
-                x + 5,
-                (f64::from(y) + f64::from(height) / 2.0).round() as i32,
-            );
+            let center = (x + 5, y + (height + 1) / 2);
             let lobes = MultiPolygon(
                 vec![
                     Polygon::new(line(&[(x, y), (x + 10, y), center, (x, y)]), vec![]),
@@ -3895,9 +2873,9 @@ mod tests {
     }
 
     /// The bit-keyed value dedup must give two values one index exactly
-    /// when they encode to the same `Value`, keyed here, as before #535, on
+    /// when they encode to the same `Value`, keyed here on
     /// its `Debug` string, for every value shape that could plausibly alias:
-    /// the two float widths carrying the same number (one entry, now that a
+    /// the two float widths carrying the same number (one entry, because a
     /// double the float holds exactly is written as that float), signed vs
     /// unsigned integers at the same magnitude, `0.0` against `-0.0`, several
     /// NaN payloads (which the `Debug` key deduplicates together, all
@@ -3936,7 +2914,7 @@ mod tests {
         );
 
         // Reference: a single `format!`-keyed map of the encoded values.
-        let mut reference_index: HashMap<String, u32> = HashMap::new();
+        let mut reference_index: std::collections::HashMap<String, u32> = Default::default();
         let mut reference_next = 0u32;
         let expected: Vec<u32> = values
             .iter()
@@ -3968,53 +2946,6 @@ mod tests {
             reference_next as usize,
             "value table length diverged"
         );
-    }
-
-    /// The tile projector is a hoisted-constant refactor of the
-    /// per-coordinate transform, so every projected coordinate must come out
-    /// BIT-identical (not merely close) to the pre-#535 formula.
-    #[test]
-    fn tile_projector_is_bit_identical_to_per_coordinate_transform() {
-        let reference = |lng: f64, lat: f64, b: &TileBounds, extent: u32| -> (f64, f64) {
-            let extent_f = extent as f64;
-            let x_ratio = (lng - b.lng_min) / (b.lng_max - b.lng_min);
-            let merc_top = mercator_y_fraction(b.lat_max);
-            let merc_bottom = mercator_y_fraction(b.lat_min);
-            let y_ratio = (mercator_y_fraction(lat) - merc_top) / (merc_bottom - merc_top);
-            (x_ratio * extent_f, y_ratio * extent_f)
-        };
-        for &(z, x, y) in &[
-            (0u8, 0u32, 0u32),
-            (1, 1, 0),
-            (5, 17, 9),
-            (10, 511, 700),
-            (13, 4013, 4700),
-            (14, 0, 16383),
-        ] {
-            let b = crate::tile::TileCoord::new(x, y, z).bounds();
-            let proj = TileProjector::new(&b, DEFAULT_EXTENT);
-            for i in 0..=20 {
-                let f = i as f64 / 20.0;
-                // Inside the tile, and outside it on both axes (the buffer
-                // carries coordinates beyond the tile edge).
-                for spread in [0.0f64, 0.15, -0.15] {
-                    let lng = b.lng_min + (b.lng_max - b.lng_min) * (f + spread);
-                    let lat = b.lat_min + (b.lat_max - b.lat_min) * (f + spread);
-                    let want = reference(lng, lat, &b, DEFAULT_EXTENT);
-                    let got = proj.project(lng, lat);
-                    assert_eq!(
-                        got.0.to_bits(),
-                        want.0.to_bits(),
-                        "x at z{z}/{x}/{y} lng={lng}"
-                    );
-                    assert_eq!(
-                        got.1.to_bits(),
-                        want.1.to_bits(),
-                        "y at z{z}/{x}/{y} lat={lat}"
-                    );
-                }
-            }
-        }
     }
 
     /// A collinear vertex at ring[0] (RDP never tests the ring's first
@@ -4226,41 +3157,6 @@ mod tests {
         );
     }
 
-    /// #908: in the candidate path, a part in several pairs is checked
-    /// alone once, not once per pair (at z10 of #908 this was half the
-    /// export's time).
-    #[test]
-    fn quantized_polygons_check_each_part_alone_once() {
-        // A row of squares, each overlapping the next: few candidates each.
-        let row: Vec<Geometry> = (0..40)
-            .map(|i| square(0.1 + 0.01 * f64::from(i), 0.3, 0.012).into())
-            .collect();
-        let q = QuantizedPolygons::new(row.iter().map(|g| (g, 0)), &test_bounds(), 4096)
-            .expect("polygons quantize");
-        let candidates = q
-            .candidates
-            .as_ref()
-            .expect("a sparse tile keeps candidates");
-        let pairs: Vec<(usize, usize, u32)> = candidates
-            .iter()
-            .enumerate()
-            .flat_map(|(g, c)| c.iter().map(move |&(h, slot)| (g, h as usize, slot)))
-            .filter(|&(g, h, _)| g < h)
-            .collect();
-        assert!(pairs.len() > 30, "{}", pairs.len());
-        tile_polygon::CHECKS.with(|c| c.set(0));
-        for &(g, h, slot) in &pairs {
-            assert!(q.interact(g, h, slot), "overlapping squares interact");
-        }
-        let checks = tile_polygon::CHECKS.with(|c| c.get());
-        assert!(
-            checks <= pairs.len() + q.parts.len(),
-            "{checks} checks for {} pairs of {} parts",
-            pairs.len(),
-            q.parts.len()
-        );
-    }
-
     /// #908: the pair test splits into each part alone plus what lies
     /// between them, and that split gives the whole check's answer, on
     /// parts with holes, parts invalid alone, and parts far apart.
@@ -4388,6 +3284,43 @@ mod tests {
         assert_eq!(unioned.len(), 1, "no holes: {unioned:?}");
         assert_eq!(ring_area2(&unioned[0]).abs(), 2 * (1600 + 1600 - 400));
         assert!(out.contains(&c), "{out:?}");
+    }
+
+    /// Far-apart clusters union as each does alone, in the clusters' order,
+    /// also when there are enough parts to share the unions out.
+    #[test]
+    fn many_components_union_as_each_does_alone() {
+        use proptest::prelude::*;
+        let part = (0..90, 0..90, 1..40, 1..40);
+        let cluster = proptest::collection::vec(part, 1..12);
+        let clusters = proptest::collection::vec(cluster, 1..200);
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        let shared = std::cell::Cell::new(0);
+        runner
+            .run(&clusters, |clusters| {
+                let clusters: Vec<Vec<Vec<TileRing>>> = (0..)
+                    .zip(clusters)
+                    .map(|(k, parts)| {
+                        let at = |(x, y, w, h)| {
+                            let x = x + k * 200;
+                            let ring = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+                            vec![closed(&ring)]
+                        };
+                        parts.into_iter().map(at).collect()
+                    })
+                    .collect();
+                let all = clusters.concat();
+                prop_assert!(clusters.iter().all(|c| c.len() < PAR_BOXES));
+                shared.set(shared.get() + usize::from(all.len() >= PAR_BOXES));
+                let alone: Vec<_> = clusters
+                    .into_iter()
+                    .flat_map(resolve_part_overlaps)
+                    .collect();
+                prop_assert_eq!(resolve_part_overlaps(all), alone);
+                Ok(())
+            })
+            .unwrap();
+        assert!(shared.get() > 0);
     }
 
     // ------------------------------------------------------------------------
@@ -4671,14 +3604,17 @@ mod tests {
     }
 
     /// The snap itself: finite values clamp to ±[`TILE_COORD_CLAMP`], the
-    /// infinities to the matching bound, NaN to 0; in-range values are the
-    /// plain round.
+    /// infinities to the matching bound, NaN to 0; in-range values round to the
+    /// nearest, a half up.
     #[test]
     fn snap_tile_coord_bounds() {
         let c = TILE_COORD_CLAMP;
         assert_eq!(snap_tile_coord(0.0), 0);
         assert_eq!(snap_tile_coord(2.5), 3);
-        assert_eq!(snap_tile_coord(-2.5), -3);
+        assert_eq!(snap_tile_coord(-2.5), -2);
+        assert_eq!(snap_tile_coord(0.5_f64.next_down()), 0);
+        assert_eq!(snap_tile_coord((-0.5_f64).next_down()), -1);
+        assert_eq!(snap_tile_coord((-0.5_f64).next_up()), 0);
         assert_eq!(snap_tile_coord(4096.4), 4096);
         assert_eq!(snap_tile_coord(f64::from(c)), c);
         assert_eq!(snap_tile_coord(f64::from(c) + 0.4), c);
@@ -4692,7 +3628,7 @@ mod tests {
         assert_eq!(snap_tile_coord(f64::NEG_INFINITY), -c);
         assert_eq!(snap_tile_coord(f64::NAN), 0);
         // The public per-coordinate entry point snaps the same way.
-        let (x, y) = geo_to_tile_coords(1e12, 0.5, &test_bounds(), 4096);
+        let (x, y) = TileProjector::new(&test_bounds(), 4096).round(1e12, 0.5);
         assert_eq!(x, c);
         assert!(y.abs() <= c);
     }
@@ -4965,9 +3901,9 @@ mod tests {
 
 #[cfg(test)]
 mod tile_space_validity_748 {
-    //! Real features that left the encoder invalid in tile coordinates
-    //! before #748: each is encoded through the production entry point,
-    //! decoded, and checked with `geo`'s validator and the GEOS rules of
+    //! Real features that are hard to keep valid in tile coordinates (#748):
+    //! each is encoded through the production entry point, decoded, and checked
+    //! with `geo`'s validator and the GEOS rules of
     //! [`tile_polygon::check_polygons`].
     use geo::Validation;
 
@@ -4983,13 +3919,7 @@ mod tile_space_validity_748 {
         let b = unit_bounds();
         let (x, y) = (f64::from(x) + 0.25, f64::from(y) + 0.25);
         let lng = b.lng_min + x / 4096.0 * (b.lng_max - b.lng_min);
-        let top = mercator_y_fraction(b.lat_max);
-        let bottom = mercator_y_fraction(b.lat_min);
-        let f = top + y / 4096.0 * (bottom - top);
-        let lat = (std::f64::consts::PI * (1.0 - 2.0 * f))
-            .sinh()
-            .atan()
-            .to_degrees();
+        let lat = b.lat_max - y / 4096.0 * (b.lat_max - b.lat_min);
         geo::Coord { x: lng, y: lat }
     }
 
@@ -5058,17 +3988,9 @@ mod tile_space_validity_748 {
     #[test]
     fn valid_thin_source_survives_bowtie_rounding() {
         let b = unit_bounds();
-        let to_geo = |(x, y): (f64, f64)| {
-            let top = mercator_y_fraction(b.lat_max);
-            let bottom = mercator_y_fraction(b.lat_min);
-            let f = top + y / 4096.0 * (bottom - top);
-            geo::Coord {
-                x: b.lng_min + x / 4096.0 * (b.lng_max - b.lng_min),
-                y: (std::f64::consts::PI * (1.0 - 2.0 * f))
-                    .sinh()
-                    .atan()
-                    .to_degrees(),
-            }
+        let to_geo = |(x, y): (f64, f64)| geo::Coord {
+            x: b.lng_min + x / 4096.0 * (b.lng_max - b.lng_min),
+            y: b.lat_max - y / 4096.0 * (b.lat_max - b.lat_min),
         };
         let mut vertices: Vec<_> = [
             (99.51, 99.51),
@@ -5159,19 +4081,6 @@ mod tile_space_validity_748 {
             &p,
             &unit_bounds(),
             4096,
-            &crate::diagnostics::Diagnostics::default(),
-        ));
-    }
-
-    /// The same parts through the coverage fill's tile-unit entry point.
-    #[test]
-    fn tile_unit_polygons_go_through_the_owner_too() {
-        let parts = [
-            vec![vec![(679, 3655), (677, 3659), (669, 3653), (677, 3648)]],
-            vec![vec![(668, 3656), (669, 3653), (673, 3654), (677, 3659)]],
-        ];
-        assert_valid(&encode_tile_unit_polygons(
-            parts.iter(),
             &crate::diagnostics::Diagnostics::default(),
         ));
     }

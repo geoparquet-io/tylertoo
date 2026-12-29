@@ -5,8 +5,9 @@ options and defaults, so the chain — the removed-after-export
 intermediate overview, its free-space preflight, the option rules,
 and the declared zoom range — matches the CLI. `overview()`
 followed by `export_pmtiles()` is the same chain in two steps.
-Sharded builds (`--shard`, `--plan-only`) have no keyword: run
-them with the CLI the wheel installs, `python -m tylertoo`.
+Use `shards` for a build you can resume after failure.
+`--shard` and `--plan-only` have no keyword: use
+`python -m tylertoo`.
 
 Args:
     input: See `overview()`.
@@ -15,12 +16,21 @@ Args:
         `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
     output: PMTiles archive to write.
     min_zoom: See `overview()`.
-    max_zoom: See `overview()`.
+    max_zoom: Finest zoom. Defaults to `"auto"`; see `overview()` for
+        how it chooses a zoom. With `entry_zoom`, `representation`,
+        `magnitude_ladder`, `tile_range`, or `preset="tippecanoe"`,
+        defaults to {const:TILES_FIXED_MAX_ZOOM}. Ignored with `gsds`.
+        With no signal (one location or only empty geometry), warns and
+        uses {const:TILES_FIXED_MAX_ZOOM}.
     layer_name: MVT layer name, or `None` for the input's file stem.
     tile_size_limit: See `export_pmtiles()`. `"auto"` is no limit
         with `verbatim`.
     simple_clip_fastpath: See `export_pmtiles()`.
-    feature_order: See `export_pmtiles()`.
+    feature_order: See `export_pmtiles()`. If your tiles would lack
+        the property, `convert()` raises `ValueError` before
+        conversion, except it checks `COL:value` counts from
+        `cluster_categories` after conversion because their labels
+        come from the data.
     spill_dir: Scratch directory for the intermediate overview and
         the export's spill (the CLI's `--spill-dir`). Without this,
         the intermediate goes to `$TMPDIR`, then the output's
@@ -40,8 +50,8 @@ Args:
         The size caps apply to the joined tile, with one size valve
         across source layers. Tiles still over a cap are kept with
         a warning and counted once in the report.
-        Excludes `layer_name`, `keep_overview`, `save_plan`,
-        `plan` and `variable_depth`. At most 64 layers.
+        Excludes `layer_name`, `keep_overview` and `variable_depth`.
+        At most 64 layers.
     bands: The CLI's `--band`, a list of "LO-HI:KIND" strings.
         Ranges are inclusive; use "Z:KIND" for one zoom.
         Kinds `geom`, `point` and `square` draw features;
@@ -61,7 +71,6 @@ Args:
     valve_max_step: See `export_pmtiles()`.
     max_compressed_tile_size: See `export_pmtiles()`. `"auto"` is no
         limit with `verbatim`.
-    coverage_fill: See `export_pmtiles()`.
     max_zoom_simplify_factor: See `export_pmtiles()`.
     variable_depth: See `export_pmtiles()`.
     gsds: See `overview()`.
@@ -74,13 +83,15 @@ Args:
     extent: See `export_pmtiles()`.
     partition_wave: See `export_pmtiles()`.
     feature_id: See `export_pmtiles()`.
-    keep_overview: Keep the intermediate overview file at this path
-        instead of removing it. Its directory must exist.
+    string_properties: See `export_pmtiles()`.
+    property_min_zooms: See `export_pmtiles()`.
+    keep_overview: Keep the overview file at this path instead of
+        removing it: each feature once, with its source geometry and its
+        geometry at every zoom. Its directory must exist.
     bake: Also write a copy of the input with the archive baked in
         at this path (see `bake()`). Needs a single local input file.
     temp_compression: Compression of the temporary intermediate
-        overview, `"lz4"` (default) or `"zstd"`. `"zstd"` writes a file
-        about a third smaller for 5-7% more CPU. No effect with
+        overview, `"lz4"` (default) or `"zstd"`. Choose the codec for your temporary storage. No effect with
         `keep_overview`, whose file is always ZSTD.
     tile_range: See `export_pmtiles()`.
     gsd_base: See `overview()`.
@@ -112,6 +123,7 @@ Args:
     line_visibility: See `overview()`.
     polygon_visibility: See `overview()`.
     drop_rate: See `overview()`.
+    drop_tile_target: See `overview()`.
     drop_gamma: See `overview()`.
     density_drop: See `overview()`.
     drop_lines: See `overview()`.
@@ -122,7 +134,11 @@ Args:
     coalesce_lines: See `overview()`.
     coalesce_snap: See `overview()`.
     coalesce_junction_angle: See `overview()`.
-    coalesce_max_level_rows: See `overview()`.
+    coalesce_max_level_rows: `None` allows up to 10,000,000 candidate lines
+        or less when memory is short; 2,000,000 with `profile="bounded"`.
+        `profile="speed"` skips the memory check. A value sets the only
+        limits, regardless of memory. See `overview()` for geometry limits
+        and saved-plan behavior.
     row_group_size: See `overview()`.
     row_group_size_policy: See `overview()`.
     full_column_stats: See `overview()`.
@@ -133,8 +149,29 @@ Args:
     memory_limit: See `overview()`.
     in_flight_batches: See `overview()`.
     read_workers: See `overview()`.
-    save_plan: See `overview()`.
-    plan: See `overview()`.
+    shards: Number of data shards. Builds the same tiles as a run
+        without it: a coarse job, data shards, then a merge. Use it
+        to resume after failure: run the same call again to keep
+        finished jobs and run the rest. An ordinary run is faster
+        on one machine. Up to four shards run as separate processes,
+        dividing cores and memory. A signed input URL with a query
+        is refused; use `python -m tylertoo` with `--files-from`.
+    pivot: First zoom of the data shards, or {default:pivot}.
+        Requires `shards`. Must be above `min_zoom` and at most the
+        finest zoom. The coarse job builds lower zooms and the plan.
+    shard_dir: Build directory for `shards`, or the output path plus
+        `.build`. Removed after writing the output. A directory for
+        different input, options, or tylertoo version is refused.
+    shard_prepare: Write the build directory and stop, so that a
+        cluster can run the jobs with `shard_job()`. Requires
+        `shards`. Put the build directory, input, and output on
+        storage every job can reach. Defaults to `False`.
+    save_plan: See `overview()`. With `layer_column`, writes a
+        directory holding each layer's rows and plan. Allow disk
+        for a copy of the selected input. Data shards need it on
+        shared storage. You can move or rename the directory.
+    plan: See `overview()`. With `layer_column`, reads the directory
+        that `save_plan` writes. `overview()` does not read it.
     tile_format: See `export_pmtiles()`.
     mlt_profile: See `export_pmtiles()`.
 
@@ -142,14 +179,23 @@ Returns:
     Both halves' reports, keyed `"convert"` and `"export"` like the
     CLI's `tiles --report` JSON. With `layer_column`, a
     `LayeredConvertReport` holding one such report per layer.
+    With `shards`, a `ShardedConvertReport`: `jobs` holds the coarse
+    job first, then the data shards, with each job's `job`, `tiles`,
+    `duration_secs`, and `diagnostics`. A job finished by an earlier
+    run reports what it did then. `merge` holds the merge report;
+    `duration_secs` measures this call. With `shard_prepare`, a
+    `PreparedShards` with the build directory and its jobs.
 
 Raises:
     ConfigError: Invalid or conflicting options, refused before any
-        input is read.
+        input is read. Also raised for a refused sharded build
+        directory.
     ValueError: A missing or mistyped column, or a property
         selection the input cannot satisfy.
     MemoryError: Too little memory for this input.
-    RuntimeError: Conversion or export failed.
+    RuntimeError: Conversion, export, a data shard, or the merge
+        failed. Finished shard jobs are kept; run the same call
+        again to build only the rest.
 
 Example:
     >>> report = convert(

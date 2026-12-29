@@ -8,7 +8,7 @@
 #   fixture    a run_e2e.py dataset id (open-buildings, road-detections,
 #              madagascar-adm4, ftw-moldova-z10, fieldmaps-boundaries)
 #   settings   a run_e2e.py INVARIANT_SETTINGS name (defaults, verbatim,
-#              pv0, sf0, fill)
+#              pv0, sf0)
 #   zoom       an integer zoom, or "*" for every zoom of the invariant;
 #              archive-wide invariants (feature_accounting, decay,
 #              property_accounting) always take "*". For monotone the zoom
@@ -22,19 +22,3 @@
 # Rows are strict: an exempted invariant that passes fails the run as XPASS,
 # so the PR that fixes the issue must delete its rows. Validate the file with:
 # `uv run scripts/verify_archive.py --check-exemptions <this file>`.
-
-[[exemption]]
-fixture = "madagascar-adm4"
-settings = "sf0"
-zoom = 4
-invariant = "monotone"
-issue = 925
-reason = "the merge valve still thins z5 below z4 after #913; the fix for #925 removes the row"
-
-[[exemption]]
-fixture = "ftw-moldova-z10"
-settings = "sf0"
-zoom = 9
-invariant = "monotone"
-issue = 925
-reason = "the merge valve still thins z10 below z9 after #913; the fix for #925 removes the row"

@@ -1,7 +1,8 @@
 //! `--preset` / `preset=` (#822): another tool's defaults in place of
 //! tylertoo's. A preset only replaces the core defaults that explicit flags
 //! and keywords overlay, so anything the caller sets still wins. Its values
-//! live here and nowhere else; `docs/guides/tippecanoe.md` tabulates them.
+//! live here and nowhere else; `gen-reference-docs tippecanoe` renders them
+//! into `crates/cli/docs/tippecanoe-tables.md`.
 
 use crate::overview::convert::ConvertOptions;
 use crate::overview::export::{ExportOptions, SizeValve, ValveScope};
@@ -17,24 +18,62 @@ pub enum Preset {
     Tippecanoe,
 }
 
+/// The tippecanoe release used for preset defaults and flag mappings.
+pub const TIPPECANOE_VERSION: &str = "v2.82.0";
+
+/// Sources for the preset's changed serde keys and their CLI flags.
+///
+/// References are to `felt/tippecanoe` at
+/// `4f2621186acfec33b63ddf636f665623c0fef2dd`. The generator checks that
+/// these keys equal the defaults changed by [`Preset`].
+pub const TIPPECANOE_SOURCES: &[(&str, &str, &str)] = &[
+    ("drop_rate", "--drop-rate", "main.cpp:3191"),
+    (
+        "drop_tile_target",
+        "--drop-tile-target",
+        "main.cpp:3191 (the rate applies however few features a tile keeps)",
+    ),
+    (
+        "simplify_factor",
+        "--simplify-factor",
+        "main.cpp:83,3707; geometry.cpp:220 (tile units converted to ground sample distance)",
+    ),
+    (
+        "max_compressed_tile_size",
+        "--max-compressed-tile-size",
+        "main.cpp:85 (compressed bytes)",
+    ),
+    (
+        "tile_size_limit",
+        "--max-tile-size",
+        "tile.cpp:2871-2891 (only compressed bytes are capped)",
+    ),
+    (
+        "size_valve",
+        "--size-valve",
+        "tile.cpp:2867 (drop approximates detail reduction followed by failure)",
+    ),
+    (
+        "valve_scope",
+        "--valve-scope",
+        "tile.cpp:3421-3422,3506-3509 (one gap threshold per zoom with density dropping)",
+    ),
+    (
+        "max_zoom_simplify_factor",
+        "--max-zoom-simplify-factor",
+        "main.cpp:83,3707; geometry.cpp:220; tile.cpp:607 (also simplifies at maximum zoom)",
+    ),
+];
+
 impl Preset {
     /// The convert defaults under `preset`, starting from `base`.
-    ///
-    /// Line numbers cite tippecanoe v2.82.0 (`felt/tippecanoe` at
-    /// `4f26211`); manby's `Options::default` (`src/options.rs`) agrees.
     #[must_use]
     pub fn convert(preset: Option<Self>, mut base: ConvertOptions) -> ConvertOptions {
         if preset == Some(Self::Tippecanoe) {
-            // `-r` 2.5: `double droprate = 2.5;` (main.cpp:3191).
             base.density.drop_rate = 2.5;
-            // `-g` 0, "for no effect" (main.cpp:3192, README): every
-            // neighborhood loses the same share, which is gamma 1 here.
             base.density.gamma = 1.0;
-            // `-S` 1 (main.cpp:83) is one tile unit at detail 12
-            // (main.cpp:3707; geometry.cpp:220 `res = 1 << (32 - detail - z)`).
-            // A tile unit is GSD x gsd-base / 4096, a quarter GSD at the
-            // default `--gsd-base 1024`.
-            base.simplify.factor = 0.25;
+            base.density.tile_target = 0;
+            base.simplify.factor = Some(0.25);
         }
         base
     }
@@ -43,24 +82,12 @@ impl Preset {
     #[must_use]
     pub fn export(preset: Option<Self>, mut base: ExportOptions) -> ExportOptions {
         if preset == Some(Self::Tippecanoe) {
-            // `-b` 5 screen pixels, 1/256 of a tile (main.cpp:3193, README).
+            // Unchanged by the preset; screen pixels (main.cpp:3193).
             base.tile_buffer = 5;
-            // `-M` 500,000 compressed bytes (main.cpp:85 `max_tile_size`).
             base.compressed_tile_size_limit = Some(500_000);
-            // tippecanoe has no cap on the uncompressed tile.
             base.tile_size_limit = None;
-            // tippecanoe's own default lowers the tile's detail and then
-            // fails the tile, naming `--drop-densest-as-needed` (tile.cpp:2867);
-            // tylertoo has no failing valve, so drop is the nearest.
             base.size_valve = SizeValve::Drop;
-            // `--drop-densest-as-needed` raises one gap threshold for the
-            // whole zoom and rebuilds it (tile.cpp, `traverse_zooms`): one
-            // floor per zoom (#768).
             base.valve_scope = ValveScope::Zoom;
-            // `-S` 1 also simplifies lines and polygons at the max zoom
-            // (`-pS` / `--simplify-only-low-zooms` turns that off); 0.25 for
-            // the reason `convert` gives above. Polygons part at shared
-            // borders, as tippecanoe's do without `--detect-shared-borders`.
             base.max_zoom_simplify_factor = Some(0.25);
         }
         base
@@ -82,17 +109,18 @@ mod tests {
         keywords::tiles(map(value)).unwrap()
     }
 
-    /// The nine values the tippecanoe preset sets, in one tuple.
+    /// The ten values the tippecanoe preset sets, in one tuple.
     type PresetFields = (
         f64,
         f64,
-        f64,
+        Option<f64>,
         u32,
         Option<usize>,
         Option<usize>,
         SizeValve,
         Option<f64>,
         ValveScope,
+        usize,
     );
 
     fn preset_fields(o: &TilesOptions) -> PresetFields {
@@ -106,6 +134,7 @@ mod tests {
             o.export.size_valve,
             o.export.max_zoom_simplify_factor,
             o.export.valve_scope,
+            o.convert.density.tile_target,
         )
     }
 
@@ -117,19 +146,22 @@ mod tests {
             (
                 2.5,
                 1.0,
-                0.25,
+                Some(0.25),
                 5,
                 Some(500_000),
                 None,
                 SizeValve::Drop,
                 Some(0.25),
                 ValveScope::Zoom,
+                0,
             )
         );
-        let mut expected = tiles(json!({}));
+        // The preset's max zoom is fixed, as tippecanoe's is.
+        let mut expected = tiles(json!({"max_zoom": 14}));
         expected.convert.density.drop_rate = 2.5;
         expected.convert.density.gamma = 1.0;
-        expected.convert.simplify.factor = 0.25;
+        expected.convert.density.tile_target = 0;
+        expected.convert.simplify.factor = Some(0.25);
         expected.export.tile_buffer = 5;
         expected.export.compressed_tile_size_limit = Some(500_000);
         expected.export.tile_size_limit = None;
@@ -165,6 +197,7 @@ mod tests {
             ("size_valve", json!("merge")),
             ("max_zoom_simplify_factor", json!(0.5)),
             ("valve_scope", json!("smooth")),
+            ("drop_tile_target", json!(4000)),
         ] {
             let mut keywords = map(json!({"preset": "tippecanoe"}));
             keywords.insert(key.into(), value);
@@ -173,13 +206,14 @@ mod tests {
             match key {
                 "drop_rate" => expected.0 = 3.0,
                 "drop_gamma" => expected.1 = 2.0,
-                "simplify_factor" => expected.2 = 0.5,
+                "simplify_factor" => expected.2 = Some(0.5),
                 "tile_buffer" => expected.3 = 12,
                 "max_compressed_tile_size" => expected.4 = Some(1_000_000),
                 "tile_size_limit" => expected.5 = Some(4_000_000),
                 "size_valve" => expected.6 = SizeValve::Merge,
                 "max_zoom_simplify_factor" => expected.7 = Some(0.5),
-                _ => expected.8 = ValveScope::Smooth,
+                "valve_scope" => expected.8 = ValveScope::Smooth,
+                _ => expected.9 = 4000,
             }
             assert_eq!(got, expected, "{key}");
         }
@@ -256,7 +290,7 @@ mod tests {
 
     #[test]
     fn an_unknown_preset_names_the_known_ones() {
-        let err = keywords::tiles(map(json!({"preset": "planetiler"}))).unwrap_err();
+        let err = keywords::tiles(map(json!({"preset": "unknown"}))).unwrap_err();
         assert!(err.to_string().contains("tippecanoe"), "{err}");
     }
 }

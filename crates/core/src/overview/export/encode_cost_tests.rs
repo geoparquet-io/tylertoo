@@ -1,6 +1,6 @@
 use geo::Point;
 
-use super::*;
+use super::{plane::lonlat::placed, *};
 use crate::compression::gzip_counter;
 
 fn point_member(x: u32, seq: u64) -> Member {
@@ -8,11 +8,11 @@ fn point_member(x: u32, seq: u64) -> Member {
         key: tile_key(x, 0, 1),
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(-90.0 + x as f64 * 180.0, 40.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(-90.0 + x as f64 * 180.0, 40.0))),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     }
 }
 
@@ -26,7 +26,6 @@ fn encode(
         members,
         1,
         opts,
-        None,
         &ExportTimers::default(),
         &crate::diagnostics::Diagnostics::default(),
     )
@@ -124,7 +123,7 @@ fn dense_capped_tile_encode_peak_live_bytes_is_bounded() {
         .into_iter()
         .map(Arc::from)
         .collect();
-    let members: Vec<_> = (0..ROWS)
+    let mut members: Vec<_> = (0..ROWS)
         .map(|i| {
             let mut m = point_member(0, i as u64);
             m.props = SharedProps::new(vec![
@@ -160,13 +159,11 @@ fn dense_capped_tile_encode_peak_live_bytes_is_bounded() {
             size_valve: SizeValve::Drop,
             ..Default::default()
         };
-        let mvt = encode_tile(
+        let mvt = encode_tile_layers(
             &test_gzip_cache(),
-            &members,
-            &TileCoord::new(0, 0, 1).bounds(),
-            &opts,
-            &[],
-            &mut FillTally::default(),
+            &mut members,
+            &tile_box(TileCoord::new(0, 0, 1)),
+            &TileEncoding::single(&opts),
             &crate::diagnostics::Diagnostics::default(),
         );
         let measured = (
@@ -198,6 +195,7 @@ fn fit_payload() -> TileMvt {
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>()
             .into(),
+        outline_share: 0.0,
         features: 1,
         unencodable: 0,
         quantized: 0,
@@ -252,12 +250,13 @@ fn tile_fit_reuses_only_unchanged_bytes_and_rechecks_active_limits() {
 
     mvt.data[0] ^= 1;
     assert!(
-        mvt.gzip.is_none(),
+        mvt.data.gzip.is_none(),
         "an in-place edit invalidates gzip immediately"
     );
     let (_, mutation_calls) = gzip_counter::measure(|| tile_fit(&mut mvt, &opts).unwrap());
     assert_eq!(mutation_calls, 1, "changed bytes must be compressed");
-    let decoded = compression::decompress(mvt.gzip.as_ref().unwrap(), Compression::Gzip).unwrap();
+    let decoded =
+        compression::decompress(mvt.data.gzip.as_ref().unwrap(), Compression::Gzip).unwrap();
     assert_eq!(decoded.as_slice(), mvt.data.as_slice());
 
     let (_, missing_calls) = gzip_counter::measure(|| tile_fit(&mut fit_payload(), &opts).unwrap());
@@ -265,6 +264,29 @@ fn tile_fit_reuses_only_unchanged_bytes_and_rechecks_active_limits() {
         missing_calls, 1,
         "a missing cache uses the normal compression path"
     );
+}
+
+/// Outlines keep their bytes when features are collected, so the more of a
+/// tile is attributes, the more of its features may stay.
+#[test]
+fn the_features_a_tile_keeps_follow_its_attributes() {
+    let opts = ExportOptions {
+        tile_size_limit: Some(4096),
+        compressed_tile_size_limit: None,
+        ..Default::default()
+    };
+    let fit = |outline_share| {
+        let mut mvt = TileMvt {
+            outline_share,
+            ..fit_payload()
+        };
+        parts_fit(&mut mvt, &opts)
+    };
+    assert!((fit(0.0).0 - 0.48).abs() < 1e-9, "{:?}", fit(0.0));
+    assert!((fit(0.4).0 - 0.08 / 0.6).abs() < 1e-9, "{:?}", fit(0.4));
+    assert!(fit(0.5).0 < 0.0 && fit(1.0).0 < 0.0);
+    // What the outlines take, in limits.
+    assert!((fit(0.4).1 - 0.8).abs() < 1e-9 && fit(0.0).1 == 0.0);
 }
 
 /// #823: a tile whose MVT did not convert to MLT fails the export with a
@@ -280,7 +302,7 @@ fn an_mlt_conversion_failure_is_an_export_error() {
     let opts = ExportOptions::default();
     let err = tile_fit(&mut failed(), &opts).unwrap_err();
     assert!(matches!(err, ExportError::MltConversion { .. }), "{err}");
-    let Err(err) = encoded_tile(0, 0, failed(), FillTally::default()) else {
+    let Err(err) = encoded_tile(0, 0, failed()) else {
         panic!("a failed conversion was written");
     };
     assert_eq!(err.kind(), ErrorKind::Runtime);

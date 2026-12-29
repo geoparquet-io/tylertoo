@@ -544,6 +544,11 @@ fn hilbert_d2xy(z: u8, d: u64) -> (u32, u32) {
 /// whichever is smaller.
 pub const MAX_EXPANDED_TILE_ENTRIES: u64 = 1 << 26;
 
+/// Bytes [`StreamingPmtilesWriter`]'s final packed assembly copies per step
+/// when it consumes the spool back to front: the most the spool and the
+/// output hold twice at any moment, and the copy's buffer in memory.
+const SPOOL_COPY_CHUNK: u64 = 4 << 20;
+
 /// Hard ceiling on how many leaf directories one walk may visit (#417).
 ///
 /// [`MAX_EXPANDED_TILE_ENTRIES`] bounds the entries a walk accumulates, but
@@ -563,9 +568,9 @@ pub const MAX_EXPANDED_TILE_ENTRIES: u64 = 1 << 26;
 pub const MAX_LEAF_DIRECTORIES: usize = 16384;
 
 /// Number of tile ids addressable at or above `max_zoom`'s pyramid: the sum
-/// of `4^z` for `z` in `0..=max_zoom`, saturating at
-/// [`MAX_EXPANDED_TILE_ENTRIES`].
-fn tile_address_space(max_zoom: u8) -> u64 {
+/// of `4^z` for `z` in `0..=max_zoom` (saturating at `u64::MAX`), which is
+/// also the first tile id of zoom `max_zoom + 1`.
+pub(crate) fn tile_address_space(max_zoom: u8) -> u64 {
     (0..=max_zoom.min(MAX_TILE_ID_ZOOM))
         .try_fold(0u64, |acc, z| acc.checked_add(1u64 << (2 * u32::from(z))))
         .unwrap_or(u64::MAX)
@@ -585,6 +590,24 @@ fn tile_address_space(max_zoom: u8) -> u64 {
 /// `max_zoom` says.
 pub fn max_expanded_entries(header: &Header) -> u64 {
     tile_address_space(header.max_zoom).min(MAX_EXPANDED_TILE_ENTRIES)
+}
+
+/// How many tiles `header`'s archive can address at all: its zoom range's
+/// whole address space, with no [`MAX_EXPANDED_TILE_ENTRIES`] cap.
+///
+/// The budget for a walk that keeps runs as runs (one directory entry costs
+/// O(1) however many tiles it covers), such as [`ArchiveIndex::tile_id_range`]
+/// and [`ArchiveIndex::runs`]. Disjoint runs inside the archive's zoom range
+/// cannot sum past it, so a run total beyond it is a corrupt or hostile
+/// directory. A walk that expands runs per tile spends
+/// [`max_expanded_entries`] instead: a legitimate land/ocean archive at z14
+/// addresses hundreds of millions of tiles, past that cap but well inside
+/// this one.
+///
+/// [`ArchiveIndex::tile_id_range`]: crate::archive_index::ArchiveIndex::tile_id_range
+/// [`ArchiveIndex::runs`]: crate::archive_index::ArchiveIndex::runs
+pub fn max_addressable_tiles(header: &Header) -> u64 {
+    tile_address_space(header.max_zoom)
 }
 
 /// Convert a PMTiles `TileID` back to tile coordinates (z, x, y).
@@ -817,9 +840,7 @@ pub fn decode_directory(data: &[u8]) -> Option<Vec<DirEntry>> {
 /// walks, so a caller comparing the two notions of "clustered" is comparing
 /// like with like.
 ///
-/// Bounded by two independent budgets (#417), mirroring the walk
-/// [`crate::pyramid::BandArchive::open`] used to perform inline before this
-/// was extracted: total expanded entries
+/// Bounded by two independent budgets (#417): total expanded entries
 /// ([`max_expanded_entries`]) and leaf-directory count
 /// ([`MAX_LEAF_DIRECTORIES`]), since one huge leaf and a million tiny ones
 /// are different attacks. Multi-level leaf directories (a leaf pointing at
@@ -1424,9 +1445,8 @@ pub(crate) const VARIABLE_DEPTH_KEY: &str = "tylertoo:variable_depth";
 
 /// Assemble the archive's metadata JSON.
 ///
-/// The structural keys keep their historical layout and order; publication
-/// fields follow them, so an archive without publication metadata is
-/// byte-identical to one written before those fields existed.
+/// The structural keys keep their layout and order; publication fields follow
+/// them.
 fn metadata_json(
     vector_layers: &str,
     tilestats_json: &str,
@@ -1496,6 +1516,11 @@ struct StreamingDirEntry {
     tile_id: u64,
     offset: u64,
     length: u32,
+    /// Consecutive tile ids from `tile_id` sharing this body. Adds that
+    /// continue the previous entry's run with the same body extend it rather
+    /// than push, so a long run of identical (ocean) tiles costs one entry
+    /// here, not one per tile. Never 0.
+    run_length: u32,
 }
 
 /// Statistics about streaming write operations.
@@ -1505,6 +1530,9 @@ pub struct StreamingWriteStats {
     pub total_tiles: u64,
     /// Unique tiles written to disk
     pub unique_tiles: u64,
+    /// Directory entries held in memory: one per run of consecutive tiles
+    /// with the same body
+    pub directory_entries: u64,
     /// Bytes written to temp file
     pub bytes_written: u64,
     /// Bytes saved by deduplication
@@ -1522,13 +1550,12 @@ pub struct StreamingWriteStats {
 
 impl StreamingWriteStats {
     /// Calculate memory used by directory entries (approximate).
-    /// Each `StreamingDirEntry` is ~24 bytes (`tile_id`: 8, offset: 8, length: 4 + padding).
-    /// We estimate based on `total_tiles` since each tile gets a directory entry.
+    /// Each `StreamingDirEntry` is 24 bytes, and a run of tiles shares one.
     pub fn estimated_memory_bytes(&self) -> u64 {
-        // Each entry: tile_id (8) + offset (8) + length (4) = 20 bytes + padding ≈ 24 bytes
+        // Each entry: tile_id (8) + offset (8) + length (4) + run_length (4) = 24 bytes
         // Plus HashMap entry overhead for dedup cache: ~40 bytes per unique
         // Plus Vec overhead: ~8 bytes
-        self.total_tiles * 24 + self.unique_tiles * 40
+        self.directory_entries * 24 + self.unique_tiles * 40
     }
 }
 
@@ -1629,7 +1656,7 @@ pub struct StreamingPmtilesWriter {
     /// Debug-only ordering contract (#506): when set, every `add_tile*` call
     /// `debug_assert!`s its tile id is strictly greater than the previous
     /// one. A caller that has arranged to add tiles in ascending PMTiles
-    /// tile-id (Hilbert) order — the export path, after this PR — opts in so
+    /// tile-id (Hilbert) order, as the export path has, opts in so
     /// an ordering regression fails fast in a debug build instead of quietly
     /// shipping a `clustered: false` archive. Never checked in release (the
     /// `clustered` header byte is derived honestly regardless, via
@@ -1674,58 +1701,14 @@ pub struct StreamingPmtilesWriter {
     /// produce such a root in practice, and the fallback must still be
     /// covered.
     force_tail_root_overflow: bool,
-    /// The tail layout's background writeback ([`Writeback`]); `None` for
-    /// the spooled layout and while stopped.
-    writeback: Option<Writeback>,
-    /// The first background sync error, latched: every later assembly
-    /// reports it again rather than publishing tiles it may have lost.
-    writeback_failed: Option<(std::io::ErrorKind, String)>,
-    /// The writeback thread could not start; the run goes on without it.
-    writeback_unavailable: bool,
-}
-
-/// Spool bytes appended between two background syncs of a tail-layout
-/// archive.
-const WRITEBACK_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-
-/// A thread that `fdatasync`s the tail-layout spool while tiles still append,
-/// so the kernel writes the archive during export instead of all at once in
-/// `finalize`, whose sync then finds little dirty data. On `wideprops` the
-/// final sync was 1.25 s of 6.1 s. Durability is unchanged:
-/// `write_tail_archive` still syncs the tail and then the prefix, after this
-/// thread stopped. A sync on the appending thread instead
-/// (`sync_file_range`) blocked it in block-layer throttling, 0.2-1.2 s of
-/// serial time; this thread costs the appender one `try_send` per chunk.
-struct Writeback {
-    /// One pending wake-up at most: a full channel means a sync is due anyway.
-    wake: std::sync::mpsc::SyncSender<()>,
-    /// Returns the number of syncs, or the first sync error.
-    thread: std::thread::JoinHandle<std::io::Result<u64>>,
-    /// Spool bytes on disk at the last wake-up.
-    woken_at: u64,
-}
-
-impl Writeback {
-    fn start(file: File) -> std::io::Result<Self> {
-        let (wake, woken) = std::sync::mpsc::sync_channel::<()>(1);
-        let thread = std::thread::Builder::new()
-            .name("pmtiles-writeback".into())
-            .spawn(move || {
-                let mut syncs = 0;
-                while woken.recv().is_ok() {
-                    // Returned, not dropped: an fd that saw a writeback error
-                    // consumes it, so the final sync might not report it.
-                    file.sync_data()?;
-                    syncs += 1;
-                }
-                Ok(syncs)
-            })?;
-        Ok(Self {
-            wake,
-            thread,
-            woken_at: 0,
-        })
-    }
+    /// Set by [`Self::finalize`] for its one assembly: the packed layout may
+    /// then consume the spool as it copies (see
+    /// [`Self::copy_spool_consuming`]), since nothing reads it afterwards.
+    /// A checkpoint leaves it `false`, because adds continue after one.
+    consume_spool: bool,
+    /// [`SPOOL_COPY_CHUNK`], smaller in tests so a small archive crosses
+    /// several chunks.
+    spool_copy_chunk: u64,
 }
 
 /// Where a [`StreamingPmtilesWriter`]'s tile spool lives, and therefore what
@@ -1941,16 +1924,14 @@ impl StreamingPmtilesWriter {
         file.write_all(&vec![0u8; TAIL_LAYOUT_PREFIX_BYTES as usize])?;
         let temp_file = BufWriter::with_capacity(64 * 1024, file);
 
-        let mut writer = Self::from_spool(
+        Ok(Self::from_spool(
             temp_file,
             partial_path,
             compression,
             SpoolLayout::Tail {
                 output_path: output_path.to_path_buf(),
             },
-        );
-        writer.start_writeback();
-        Ok(writer)
+        ))
     }
 
     fn from_spool(
@@ -1993,77 +1974,9 @@ impl StreamingPmtilesWriter {
             tail_fell_back: false,
             tail_dirty: true,
             force_tail_root_overflow: false,
-            writeback: None,
-            writeback_failed: None,
-            writeback_unavailable: false,
+            consume_spool: false,
+            spool_copy_chunk: SPOOL_COPY_CHUNK,
         }
-    }
-
-    /// Start the [`Writeback`] thread on a second handle to the spool, on
-    /// Linux only: elsewhere `sync_data` is a drive-cache flush (macOS
-    /// `F_FULLFSYNC`, Windows `FlushFileBuffers`), too costly every 8 MiB
-    /// and never measured. Writeback only saves time, so a thread that
-    /// cannot start is logged once and the run goes on without it.
-    fn start_writeback(&mut self) {
-        if self.writeback_unavailable || !cfg!(target_os = "linux") {
-            return;
-        }
-        if let Err(e) = self.try_start_writeback() {
-            self.writeback_unavailable = true;
-            log::warn!(
-                "[pmtiles] background writeback unavailable ({e}); the final sync \
-                 will write the whole archive"
-            );
-        }
-    }
-
-    fn try_start_writeback(&mut self) -> std::io::Result<()> {
-        #[cfg(test)]
-        if tests::FAIL_WRITEBACK_START.with(std::cell::Cell::get) {
-            return Err(std::io::Error::other("injected writeback start failure"));
-        }
-        let Some(spool) = &self.temp_file else {
-            return Ok(());
-        };
-        let mut writeback = Writeback::start(spool.get_ref().try_clone()?)?;
-        writeback.woken_at = self.current_offset - spool.buffer().len() as u64;
-        self.writeback = Some(writeback);
-        Ok(())
-    }
-
-    /// Wake the [`Writeback`] thread once another [`WRITEBACK_CHUNK_BYTES`]
-    /// of tile data has left the spool's buffer for the file.
-    fn request_writeback(&mut self) {
-        let (Some(writeback), Some(spool)) = (&mut self.writeback, &self.temp_file) else {
-            return;
-        };
-        let on_disk = self.current_offset - spool.buffer().len() as u64;
-        if on_disk - writeback.woken_at >= WRITEBACK_CHUNK_BYTES {
-            writeback.woken_at = on_disk;
-            // Full: a sync is already due and will cover these bytes too.
-            let _ = writeback.wake.try_send(());
-        }
-    }
-
-    /// Stop the [`Writeback`] thread after the sync it may be running, and
-    /// return how many syncs it ran, or the first sync error of the run.
-    /// Every archive assembly calls this first, so neither a checkpoint nor
-    /// `finalize` declares bytes durable that a background sync failed on.
-    fn stop_writeback(&mut self) -> std::io::Result<u64> {
-        if let Some((kind, message)) = &self.writeback_failed {
-            return Err(std::io::Error::new(*kind, message.clone()));
-        }
-        let Some(Writeback { wake, thread, .. }) = self.writeback.take() else {
-            return Ok(0);
-        };
-        drop(wake);
-        let syncs = thread
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("writeback thread panicked")));
-        if let Err(e) = &syncs {
-            self.writeback_failed = Some((e.kind(), e.to_string()));
-        }
-        syncs
     }
 
     /// Where a mid-run salvage archive can be found, for a writer created with
@@ -2109,7 +2022,11 @@ impl StreamingPmtilesWriter {
     /// O(unique-offsets) clustered predicate entirely.
     #[inline]
     fn note_add(&mut self, id: u64) {
-        let Some(last_id) = self.entries.last().map(|e| e.tile_id) else {
+        let Some(last_id) = self
+            .entries
+            .last()
+            .map(|e| e.tile_id + u64::from(e.run_length) - 1)
+        else {
             return;
         };
         if id > last_id {
@@ -2292,6 +2209,12 @@ impl StreamingPmtilesWriter {
         &self.stats
     }
 
+    /// Whether [`Self::salvage_path`] is a readable archive now, which the next
+    /// new tile ends.
+    pub(crate) fn salvageable(&self) -> bool {
+        self.tail_checkpoints > 0 && !self.tail_dirty
+    }
+
     /// Make `<output>.partial` **detectably** invalid before the first tile
     /// byte that will overwrite a checkpoint's tail (#528 review, F1).
     ///
@@ -2312,9 +2235,7 @@ impl StreamingPmtilesWriter {
     /// prevent. It goes through its own handle, so it reaches the file while
     /// the tile bytes are still in the spool's `BufWriter`. It is not
     /// `fsync`ed: this guards process death (OOM kill, SIGINT, panic), where
-    /// the page cache survives and write order is all that matters, and
-    /// syncing would flush every dirty tile page in a multi-gigabyte file on
-    /// what is meant to be a cheap path.
+    /// the page cache survives and write order is all that matters.
     ///
     /// `tail_dirty` keeps this to one `open`+`write` per checkpoint interval
     /// — once per zoom level in practice — rather than one per tile.
@@ -2422,16 +2343,53 @@ impl StreamingPmtilesWriter {
         raw_len: usize,
         feature_count: usize,
     ) -> std::io::Result<()> {
+        self.add_run_precompressed(tile, 1, hash, compressed, raw_len, feature_count)
+    }
+
+    /// [`Self::add_tile_precompressed`] for `run` consecutive tile ids
+    /// starting at `tile`, all carrying the same body: the result is
+    /// identical, byte for byte, to `run` single adds, but costs one body
+    /// lookup and one directory entry instead of `run` of each. This is how
+    /// `merge` copies an input's run-length-encoded ocean fill without
+    /// expanding it per tile.
+    ///
+    /// `raw_len` and `feature_count` are per tile, as for a single add.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_tile_precompressed`], and an `InvalidInput` error if
+    /// `run` is 0 or the run would leave `tile`'s zoom level.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic: the spool file is used only after the finalized check
+    /// has confirmed it is present.
+    pub fn add_run_precompressed(
+        &mut self,
+        tile: crate::tile::TileCoord,
+        run: u32,
+        hash: u64,
+        compressed: &[u8],
+        raw_len: usize,
+        feature_count: usize,
+    ) -> std::io::Result<()> {
         let crate::tile::TileCoord { z, x, y } = tile;
         let id = checked_tile_id(z, x, y)?;
+        if run == 0 || id + u64::from(run) > tile_address_space(z) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("a run of {run} tiles from z{z} tile id {id} must be non-empty and stay within z{z}"),
+            ));
+        }
         self.note_add(id);
 
         if self.temp_file.is_none() {
             return Err(std::io::Error::other("Writer already finalized"));
         }
 
-        self.stats.total_tiles += 1;
-        self.total_features += feature_count as u64;
+        let n = u64::from(run);
+        self.stats.total_tiles += n;
+        self.total_features += feature_count as u64 * n;
 
         // Track zoom range
         self.min_zoom = self.min_zoom.min(z);
@@ -2441,12 +2399,8 @@ impl StreamingPmtilesWriter {
         // hit writes nothing, so it leaves any checkpointed archive intact;
         // only an append can clobber the tail, and only that path invalidates.
         if let Some((offset, length)) = self.find_stored(hash, compressed)? {
-            self.entries.push(StreamingDirEntry {
-                tile_id: id,
-                offset,
-                length,
-            });
-            self.stats.bytes_saved_dedup += raw_len as u64;
+            self.push_entry(id, offset, length, run);
+            self.stats.bytes_saved_dedup += raw_len as u64 * n;
             return Ok(());
         }
 
@@ -2470,18 +2424,41 @@ impl StreamingPmtilesWriter {
                 }
             }
         }
-        self.entries.push(StreamingDirEntry {
-            tile_id: id,
-            offset,
-            length: compressed_len,
-        });
+        self.push_entry(id, offset, compressed_len, run);
 
         self.current_offset += compressed_len as u64;
         self.stats.unique_tiles += 1;
         self.stats.bytes_written += compressed_len as u64;
-        self.request_writeback();
+        // The rest of the run is what single adds would have deduplicated.
+        self.stats.bytes_saved_dedup += raw_len as u64 * (n - 1);
 
         Ok(())
+    }
+
+    /// Record `run` tiles from `tile_id` at `(offset, length)`, extending the
+    /// last entry when this continues its run with the same body. Extending
+    /// here and re-coalescing in [`Self::build_directory_entries`] produce
+    /// the same directory as one entry per tile: tile ids are unique, so the
+    /// sorted per-tile list is exactly the sorted runs expanded.
+    fn push_entry(&mut self, tile_id: u64, offset: u64, length: u32, run: u32) {
+        if let Some(last) = self.entries.last_mut() {
+            if last.offset == offset
+                && last.length == length
+                && last.tile_id + u64::from(last.run_length) == tile_id
+            {
+                if let Some(extended) = last.run_length.checked_add(run) {
+                    last.run_length = extended;
+                    return;
+                }
+            }
+        }
+        self.entries.push(StreamingDirEntry {
+            tile_id,
+            offset,
+            length,
+            run_length: run,
+        });
+        self.stats.directory_entries += 1;
     }
 
     /// The stored body under `hash` whose bytes equal `compressed`, if any.
@@ -2586,7 +2563,9 @@ impl StreamingPmtilesWriter {
     pub fn finalize(mut self, output_path: &Path) -> Result<StreamingWriteStats> {
         // Assemble the complete archive (byte-identical to the last checkpoint,
         // if any). This flushes the temp buffer in place but leaves the handle
-        // open so we can close it deterministically below.
+        // open so we can close it deterministically below. Nothing is added
+        // after this assembly, so a packed assembly may consume the spool.
+        self.consume_spool = true;
         let mode = self.write_archive(output_path)?;
 
         // Close the spool handles before touching the file by path.
@@ -2655,11 +2634,7 @@ impl StreamingPmtilesWriter {
         let variable_depth = self.variable_depth.take();
         let written = self.write_archive(output_path);
         self.variable_depth = variable_depth;
-        // Assembly stopped the writeback thread; tiles keep coming.
-        if written? == ArchiveWriteMode::Tail {
-            self.start_writeback();
-        }
-        Ok(())
+        written.map(drop)
     }
 
     /// Shared archive assembler backing both [`checkpoint`](Self::checkpoint)
@@ -2669,8 +2644,6 @@ impl StreamingPmtilesWriter {
     /// writer uses. Returns the layout actually used, which is what tells
     /// `finalize` whether publishing is a rename or already done.
     fn write_archive(&mut self, output_path: &Path) -> Result<ArchiveWriteMode> {
-        self.stop_writeback()
-            .map_err(|e| WriteError::io("background writeback", e))?;
         let sections = self.build_sections(output_path)?;
 
         // The tail layout is legal only while header + root fit the reserved
@@ -2737,7 +2710,7 @@ impl StreamingPmtilesWriter {
         // Whether the directory this run is about to write is *actually*
         // clustered — sorting by tile_id (above) does not imply it. Callers
         // add tiles in whatever order they discover them (ascending tile id
-        // for export, since #506; tile-id order for a pyramid merge), and the
+        // for export, tile-id order for a pyramid merge), and the
         // offsets in `self.entries` reflect add order, not tile-id order.
         // Deriving the header flag from those offsets, after the sort, means
         // the flag can never claim more than the bytes on disk actually
@@ -2755,8 +2728,7 @@ impl StreamingPmtilesWriter {
         // directory walks the appends in the order they happened. The
         // predicate stays as the honest fallback for out-of-order callers
         // (and as what `verify_clustered` re-derives from disk), but it
-        // allocates a hash map proportional to the unique-offset count --
-        // measured ~2.4 GB steady at planet scale, at peak RSS -- so it must
+        // allocates a hash map proportional to the unique-offset count, so it must
         // not run when the answer is already known.
         let clustered = self.adds_ascending || self.entries_are_clustered();
 
@@ -2843,7 +2815,7 @@ impl StreamingPmtilesWriter {
             // `go-pmtiles verify` rejects a wider header (#529, #522); a
             // declared range (#380) lives only in `vector_layers`. Renderers
             // building TileJSON from the header see the narrower range --
-            // the empty zooms render identically. See context/ARCHITECTURE.md.
+            // the empty zooms render identically.
             min_zoom: self.actual_min_zoom(),
             max_zoom: self.actual_max_zoom(),
             min_lon: self.bounds.lng_min,
@@ -2871,11 +2843,12 @@ impl StreamingPmtilesWriter {
     /// [..]     leaf directories        }  overwritten by the next tiles
     /// ```
     ///
-    /// Order matters for crash-consistency: the tail is written and flushed
-    /// *before* the prefix that points at it, and the prefix lives entirely
+    /// Order matters for a killed process: the tail is written *before* the
+    /// prefix that points at it, and the prefix lives entirely
     /// below offset 16384, so a torn prefix write cannot touch a tile byte.
     /// The next checkpoint rebuilds both from the tile data, which is the only
-    /// section this function never writes.
+    /// section this function never writes. Nothing here waits for the disk
+    /// (#922), so a power cut can lose the file.
     fn write_tail_archive(&mut self, sections: &ArchiveSections) -> Result<()> {
         let data_end = TAIL_LAYOUT_PREFIX_BYTES + self.current_offset;
         let metadata_offset = data_end;
@@ -2906,8 +2879,6 @@ impl StreamingPmtilesWriter {
             .map_err(|e| WriteError::io("write metadata", e))?;
         file.write_all(&sections.leaves_bytes)
             .map_err(|e| WriteError::io("write leaf directories", e))?;
-        file.sync_data()
-            .map_err(|e| WriteError::io("sync tail", e))?;
 
         // Publish by overwriting the prefix last, in one write: until the
         // header lands, the archive still describes the previous checkpoint.
@@ -2919,8 +2890,6 @@ impl StreamingPmtilesWriter {
             .map_err(|e| WriteError::io("seek to prefix", e))?;
         file.write_all(&prefix)
             .map_err(|e| WriteError::io("write prefix", e))?;
-        file.sync_all()
-            .map_err(|e| WriteError::io("sync archive", e))?;
 
         // The prefix on disk now describes this file exactly, so the file is
         // a valid archive again until the next append lands on the tail.
@@ -2991,9 +2960,19 @@ impl StreamingPmtilesWriter {
 
         // Copy tile data from the spool. Under the tail layout the tile bytes
         // start after the reserved prefix rather than at byte 0.
+        let data_start = self.spool_data_start();
+        // NTFS allocates a file up to its last byte unless marked sparse, so
+        // on Windows a back-to-front copy would save no disk.
+        if self.consume_spool && !cfg!(windows) {
+            let output_file = writer
+                .into_inner()
+                .map_err(|e| WriteError::io("flush output", e.into_error()))?;
+            self.copy_spool_consuming(&output_file, data_start, tile_data_offset)?;
+            drop(output_file);
+            return self.publish_packed(&partial_path, output_path, tile_data_offset);
+        }
         let mut temp_reader =
             File::open(&self.temp_path).map_err(|e| WriteError::io("reopen temp file", e))?;
-        let data_start = self.spool_data_start();
         if data_start > 0 {
             temp_reader
                 .seek(SeekFrom::Start(data_start))
@@ -3005,13 +2984,21 @@ impl StreamingPmtilesWriter {
         writer
             .flush()
             .map_err(|e| WriteError::io("flush output", e))?;
-        // Close the output handle before renaming so the bytes are fully on disk.
         drop(writer);
+        self.publish_packed(&partial_path, output_path, tile_data_offset)
+    }
 
+    /// Atomically rename an assembled packed archive over `output_path`.
+    fn publish_packed(
+        &mut self,
+        partial_path: &Path,
+        output_path: &Path,
+        tile_data_offset: u64,
+    ) -> Result<()> {
         // Atomically publish the assembled archive.
         #[cfg(test)]
         crate::atomic_output::observe_rename_target(output_path);
-        std::fs::rename(&partial_path, output_path).map_err(|e| {
+        std::fs::rename(partial_path, output_path).map_err(|e| {
             WriteError::io(
                 format!(
                     "publish archive {} over {}",
@@ -3024,6 +3011,55 @@ impl StreamingPmtilesWriter {
 
         self.stats.checkpoint_bytes_written += tile_data_offset + self.current_offset;
 
+        Ok(())
+    }
+
+    /// Copy the spool's tile data into `output` at `tile_data_offset`,
+    /// last chunk first, truncating the spool behind each chunk.
+    ///
+    /// A front-to-back copy holds the spool and the finished output on disk
+    /// at once, so a packed assembly (merge, the pyramid build) peaked at
+    /// inputs + spool + output, three times the archive. Copied back to
+    /// front, the output is written sparsely from its end (unwritten bytes
+    /// are holes on APFS, ext4 and XFS) and the spool shrinks as the
+    /// output grows, so the two together never hold more than the tile data
+    /// plus one [`SPOOL_COPY_CHUNK`]. The bytes written are the same, at the
+    /// same offsets, as the forward copy's. On a filesystem without sparse
+    /// files the result is still correct; only the saving is lost.
+    ///
+    /// Destroys the spool, so only [`Self::finalize`]'s assembly uses it: an
+    /// error here leaves no archive to salvage, as a failed forward copy
+    /// left none either.
+    fn copy_spool_consuming(
+        &mut self,
+        output: &File,
+        data_start: u64,
+        tile_data_offset: u64,
+    ) -> Result<()> {
+        let mut spool = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.temp_path)
+            .map_err(|e| WriteError::io("reopen temp file", e))?;
+        let mut out = output;
+        let chunk_len = self.spool_copy_chunk.min(self.current_offset).max(1);
+        let mut buf = vec![0u8; usize::try_from(chunk_len).unwrap_or(usize::MAX)];
+        let mut end = self.current_offset;
+        while end > 0 {
+            let start = end.saturating_sub(chunk_len);
+            let piece = &mut buf[..usize::try_from(end - start).expect("at most one chunk")];
+            spool
+                .seek(SeekFrom::Start(data_start + start))
+                .and_then(|_| spool.read_exact(piece))
+                .map_err(|e| WriteError::io("read temp file", e))?;
+            out.seek(SeekFrom::Start(tile_data_offset + start))
+                .and_then(|_| out.write_all(piece))
+                .map_err(|e| WriteError::io("copy tile data", e))?;
+            spool
+                .set_len(data_start + start)
+                .map_err(|e| WriteError::io("truncate temp file", e))?;
+            end = start;
+        }
         Ok(())
     }
 
@@ -3059,8 +3095,10 @@ impl StreamingPmtilesWriter {
                 if last_entry.offset == entry.offset
                     && entry.tile_id == last_entry.tile_id + last_entry.run_length as u64
                 {
-                    last_entry.run_length += 1;
-                    continue;
+                    if let Some(extended) = last_entry.run_length.checked_add(entry.run_length) {
+                        last_entry.run_length = extended;
+                        continue;
+                    }
                 }
             }
 
@@ -3068,7 +3106,7 @@ impl StreamingPmtilesWriter {
                 tile_id: entry.tile_id,
                 offset: entry.offset,
                 length: entry.length,
-                run_length: 1,
+                run_length: entry.run_length,
             });
         }
 
@@ -3121,8 +3159,6 @@ impl StreamingPmtilesWriter {
 
 impl Drop for StreamingPmtilesWriter {
     fn drop(&mut self) {
-        // Not left syncing a file this drop may remove.
-        let _ = self.stop_writeback();
         if self.finalized {
             return;
         }
@@ -3390,113 +3426,34 @@ mod tests {
         assert!(!with_ckpt.with_extension("pmtiles.partial").exists());
     }
 
-    /// The tail layout hands appended tile bytes to background writeback as
-    /// they reach the file, so `finalize`'s `fdatasync` no longer waits on
-    /// the whole archive's dirty pages (0.47 s of a 4 s `lines` run). Pinned
-    /// by the count of background syncs: one per [`WRITEBACK_CHUNK_BYTES`]
-    /// flushed, coalesced while one is running, so at least one here.
+    /// #922: no sync follows the writes, so the writes themselves must report
+    /// a full disk, and a run that met one must publish nothing.
     #[cfg(target_os = "linux")]
     #[test]
-    fn tail_layout_writes_back_while_tiles_append() {
+    fn a_full_disk_fails_the_run_and_publishes_nothing() {
+        let full = || File::options().write(true).open("/dev/full").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("wb.pmtiles");
-        let mut w = StreamingPmtilesWriter::with_tail_layout(&out, Compression::None).unwrap();
-        let tile = 64 * 1024;
-        let tiles = 3 * WRITEBACK_CHUNK_BYTES / tile;
-        for i in 0..tiles as u32 {
-            // Distinct bodies, so every tile is appended, none deduplicated.
-            let mut body = vec![0u8; tile as usize];
-            body[..4].copy_from_slice(&i.to_le_bytes());
-            w.add_tile(14, i, 0, &body).unwrap();
+        let out = dir.path().join("full.pmtiles");
+        for tail in [true, false] {
+            for checkpoint in [true, false] {
+                let mut w = if tail {
+                    StreamingPmtilesWriter::with_tail_layout(&out, Compression::Gzip)
+                } else {
+                    StreamingPmtilesWriter::new(Compression::Gzip)
+                }
+                .unwrap();
+                w.temp_file = Some(BufWriter::new(full()));
+                // Small enough to wait in the buffer until assembly flushes it.
+                w.add_tile(0, 0, 0, &tail_payload(0)).unwrap();
+                if checkpoint {
+                    assert!(w.checkpoint(&out).is_err());
+                    assert!(!w.salvageable());
+                }
+                let err = w.finalize(&out).expect_err("a full disk went unnoticed");
+                assert!(err.to_string().contains("flush temp file"), "{err}");
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+            }
         }
-        assert!(w.stop_writeback().unwrap() >= 1, "no background sync ran");
-        w.finalize(&out).unwrap();
-        assert!(fs::metadata(&out).unwrap().len() > 3 * WRITEBACK_CHUNK_BYTES);
-    }
-
-    thread_local! {
-        /// Makes this thread's next writeback starts fail, as a failed
-        /// thread spawn or descriptor dup would.
-        pub(super) static FAIL_WRITEBACK_START: std::cell::Cell<bool> =
-            const { std::cell::Cell::new(false) };
-    }
-
-    /// Export checkpoints every minute and each one stops the writeback
-    /// thread, so a checkpoint must restart it, or writeback would end
-    /// after the first minute of a long run.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn writeback_restarts_after_a_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("restart.pmtiles");
-        let mut w = StreamingPmtilesWriter::with_tail_layout(&out, Compression::None).unwrap();
-        w.add_tile(0, 0, 0, &tail_payload(0)).unwrap();
-        w.checkpoint(&out).unwrap();
-        let tile = 64 * 1024;
-        for i in 0..(3 * WRITEBACK_CHUNK_BYTES / tile) as u32 {
-            let mut body = vec![0u8; tile as usize];
-            body[..4].copy_from_slice(&i.to_le_bytes());
-            w.add_tile(14, i, 0, &body).unwrap();
-        }
-        assert!(
-            w.stop_writeback().unwrap() >= 1,
-            "no sync after the checkpoint"
-        );
-        w.finalize(&out).unwrap();
-    }
-
-    /// Writeback only saves time, so a writer whose thread cannot start
-    /// (spawn or descriptor dup failing) carries on without it, at creation
-    /// and at a checkpoint's restart alike.
-    #[test]
-    fn writeback_that_cannot_start_does_not_fail_the_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("nothread.pmtiles");
-        FAIL_WRITEBACK_START.with(|f| f.set(true));
-        let made = StreamingPmtilesWriter::with_tail_layout(&out, Compression::Gzip);
-        let mut w = made.expect("a writer without writeback");
-        assert!(w.writeback.is_none());
-        w.add_tile(0, 0, 0, &tail_payload(0)).unwrap();
-        w.checkpoint(&out).expect("a checkpoint without writeback");
-        w.add_tile(1, 0, 0, &tail_payload(1)).unwrap();
-        FAIL_WRITEBACK_START.with(|f| f.set(false));
-        w.finalize(&out).unwrap();
-        assert_eq!(&fs::read(&out).unwrap()[..7], b"PMTiles");
-    }
-
-    /// A background sync that failed must fail the next checkpoint, not
-    /// wait for `finalize`: the checkpoint's own sync runs on another
-    /// descriptor, which may not see a writeback error the worker's already
-    /// consumed, and would mark tile bytes salvageable that never reached
-    /// the disk. The error stays latched, so `finalize` fails too.
-    #[test]
-    fn a_failed_background_sync_fails_the_next_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("eio.pmtiles");
-        let mut w = StreamingPmtilesWriter::with_tail_layout(&out, Compression::Gzip).unwrap();
-        w.add_tile(0, 0, 0, &tail_payload(0)).unwrap();
-        // Swap in a worker whose sync fails, as an EIO on writeback would.
-        w.stop_writeback().unwrap();
-        let (wake, woken) = std::sync::mpsc::sync_channel::<()>(1);
-        let thread = std::thread::spawn(move || {
-            let _ = woken.recv();
-            Err(std::io::Error::other("injected writeback failure"))
-        });
-        w.writeback = Some(Writeback {
-            wake,
-            thread,
-            woken_at: 0,
-        });
-
-        let err = w
-            .checkpoint(&out)
-            .expect_err("checkpoint hid the failed sync");
-        assert!(
-            err.to_string().contains("injected writeback failure"),
-            "{err}"
-        );
-        assert_eq!(w.tail_checkpoints, 0, "no salvageable checkpoint claimed");
-        assert!(w.finalize(&out).is_err(), "the error must stay latched");
     }
 
     /// The mid-run salvage artifact is `<output>.partial`, and it must be a
@@ -3867,9 +3824,7 @@ mod tests {
         assert!(!out.with_extension("pmtiles.partial").exists());
     }
 
-    /// The point of #459, measured: a checkpoint must cost O(directory), not
-    /// O(tile spool). Under the old layout each checkpoint re-copied the whole
-    /// spool, so N checkpoints over a G-byte spool wrote ~N*G bytes.
+    /// A checkpoint must cost O(directory), not O(tile spool) (#459).
     #[test]
     fn tail_checkpoint_io_is_directory_sized_not_spool_sized() {
         let dir = tempfile::tempdir().unwrap();
@@ -3926,11 +3881,6 @@ mod tests {
             "tail checkpoints must be directory-sized, not spool-sized \
              (wrote {tail_ckpt_bytes} over a {spool_bytes}-byte spool)"
         );
-        // Measured on this fixture: a 4,083,340-byte spool costs 18,399,629
-        // bytes of packed checkpoint I/O and 132,263 bytes of tail checkpoint
-        // I/O — 139x less, and the gap widens with every additional gigabyte
-        // of tiles, because only one of the two scales with them.
-        //
         // Same archive content either way.
         assert_eq!(
             read_archive_tiles(&fs::read(&tail_out).unwrap()),
@@ -4048,9 +3998,8 @@ mod tests {
     }
 
     /// #371: the cumulative base is the closed form `(4^z - 1) / 3`
-    /// ([`crate::tile::hilbert_zoom_base`]) instead of `sum(4^i for i in 0..z)`
-    /// with `4u64.pow`, which overflowed u64 at z32. The two must agree
-    /// everywhere the old one was defined.
+    /// ([`crate::tile::hilbert_zoom_base`]). It must agree with `sum(4^i for i
+    /// in 0..z)` wherever that fits in a u64.
     #[test]
     fn tile_id_base_closed_form_matches_the_summation() {
         for z in 0..=MAX_TILE_ID_ZOOM {
@@ -4384,9 +4333,8 @@ mod tests {
     #[test]
     fn decode_varint_rejects_a_non_canonical_tenth_byte() {
         // The tenth byte of a u64 varint carries exactly one payload bit.
-        // Anything above 1 there used to be shifted out of the register,
-        // handing the caller a small, plausible value of the attacker's
-        // choosing instead of the bytes that were actually written.
+        // Anything above 1 there must be refused, not shifted out of the register
+        // into a small, plausible value of the attacker's choosing.
         let mut data = vec![0xFFu8; 9];
         data.push(0x02);
         assert!(
@@ -5582,8 +5530,7 @@ mod tests {
             "Small archive should not have leaf directories"
         );
         // ...but its OFFSET must still point at the (empty) leaf section rather
-        // than being zeroed. This test previously asserted 0, which is what
-        // made every small archive this writer produced fail go-pmtiles:
+        // than being zeroed, which go-pmtiles rejects:
         //
         //     Failed to verify archive, Leaf directories offset=0 must not be 0
         //
@@ -5768,6 +5715,42 @@ mod tests {
         let _ = fs::remove_file(&final_path);
     }
 
+    /// `finalize`'s packed assembly consumes the spool back to front, in
+    /// chunks, writing the output sparsely from its end. The archive must be
+    /// byte-identical to the forward copy a checkpoint makes of the same
+    /// state, and the copy must leave the spool empty. A 7-byte chunk makes
+    /// a small archive cross many chunk boundaries, including a partial
+    /// first chunk.
+    #[test]
+    fn finalize_consuming_the_spool_matches_the_forward_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        w.set_layer_name("test");
+        w.set_bounds(&TileBounds::new(-180.0, -85.0, 180.0, 85.0));
+        w.spool_copy_chunk = 7;
+        for (i, x) in (0..16u32).enumerate() {
+            let body: Vec<u8> = (0..(5 + i % 4) as u8).map(|b| b ^ i as u8).collect();
+            w.add_tile(4, x, 3, &body).unwrap();
+        }
+        // A dedup hit, so the directory carries a back-reference too.
+        w.add_tile(4, 0, 4, &[0, 1, 2, 3, 4]).unwrap();
+        assert!(w.current_offset > 3 * 7 && !w.current_offset.is_multiple_of(7));
+
+        let forward = dir.path().join("forward.pmtiles");
+        w.checkpoint(&forward).unwrap();
+        // Before finalize, which removes the spool: the copy itself frees it.
+        let spool = fs::read(&w.temp_path).unwrap();
+        let copy = File::create(dir.path().join("copy")).unwrap();
+        w.copy_spool_consuming(&copy, 0, 3).unwrap();
+        assert_eq!(fs::metadata(&w.temp_path).unwrap().len(), 0);
+        assert_eq!(fs::read(dir.path().join("copy")).unwrap()[3..], spool);
+        fs::write(&w.temp_path, &spool).unwrap();
+        let consumed = dir.path().join("consumed.pmtiles");
+        w.finalize(&consumed).unwrap();
+
+        assert_eq!(fs::read(&forward).unwrap(), fs::read(&consumed).unwrap());
+    }
+
     #[test]
     fn checkpoint_then_finalize_byte_identical_to_no_checkpoint() {
         // Issue #229: intermediate checkpoints must NOT change the final bytes.
@@ -5825,13 +5808,11 @@ mod tests {
     // Clustered header flag honesty
     // -------------------------------------------------------------------------
 
-    /// An export adds tiles zoom-by-zoom in row-major `(x, y)` order, not
-    /// tile-id (Hilbert) order — but the writer used to stamp every archive
-    /// `clustered: true` regardless. Once `self.entries` is sorted by
-    /// `tile_id` for the directory, a row-major add order leaves offsets
-    /// scattered rather than monotonic, so a header claiming `clustered`
-    /// here would be a lie go-pmtiles' `verify` catches ("out-of-order entry
-    /// in clustered archive").
+    /// An export that adds tiles zoom-by-zoom in row-major `(x, y)` order, not
+    /// tile-id (Hilbert) order, leaves offsets scattered rather than monotonic
+    /// once `self.entries` is sorted by `tile_id` for the directory. A header
+    /// claiming `clustered` here would be a lie go-pmtiles' `verify` catches
+    /// ("out-of-order entry in clustered archive").
     #[test]
     fn clustered_false_when_tiles_added_row_major() {
         let mut writer = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
@@ -5943,13 +5924,83 @@ mod tests {
         assert_eq!(header.clustered, verify_clustered(tmp.path()).unwrap());
     }
 
+    #[test]
+    fn add_run_precompressed_matches_single_adds_byte_for_byte() {
+        use crate::tile::TileCoord;
+        let write = |path: &Path, runs: bool| {
+            let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+            w.set_layer_name("t");
+            // (first z3 x, y, run, body): a fresh body, a run of it, a run
+            // that dedups against an earlier body, and a lone tile between.
+            let plan: [(u32, u32, u32, &[u8]); 4] = [
+                (0, 0, 1, b"aa"),
+                (1, 0, 6, b"bb"),
+                (3, 1, 3, b"aa"),
+                (3, 2, 4, b"cc"),
+            ];
+            for (x, y, run, body) in plan {
+                let first = tile_id(3, x, y);
+                let hash = crate::dedup::TileHasher::hash(body);
+                if runs {
+                    let (z, x, y) = tile_id_to_zxy(first).unwrap();
+                    w.add_run_precompressed(TileCoord { z, x, y }, run, hash, body, 10, 2)
+                        .unwrap();
+                } else {
+                    for id in first..first + u64::from(run) {
+                        let (z, x, y) = tile_id_to_zxy(id).unwrap();
+                        w.add_tile_precompressed(TileCoord { z, x, y }, hash, body, 10, 2)
+                            .unwrap();
+                    }
+                }
+            }
+            let stats = w.finalize(path).unwrap();
+            (
+                stats.total_tiles,
+                stats.unique_tiles,
+                stats.bytes_saved_dedup,
+                stats.bytes_written,
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (one, many) = (
+            dir.path().join("one.pmtiles"),
+            dir.path().join("many.pmtiles"),
+        );
+        assert_eq!(write(&one, true), write(&many, false));
+        assert_eq!(std::fs::read(&one).unwrap(), std::fs::read(&many).unwrap());
+    }
+
+    #[test]
+    fn add_run_precompressed_refuses_a_run_leaving_its_zoom() {
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        let tile = crate::tile::TileCoord { z: 1, x: 1, y: 0 };
+        assert!(w.add_run_precompressed(tile, 0, 0, b"x", 1, 0).is_err());
+        // z1 holds ids 1..=4; tile id 4 is its last, so a run of 2 leaves it.
+        let (z, x, y) = tile_id_to_zxy(4).unwrap();
+        let last = crate::tile::TileCoord { z, x, y };
+        assert!(w.add_run_precompressed(last, 2, 0, b"x", 1, 0).is_err());
+        assert!(w.add_run_precompressed(last, 1, 0, b"x", 1, 0).is_ok());
+    }
+
+    /// A run holds one entry in memory however many tiles it covers.
+    #[test]
+    fn a_run_is_one_directory_entry_in_the_memory_estimate() {
+        use crate::tile::TileCoord;
+        let mut w = StreamingPmtilesWriter::new(Compression::None).unwrap();
+        let first = TileCoord { z: 14, x: 0, y: 0 };
+        w.add_run_precompressed(first, 1 << 27, 0, b"x", 1, 0)
+            .unwrap();
+        let stats = w.stats();
+        assert_eq!((stats.total_tiles, stats.directory_entries), (1 << 27, 1));
+        assert_eq!(stats.estimated_memory_bytes(), 24 + 40);
+    }
+
     /// #516: go-pmtiles' `verify` accepts a back-reference only to an
     /// *exact* previously-seen entry offset, not to any offset that merely
     /// falls within bytes already accounted for. An entry pointing into the
     /// middle of an earlier tile — offset 5 landing inside a first tile that
-    /// spans bytes [0, 10) — used to pass `offsets_are_clustered` (it
-    /// satisfied `offset + length <= end`) but must fail here, since no
-    /// reader ever wrote an entry whose offset was exactly 5.
+    /// spans bytes [0, 10) satisfies `offset + length <= end` but must fail
+    /// here, since no writer adds an entry whose offset is exactly 5.
     #[test]
     fn offsets_are_clustered_rejects_backreference_into_tile_middle() {
         assert!(!offsets_are_clustered([(0, 10), (5, 3)]));

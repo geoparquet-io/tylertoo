@@ -11,7 +11,7 @@ Usage: tylertoo [OPTIONS] <COMMAND>
 
 Commands:
   tiles           Generate PMTiles vector tiles from GeoParquet (the default command)
-  overview        Build a multi-resolution overview GeoParquet file
+  overview        Build an overview GeoParquet file: each feature once, with its geometry at every zoom
   validate        Check a GeoParquet overview file against the overviews spec
   export-pmtiles  Export a PMTiles archive from an overview GeoParquet file
   decode          Decode a PMTiles vector-tile archive back to GeoParquet
@@ -20,6 +20,7 @@ Commands:
   pyramid         Build one archive from several inputs, each owning a zoom range
   merge           Combine PMTiles archives that hold disjoint tiles into one
   shard-plan      Cut a dataset's tile space into N disjoint shards for a sharded build
+  shard-job       Run one job prepared by `tiles --shards --shard-prepare`. Run `coarse` first, then data shards in any order, then `merge`
   serve           Serve PMTiles archives over HTTP with a map viewer
   help            Print this message or the help of the given subcommand(s)
 

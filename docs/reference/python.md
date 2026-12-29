@@ -8,13 +8,13 @@
 
 Build GeoParquet overview files and export them to PMTiles archives.
 
-Options and defaults match the CLI. Ground sample distance (GSD) is the meters covered by one pixel at a level. See the [tuning reference](https://geoparquet-io.github.io/tylertoo/OVERVIEW_TUNING/) for generalization options.
+Options and defaults match the CLI. Ground sample distance (GSD) is the meters covered by one pixel at a level. See the [tuning reference](https://geoparquet-io.github.io/tylertoo/reference/tuning/) for generalization options.
 
 Diagnostics go to Python's `logging` under the `tylertoo_core` logger: the warnings and progress lines the CLI prints. Python shows warnings by default; call `logging.basicConfig(level=logging.INFO)` to see progress. Each call reads the logging configuration when it starts.
 
 Input must be sorted in Hilbert order (`gpio sort hilbert`); tylertoo never reorders rows. `overview()` and `convert()` raise a `UserWarning` when the input is not sorted by location.
 
-Advice a caller owes a response to (unsorted input, a disk that may run out, a size valve that fell back to `valve_scope="tile"`) is a `UserWarning`, not a log record: raised as the call returns, whether it succeeds or fails, whatever the logging configuration.
+Advice a caller owes a response to (unsorted input, a disk that may run out, a size valve that fell back to `valve_scope="tile"`, an integer property JavaScript clients would round) is a `UserWarning`, not a log record: raised as the call returns, whether it succeeds or fails, whatever the logging configuration.
 
 ## `overview`
 
@@ -23,7 +23,6 @@ overview(
     input: str | Sequence[str],
     output: str,
     *,
-    mode: Literal['duplicating', 'partitioning'] = "duplicating",
     min_zoom: int = 0,
     max_zoom: int | str = 6,
     gsds: Sequence[float] | None = None,
@@ -51,8 +50,9 @@ overview(
     polygon_thinning: float | None = None,
     line_visibility: float | None = None,
     polygon_visibility: float | None = None,
-    drop_rate: float = 2.5,
-    drop_gamma: float = 1.5,
+    drop_rate: float = 1.75,
+    drop_tile_target: int = 4000,
+    drop_gamma: float = 1.0,
     density_drop: bool | None = None,
     drop_lines: bool = False,
     drop_polygons: bool = False,
@@ -60,13 +60,12 @@ overview(
     accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean']] | None = None,
     cluster_categories: str | None = None,
     coalesce_lines: bool | None = None,
-    coalesce_snap: float = 1.0,
-    coalesce_junction_angle: float = 0.0,
-    coalesce_max_level_rows: int = 2_000_000,
+    coalesce_snap: float = 0.0,
+    coalesce_junction_angle: float = 60.0,
+    coalesce_max_level_rows: int | None = None,
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
-    cogp_compat: bool = False,
     row_group_size: int = 10_000,
     row_group_size_policy: Literal['constant', 'zoom-scaled'] = "constant",
     full_column_stats: bool = False,
@@ -80,12 +79,15 @@ overview(
     in_flight_batches: int = 0,
     read_workers: int = 0,
     spill_dir: str | os.PathLike[str] | None = None,
+    remote_staging: Literal['auto', 'full', 'rolling'] = "auto",
     save_plan: str | os.PathLike[str] | None = None,
     plan: str | os.PathLike[str] | None = None,
 ) -> OverviewReport
 ```
 
-Build a GeoParquet overview file: one generalized level per zoom.
+Build a GeoParquet overview file: each feature once, with its geometry at every zoom.
+
+The file keeps the values of the source columns. A source column named `level`, `input_row`, `extent`, or `levels`, or like a count that the run adds (`point_count`, `coalesced_count`), gets underscores appended to its name. The finest zoom draws the source geometry, moved by at most half a grid cell on each axis (less than 5 mm).
 
 ### Parameters
 
@@ -93,9 +95,8 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 * `input`: GeoParquet: `EPSG:4326` and all-`EPSG:3857` inputs are read directly; `EPSG:3857` parts mixed with other CRSs are reprojected to `EPSG:4326`; other CRSs with an EPSG code and usable proj4 definition are reprojected to `EPSG:4326` as they are read, otherwise refused (use `gpio convert reproject` first). Reprojection uses no grid shifts: datum changes can differ from PROJ/pyproj by metres (around 100 m for EPSG:27700), while same-datum projections match to under a centimetre. Pass a file, directory, glob, `s3://`, `gs://`, or `https://` URL or prefix, or a list of files. First write in-memory data (DuckDB, Polars, PyArrow, or GeoPandas) to a GeoParquet file using `gpio` or DuckDB `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
 * `output`: Overview file to write.
-* `mode`: `"duplicating"` makes each level a complete map; `"partitioning"` stores each feature once.
 * `min_zoom`: Coarsest zoom.
-* `max_zoom`: Finest zoom, `"auto"` to estimate it (at most 16), or `"auto:14"` to cap the estimate at z14.
+* `max_zoom`: Finest zoom, or `"auto"` to choose it from a sample of the input. `"auto"` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `"auto:14"` caps the choice at z14.
 * `gsds`: Per-level GSDs in meters, coarse to fine, instead of zooms.
 * `gsd_base`: Pixels per tile edge when mapping zooms to GSDs. A larger base keeps more detail.
 
@@ -110,41 +111,42 @@ Build a GeoParquet overview file: one generalized level per zoom.
 * `class_ranks`: Finite priority per class; higher values win.
 * `class_rank_unknown`: Priority of unlisted classes, or `None` to rank them last.
 * `no_auto_rank`: Skip automatic ranking of Overture roads and places.
-* `preset`: `"tippecanoe"` starts from tippecanoe's drop rate, gamma and simplification instead of tylertoo's; an option you pass still applies. Not with `verbatim`. See [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
+* `preset`: `"tippecanoe"` sets drop rate 2.5, gamma 1 (also the default), drop tile target 0, and tippecanoe's simplification; an option you pass still applies. Not with `verbatim`. See [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
 
 #### Geometry and thinning
 
 * `verbatim`: Turn off thinning, visibility gates, simplification, the density budget, and line coalescing, for pre-aggregated or pre-levelled input. Sets the defaults of the options below to off; an option you pass still applies.
-* `simplify_factor`: Simplification tolerance, in GSDs, or `None` for 1 (0 with `verbatim`).
+* `simplify_factor`: Simplification tolerance, in GSDs. With `None`, polygons use 0.5; lines and other types use 1 (zero with `verbatim`). An explicit factor applies to every type.
 * `collapse`: Represent small polygons as points instead of the default placeholder squares.
 * `collapse_square`: Represent small polygons as placeholder squares. Squares are the default except with an entry-zoom ladder, which uses points unless you set this option.
-* `no_collapse`: Drop small polygons instead of using placeholders. This was the default before #745. Output is smaller, but polygon coverages have holes at coarse zooms.
-* `no_simplification_of_shared_nodes`: Set `True` to keep junction pins and simplify shared polygon borders identically in duplicating mode with `simplify_factor` above 0. Defaults to `False`.
+* `no_collapse`: Drop small polygons instead of using placeholders. Output is smaller, but polygon coverages have holes at coarse zooms.
+* `no_simplification_of_shared_nodes`: Set `True` to keep junction pins and simplify shared polygon borders identically with `simplify_factor` above 0. Defaults to `False`.
 * `representation`: Geometry kind per zoom band, such as `"0-7:point,8-14:geom"`.
 * `cascade`: Speed up simplification by deriving each level from the next finer one.
-* `point_thinning`: Point grid cell size in GSDs, or `None` for 4 (16 with `cluster`, 0 with `verbatim`).
-* `line_thinning`: Line grid cell size in GSDs, or `None` for 1 (0 with `verbatim`).
-* `polygon_thinning`: Polygon grid cell size in GSDs, or `None` for 0 (off).
-* `line_visibility`: Smallest line bounding-box diagonal kept, in GSDs, or `None` for 2 (0 with `verbatim`).
-* `polygon_visibility`: Smallest polygon bounding-box diagonal kept, in GSDs, or `None` for 2 (0 with `verbatim`).
+* `point_thinning`: Point grid cell size in GSDs, or `None` for 2.0 (16 with `cluster`, zero with `verbatim`).
+* `line_thinning`: Line grid cell size in GSDs, or `None` for 0.0 (zero with `verbatim`).
+* `polygon_thinning`: Polygon grid cell size in GSDs, or `None` for 0.0 (off).
+* `line_visibility`: Smallest line bounding-box diagonal kept, in GSDs, or `None` for 12.0 (zero with `verbatim`).
+* `polygon_visibility`: Smallest polygon bounding-box diagonal kept, in GSDs, or `None` for 2.0 (zero with `verbatim`).
 * `drop_rate`: Ratio between feature budgets of adjacent levels.
+* `drop_tile_target`: About how many points the busiest tile of a zoom keeps before the budget thins it further; other tiles keep the same share of theirs. `0` lets `drop_rate` decide alone, as do `drop_lines` and `drop_polygons`.
 * `drop_gamma`: How strongly the budget spares sparse areas.
-* `density_drop`: Apply the per-level feature budget, or `None` for on (off with `verbatim`). It thins points only unless `drop_lines` or `drop_polygons` is set.
+* `density_drop`: Apply the per-level feature budget, or `None` for `True` (off with `verbatim`). It thins points only unless `drop_lines` or `drop_polygons` is set.
 * `drop_lines`: Apply the feature budget to lines too.
 * `drop_polygons`: Apply the feature budget to polygons too, which leaves holes in a polygon coverage. Polygons too small to see (outside `square` representation bands), or removed by `polygon_thinning`, still become placeholder squares; `no_collapse=True` removes them outside `square` bands.
 
 #### Clustering
 
-* `cluster`: Merge each cell's points and add `point_count`.
-* `accumulate_attributes`: Aggregation method for each column in a cluster.
+* `cluster`: Merge each cell's points and add a `point_count` for each zoom.
+* `accumulate_attributes`: Aggregation method for each column in a cluster. An integer `sum` is 64-bit, regardless of source width.
 * `cluster_categories`: String column to count per cluster in `COL:value` columns, or `None` for off. Requires `cluster`. Keep up to 100 values by frequency, breaking ties by ascending value; count the rest, nulls, and literal `other` in `COL:other` when needed. Null count cells mean zero. A point outside any cluster counts 1 for its own value; each row's counts sum to `point_count`.
 
 #### Line coalescing
 
-* `coalesce_lines`: Join touching same-class lines at coarse levels, or `None` for on (off with `verbatim`). `True` is refused in partitioning mode.
+* `coalesce_lines`: Join touching same-class lines at coarse levels, or `None` for `True` (off with `verbatim`).
 * `coalesce_snap`: Largest gap between joined line ends, in GSDs.
 * `coalesce_junction_angle`: Largest turn through a junction, in degrees. Set `0` to stop at every junction.
-* `coalesce_max_level_rows`: Skip joining above this line count per level to bound memory.
+* `coalesce_max_level_rows`: Skip joining above this line count per level, or the corresponding geometry limit at 512 bytes per line. `None` allows up to 10,000,000 lines or 5.12 GB of modelled geometry. Above 2,000,000 lines or 1.024 GB, joining must fit 60% of detected memory or `memory_limit`; otherwise it is skipped with a warning. `profile="bounded"` stops at 2,000,000; `profile="speed"` skips the memory check. A value sets the only limits, regardless of memory. With `None`, free memory can affect results. Pass 1 decides once; a saved plan carries the decision for shards and replays.
 
 #### Properties
 
@@ -154,20 +156,20 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 #### Output, filtering, and memory
 
-* `cogp_compat`: Write the third-party `cogp` footer key for readers of that overview format.
-* `row_group_size`: Maximum rows per output row group.
+* `row_group_size`: Maximum rows per output row group. Each row group holds features that first appear at one level.
 * `row_group_size_policy`: `"constant"`, or `"zoom-scaled"` to double the row-group cap per zoom coarser than the finest.
 * `full_column_stats`: Keep Parquet statistics for every column.
-* `read_batch_size`: Rows per [read batch](https://geoparquet-io.github.io/tylertoo/guides/scaling/#how-streaming-bounds-memory).
+* `read_batch_size`: Rows per [read batch](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory).
 * `bbox`: Keep features that intersect this lon/lat box, also one ±360° wrap away, as for 0..360 data.
-* `mask`: Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (`.geojson` or `.json`, lon/lat per RFC 7946) or GeoParquet file, or a shapely geometry (any object with `.wkb`). Touching counts. A feature also matches when its copy one world width away (±360°) intersects the mask, as with `bbox`. The mask's bbox skips row groups like `bbox`. Combines with `bbox` and `filter` by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857 input and vice versa, vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.
+* `mask`: Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (`.geojson` or `.json`, lon/lat per RFC 7946) or GeoParquet file, or a shapely geometry (any object with `.wkb`). Touching counts. A feature also matches when its copy one world width away (±360°) intersects the mask, as with `bbox`. The mask's bbox skips row groups like `bbox`. Combines with `bbox` and `filter` by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. The mask's edges are straight in lon/lat, or in Web Mercator for an EPSG:3857 mask; one in another CRS is reprojected to lon/lat vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.
 * `filter`: SQL-style predicate, such as `"confidence > 0.8"`.
-* `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/guides/scaling/#memory-profiles): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc).
-* `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/guides/scaling/#worker-threads) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
-* `memory_limit`: [Memory limit](https://geoparquet-io.github.io/tylertoo/guides/scaling/#memory-limit) in bytes, such as `24 * 2**30`, used in place of the detected available memory (cgroup limit or `MemAvailable`). It overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. `0` is an error. The limit is process-wide: it stays in force for later calls in the process until another call sets one.
-* `in_flight_batches`: [Concurrent batches](https://geoparquet-io.github.io/tylertoo/guides/scaling/#read-concurrency), or `0` to size from the CPU count.
-* `read_workers`: [Reader threads](https://geoparquet-io.github.io/tylertoo/guides/scaling/#read-concurrency), or `0` to size from the CPU count.
-* `spill_dir`: [Staging directory](https://geoparquet-io.github.io/tylertoo/guides/scaling/#spill-files) for remote input.
+* `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc).
+* `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
+* `memory_limit`: [Memory limit](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) in bytes, used in place of the detected available memory (cgroup limit or `MemAvailable`). It overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. `0` is an error. The limit is process-wide: it stays in force for later calls in the process until another call sets one.
+* `in_flight_batches`: [Concurrent batches](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory), or `0` to size from the CPU count.
+* `read_workers`: [Reader threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory), or `0` to size from the CPU count.
+* `spill_dir`: [Staging directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for remote input.
+* `remote_staging`: How remote input is [staged](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"full"`, `"rolling"` or `"auto"` (the default).
 * `save_plan`: Save the convert plan (pass 1 and the level assignment) here and continue converting.
 * `plan`: Reuse a saved convert plan, skipping pass 1. Its fingerprint must match this run's version, options and inputs.
 
@@ -212,6 +214,8 @@ export_pmtiles(
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
     feature_id: str | None = None,
+    string_properties: Sequence[str] | None = None,
+    property_min_zooms: Sequence[str] | None = None,
     spill_dir: str | os.PathLike[str] | None = None,
     profile: Literal['auto', 'speed', 'bounded'] = "auto",
     workers: int | None = None,
@@ -225,7 +229,6 @@ export_pmtiles(
     max_compressed_tile_size: int | Literal['auto'] | None = "auto",
     max_zoom_simplify_factor: float | None = None,
     no_simplification_of_shared_nodes: bool = False,
-    coverage_fill: bool = False,
     variable_depth: bool = False,
     tile_range: str | None = None,
     zoom_ceiling: int | None = None,
@@ -241,37 +244,38 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `input`: Overview file from `overview()`.
 * `output`: PMTiles archive to write.
 * `layer_name`: MVT layer name.
-* `tile_buffer`: Tile edge buffer in pixels, default 5, from 0 to 256.
+* `tile_buffer`: Tile edge buffer in pixels, default 5, from zero to 256.
 * `preset`: `"tippecanoe"` starts from tippecanoe's tile buffer, max-zoom simplification, size limits, size valve and one valve threshold per zoom (`valve_scope="zoom"`) instead of tylertoo's; an option you pass still applies. See [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
 * `extent`: Tile resolution in MVT units.
-* `tile_size_limit`: Maximum raw (uncompressed) tile size in bytes, a backstop behind `max_compressed_tile_size`; `"auto"` is 2 MiB, and `0` or `None` is no limit.
+* `tile_size_limit`: Maximum raw (uncompressed) tile size in bytes, a backstop behind `max_compressed_tile_size`; `"auto"` is 2.00 MiB, and `0` or `None` is no limit.
 * `simple_clip_fastpath`: Use faster clipping for simple polygons. `False` gives byte-stable output.
-* `partition_wave`: [Partitions in memory](https://geoparquet-io.github.io/tylertoo/guides/scaling/#export-waves) at once, or `0` to size from CPUs and RAM.
-* `feature_order`: Paint order within a tile: `"input"`, or a property name with an optional `:asc` or `:desc`.
+* `partition_wave`: [Partitions in memory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) at once, or `0` to size from CPUs and RAM.
+* `feature_order`: Use `"input"` to keep input order in each tile, or a property name with an optional `:asc` or `:desc` to sort by that property. If your overview lacks the property, `export_pmtiles()` keeps input order and warns.
 * `min_zoom`: Coarsest zoom to declare when the coarsest levels are empty.
 * `include_properties`: Keep only these properties in the tiles. The overview file keeps every column, and the `feature_order` column must stay. `[]` keeps none.
 * `exclude_properties`: Drop these properties from the tiles. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property, writing geometry-only tiles. `include_properties` overrides it.
-* `feature_id`: Integer column to use as the MVT feature ID. By default, features have no ID.
-* `spill_dir`: [Spill directory](https://geoparquet-io.github.io/tylertoo/guides/scaling/#spill-files) used when memory runs short.
-* `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/guides/scaling/#memory-profiles): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc). Output is identical across profiles.
-* `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/guides/scaling/#worker-threads) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
-* `memory_limit`: [Memory limit](https://geoparquet-io.github.io/tylertoo/guides/scaling/#memory-limit) in bytes, such as `24 * 2**30`, used in place of the detected available memory (cgroup limit or `MemAvailable`). It overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. `0` is an error. The limit is process-wide: it stays in force for later calls in the process until another call sets one.
+* `feature_id`: Integer column to use as the MVT feature ID. By default, features have no ID. For IDs past 2^53, use `string_properties` with MapLibre `promoteId` instead.
+* `string_properties`: Properties to write as text in every tile, such as 64-bit ids (quadbin, S2 cells) that JavaScript clients would round past 2^53 as numbers. Each name must be a property the export writes.
+* `property_min_zooms`: Properties to leave out of the tiles below a zoom, as `"NAME:ZOOM[:SIZEpx]"`. With a size, features at least that large keep the property: `["name:14:32px"]` names large buildings, and every building from zoom 14. The size is the bounding-box diagonal at each zoom, in pixels of a tile 256 wide; MapLibre draws a tile at twice that. The finest zoom always carries every property.
+* `spill_dir`: [Spill directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) used when memory runs short.
+* `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc). Output is identical across profiles.
+* `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
+* `memory_limit`: [Memory limit](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) in bytes, used in place of the detected available memory (cgroup limit or `MemAvailable`). It overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. `0` is an error. The limit is process-wide: it stays in force for later calls in the process until another call sets one.
 * `name`: Human-readable tileset name, stored in the metadata.
 * `description`: Description of the tileset, stored in the metadata.
 * `attribution`: Attribution text or HTML stored in the archive metadata; MapLibre shows it in its attribution control. Each value is stored as given, and `""` is kept as `""`.
-* `size_valve`: How to reduce a tile that exceeds its limit: `"merge"` merges the densest lines and polygons into a neighbor, which keeps its own attributes. If still over, drop unmerged features, halve the tile extent to 512, then drop whole features if needed. Merged features are never split into their sources. In a tile of lines or polygons, only a lone feature still over the cap at the extent floor is written over it, with a warning. `"drop"` removes features, leaving holes. Point tiles use feature dropping in both modes.
+* `size_valve`: How to reduce a tile over its cap. Both choices remeasure the tile after each step. A tile that can't be made to fit is written over the cap, with a warning. `"merge"` (default) keeps nearly all coverage by joining nearby lines and polygons with similar column values. Each group keeps the ID and columns of one member, usually its most visible, so a shape can show a neighbor's values. More columns, especially unrelated ones, make each value less exact. Large and overlapping shapes stay separate as far as space allows. If needed, the tile dissolves polygon borders, uses a coarser grid, then drops features. Touching polygons join only when their border is dissolved. `"drop"` keeps each survivor's own shape, ID, and columns; missing features make map counts and areas too low. Polygons thin evenly, smaller ones first in proportion to their size. Lines favor long connected roads across the tile, and some within each part of it. Points thin evenly and never join; point tiles always use dropping. With `valve_scope="tile"`, tiles under the cap are unchanged.
 * `valve_scope`: How far the size valve's thinning reaches past the tile that needs it. `"smooth"` predicts each tile's threshold from the export scan and fades it over the tiles around, so neighbouring tiles differ by at most `valve_max_step` (in point tiles, in the share of points they keep) and the density steps down over several tiles instead of jumping at a tile edge; tiles near a dense one are thinned too. `"tile"` thins each tile only as much as it needs on its own: the most detail, with visible steps at tile edges. `"zoom"` starts every tile from the largest threshold predicted at its zoom, like tippecanoe's one threshold per zoom: no edges, the least detail; `preset="tippecanoe"` sets it; not with `tile_range`.
-* `valve_max_step`: Under `valve_scope="smooth"`, the largest density step allowed between neighbouring tiles: a tile keeps at most this many times more points (or merges at most this many times less hard) than its neighbour. The fade reaches at most 8 tiles out: a tile thinned more than `valve_max_step ** 9` fades by the larger even step that ends there. Must be above 1, and only applies under `valve_scope="smooth"`. `1.25` makes the edges barely visible but spreads the thinning further; `2` is the default; larger values come closer to `valve_scope="tile"`.
+* `valve_max_step`: Under `valve_scope="smooth"`, the largest density step allowed between neighbouring tiles: a tile keeps at most this many times more points (or merges at most this many times less hard) than its neighbour. The fade reaches a bounded number of tiles out. Must be above 1, and only applies under `valve_scope="smooth"`. Smaller values spread the thinning further; the default is 2.0; larger values come closer to `valve_scope="tile"`.
 * `max_compressed_tile_size`: Maximum gzip-compressed tile size in bytes, like tippecanoe's `-M`; `"auto"` is 500 KiB, and `0` or `None` is no limit.
-* `max_zoom_simplify_factor`: Simplify each feature of the finest (canonical) level once, before clipping, with tolerance factor × GSD at that level's zoom, like `simplify_factor` for coarser levels. With the default GSD base, 1 GSD is 4 tile units at extent 4096. Only vertices are removed: features, individual MultiLineString or MultiPolygon parts, and polygon rings (including holes) that would collapse or be dropped under the tolerance keep their original geometry. Defaults to `None`: lines use factor 0.25 and polygons are not simplified. An explicit factor applies to both; `0` disables it. Explicit `None` selects the command's default, like `"auto"` for size caps: no max-zoom simplification under verbatim or for pyramid bands, and 0.25 for both kinds under the tippecanoe preset. Changes the output; leaves coarser levels unchanged, except that variable-depth stop tiles carry the simplified finest-level features. Leaves the overview file unchanged. Comparable to tippecanoe's `-S`, which uses tile units at every zoom: `-S 10` is about factor 2.5.
+* `max_zoom_simplify_factor`: Simplify each feature of the finest (canonical) level once, before clipping, with tolerance factor × GSD at that level's zoom, like `simplify_factor` for coarser levels. Only vertices are removed: features, individual MultiLineString or MultiPolygon parts, and polygon rings (including holes) that would collapse or be dropped under the tolerance keep their original geometry. Defaults to `None`: lines use factor 0.25 and polygons are not simplified. An explicit factor applies to both; `0` disables it. Explicit `None` selects the command's default, like `"auto"` for size caps: no max-zoom simplification under verbatim or for pyramid bands, and 0.25 for both kinds under the tippecanoe preset. Changes the output; leaves coarser levels unchanged, except that variable-depth stop tiles carry the simplified finest-level features. Leaves the overview file unchanged. Comparable to tippecanoe's `-S`, which uses tile units at every zoom: `-S 10` is about factor 2.5.
 * `no_simplification_of_shared_nodes`: Set `True` to rebuild and keep shared-border pins at the finest zoom. Acts only when you set `max_zoom_simplify_factor` above 0 or use `preset="tippecanoe"`, which sets it to 0.25. Defaults to `False`.
-* `coverage_fill`: Experimental: under each tile's features, draw the area its child tiles cover, so a polygon coverage shows no holes at coarse zooms. Holds the finest level's geometry in memory. See `docs/OVERVIEW_TUNING.md`.
-* `variable_depth`: End each branch of the tile pyramid at the coarsest zoom whose tile holds all of that area's finest-level features within both size caps, like tippecanoe's `--generate-variable-depth-tile-pyramid`. The server must serve the nearest ancestor for a missing tile. See `docs/OVERVIEW_TUNING.md`.
+* `variable_depth`: End each branch of the tile pyramid at the coarsest zoom whose tile holds all of that area's finest-level features within both size caps, like tippecanoe's `--generate-variable-depth-tile-pyramid`. The server must serve the nearest ancestor for a missing tile. See [tile size](https://geoparquet-io.github.io/tylertoo/reference/tuning/#tile-size).
 * `tile_range`: Export only the tiles in this tile-id range, `"LO..HI"`: one shard of a sharded build.
 * `zoom_ceiling`: Export only the tiles at or below this zoom: the coarse job of a sharded build.
 * `tile_format`: Tile encoding, `"mvt"` (default) or `"mlt"`. MLT needs MapLibre GL JS 5.12 or later, or MapLibre Native. Each finished MVT tile is converted with mlt-core before gzip and both size caps, so the caps measure MLT bytes. MLT stores each attribute of a layer as one typed column, following mlt-core's MVT conversion: integers mixed with floats become f64 (doubles), and other mixes become strings. Attribute order within a feature becomes column order. MLT archives use PMTiles tile type 6 and metadata format `"mlt"`. Merge refuses to combine MVT and MLT archives.
-* `mlt_profile`: MLT profile. Non-default profiles need `tile_format="mlt"`. `"web"` (default) targets GL JS before 6.0, which decodes with @maplibre/mlt 1.1. It omits FastPFOR, FSST and shared dictionaries, and stores integer columns wider than 32 bits as doubles when every value is exact (absolute value at most 2^53): GL JS reads 64-bit integers as BigInt, and style expressions do not compare BigInt with numbers. The others are mlt-core's profiles: `"native"` for MapLibre Native with every codec and stored polygon triangles; `"min-size"` for smallest tiles; `"diffable"` for small binary diffs between releases; `"fast-encoding"` for quickest encoding.
+* `mlt_profile`: MLT profile. Non-default profiles need `tile_format="mlt"`. `"web"` (default) supports web renderers. It omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than 32 bits as doubles when every value is exact (absolute value at most 9007199254740992): MapLibre GL JS before 6.21 reads 64-bit integers as BigInt, which style expressions do not compare with numbers. Version 6.21 and later use numbers, rounding past 2^53. The others are mlt-core's profiles: `"native"` for MapLibre Native with every codec and stored polygon triangles; `"min-size"` for smallest tiles; `"diffable"` for small binary diffs between releases; `"fast-encoding"` for quickest encoding.
 
 ### Returns
 
@@ -309,8 +313,10 @@ pyramid(
     tile_size_limit: int | Literal['auto'] | None = "auto",
     feature_order: Literal['input'] | str = "input",
     work_dir: str | os.PathLike[str] | None = None,
-    accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean']] | None = None,
+    accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean', 'pct_cell']] | None = None,
     cluster_categories: str | None = None,
+    cell_column: str | None = None,
+    weight_column: str | None = None,
     allow_missing_zooms: bool = False,
     name: str | None = None,
     description: str | None = None,
@@ -319,13 +325,14 @@ pyramid(
     size_valve: Literal['merge', 'drop'] = "merge",
     valve_scope: Literal['smooth', 'tile', 'zoom'] = "smooth",
     valve_max_step: float = 2.0,
-    coverage_fill: bool = False,
     max_zoom_simplify_factor: float | None = None,
     simple_clip_fastpath: bool = True,
     tile_buffer: int = 5,
     extent: int = 4096,
     partition_wave: int = 0,
     feature_id: str | None = None,
+    string_properties: Sequence[str] | None = None,
+    property_min_zooms: Sequence[str] | None = None,
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
@@ -343,14 +350,16 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 
 ### Parameters
 
-* `bands`: Band specs as `"LO-HI:[SYSTEM:]INPUT[:LAYER]"`, such as `"0-7:countries.parquet:admin"`. `INPUT` is a GeoParquet source or a PMTiles archive for zooms `LO` to `HI`; `LAYER` defaults to the input's file stem. See the [tuning reference](https://geoparquet-io.github.io/tylertoo/OVERVIEW_TUNING/) for the `LO-HI=[SYSTEM=]INPUT[=LAYER]` form. Omit `SYSTEM` to tile the input; `grid`, `h3`, `s2`, or `a5` aggregates GeoParquet features into cells per zoom, counting each feature at its centroid. An input named `grid`, `h3`, `s2`, or `a5` needs a path prefix, such as `./h3`. Cells cover about a 4x4-pixel block of a 256-pixel tile at the equator. Grid uses zoom + 6 (capped at 30); the other systems choose resolutions by equatorial cell area. Each feature counts in the cell holding its centroid at every zoom. Each row has a `cell` id token and `point_count`. Cell tables are tiled verbatim, even with `generalize=True`. Cell bands require GeoParquet, not PMTiles, and reject the convert filter and bbox options.
+* `bands`: Band specs as `"LO-HI:[SYSTEM:]INPUT[:LAYER]"`, such as `"0-7:countries.parquet:admin"`. `INPUT` is a GeoParquet source or a PMTiles archive for zooms `LO` to `HI`; `LAYER` defaults to the input's file stem. See the [pyramid command](https://geoparquet-io.github.io/tylertoo/reference/cli/#tylertoo-pyramid) for the `LO-HI=[SYSTEM=]INPUT[=LAYER]` form. Omit `SYSTEM` to tile the input; `grid`, `h3`, `s2`, or `a5` aggregates GeoParquet features into cells per zoom, counting each feature at its centroid. An input named `grid`, `h3`, `s2`, or `a5` needs a path prefix, such as `./h3`. Use `SYSTEM@RES` (for example, `"0-5:h3@4:cells.parquet"`) to draw resolution `RES` at every zoom, including for raw features; with `cell_column`, `RES` cannot be finer than the input cells. Cells cover about a 4x4-pixel block of a 256-pixel tile at the equator. Grid uses zoom + 6 (capped at 30); the other systems choose resolutions by equatorial cell area. Each feature counts in the cell holding its centroid at every zoom. Each row has a `cell` id token and `point_count`. Cell tables are tiled verbatim, even with `generalize=True`. Cell bands require GeoParquet, not PMTiles, and reject the convert filter and bbox options.
 * `output`: PMTiles archive to write.
 * `generalize`: Generalize each GeoParquet band, as `overview()` does. By default each band is tiled verbatim, keeping every feature, for input already made for its zooms.
 * `tile_size_limit`: Maximum raw tile size in bytes for bands tiled here; `"auto"`, `0` and `None` are no limit, so every feature is kept.
 * `feature_order`: Paint order within a tile for GeoParquet bands; see `export_pmtiles()`. A band without that column keeps input order, with a warning.
 * `work_dir`: Directory for temporary per-band files, deleted after the build, or `None` for the system temporary directory.
-* `accumulate_attributes`: Aggregation method for each numeric column, `sum`, `min`, `max`, or `mean`. Applies to every cell band and requires one. Each column's result is a Float64 column of the same name.
+* `accumulate_attributes`: Aggregation method for each numeric column, `sum`, `min`, `max`, or `mean`. Applies to every cell band and requires one. Each column's result is a Float64 column of the same name. With `cell_column` and `h3` or `a5`, use `{"pct_area": "pct_cell"}` to aggregate child-cell area percentages as `sum(value * child area) / parent area`.
 * `cluster_categories`: Column to count by category in every cell band; requires a cell band. Writes `COL:label` count columns for the top categories plus `other`, ranked as in `tiles()`. Zero counts are null.
+* `cell_column`: Read all cell-band inputs as cell tables, rolling rows up by IDs in this column without reading geometry. IDs must share the band's system and one resolution. Accepts string tokens, 64-bit integers, or grid `res/x/y` strings. Null IDs are skipped with a warning. Finer zooms draw input cells. Tiles retain this column's name instead of `cell`, with IDs written as string tokens.
+* `weight_column`: Integer column of row weights for all cell bands. Null counts as 0; negative values raise an error. Counts sum weights and retain this column's name instead of `point_count`. Weights affect `mean` and category counts, not `sum`, `min`, or `max`; `cell_column` is optional.
 * `allow_missing_zooms`: Accept a pre-tiled band with fewer zooms than declared. Missing zooms render empty.
 * `name`: The output's tileset name. Unset, the PMTiles bands' name is kept when they agree and left out when they don't.
 * `description`: Description for the output, inherited the same way.
@@ -359,17 +368,18 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 * `size_valve`: See `export_pmtiles()`.
 * `valve_scope`: See `export_pmtiles()`.
 * `valve_max_step`: See `export_pmtiles()`.
-* `coverage_fill`: See `export_pmtiles()`.
 * `max_zoom_simplify_factor`: See `export_pmtiles()`. Bands default to `0`: nothing is simplified at the max zoom. `None` selects this default; an explicit factor applies to lines and polygons.
 * `simple_clip_fastpath`: See `export_pmtiles()`.
 * `tile_buffer`: See `export_pmtiles()`.
 * `extent`: See `export_pmtiles()`.
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`. Every GeoParquet band must have the column.
+* `string_properties`: See `export_pmtiles()`. At least one band must have each column. GeoParquet bands without it omit the option with a warning; pre-tiled PMTiles bands keep existing types and warn if the property is not text. A cell band writes as text the columns its cells hold, such as `point_count`.
+* `property_min_zooms`: See `export_pmtiles()`. The finest zoom is the pyramid's. If the last band with a property ends before both it and the zoom you give, only features large enough carry the property, and `pyramid()` warns. Pre-tiled bands keep all their properties.
 * `include_properties`: Keep only these properties in the tiles of GeoParquet bands. `[]` keeps none.
 * `exclude_properties`: Drop these properties from the tiles of GeoParquet bands. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property from the tiles of GeoParquet bands. `include_properties` overrides it.
-* `profile`: Memory profile, as for `convert()`, applied to every GeoParquet band's convert and export. Changes memory use, not output bytes.
+* `profile`: Memory profile, as for `convert()`, applied to every GeoParquet band's convert and export. Changes only speed and memory use, except for large line inputs with default coalescing limits.
 * `workers`: See `export_pmtiles()`.
 * `memory_limit`: See `export_pmtiles()`.
 * `tile_format`: See `export_pmtiles()`. Every band must have this format.
@@ -642,7 +652,7 @@ convert(
     input: str,
     output: str,
     min_zoom: int = 0,
-    max_zoom: int | str = 14,
+    max_zoom: int | str = "auto",
     layer_name: str | None = None,
     tile_size_limit: int | Literal['auto'] | None = "auto",
     simple_clip_fastpath: bool = True,
@@ -658,7 +668,6 @@ convert(
     valve_scope: Literal['smooth', 'tile', 'zoom'] = "smooth",
     valve_max_step: float = 2.0,
     max_compressed_tile_size: int | Literal['auto'] | None = "auto",
-    coverage_fill: bool = False,
     max_zoom_simplify_factor: float | None = None,
     variable_depth: bool = False,
     gsds: Sequence[float] | None = None,
@@ -671,6 +680,8 @@ convert(
     extent: int = 4096,
     partition_wave: int = 0,
     feature_id: str | None = None,
+    string_properties: Sequence[str] | None = None,
+    property_min_zooms: Sequence[str] | None = None,
     keep_overview: str | os.PathLike[str] | None = None,
     bake: str | os.PathLike[str] | None = None,
     temp_compression: Literal['lz4', 'zstd'] = "lz4",
@@ -699,8 +710,9 @@ convert(
     polygon_thinning: float | None = None,
     line_visibility: float | None = None,
     polygon_visibility: float | None = None,
-    drop_rate: float = 2.5,
-    drop_gamma: float = 1.5,
+    drop_rate: float = 1.75,
+    drop_tile_target: int = 4000,
+    drop_gamma: float = 1.0,
     density_drop: bool | None = None,
     drop_lines: bool = False,
     drop_polygons: bool = False,
@@ -708,9 +720,9 @@ convert(
     accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean']] | None = None,
     cluster_categories: str | None = None,
     coalesce_lines: bool | None = None,
-    coalesce_snap: float = 1.0,
-    coalesce_junction_angle: float = 0.0,
-    coalesce_max_level_rows: int = 2_000_000,
+    coalesce_snap: float = 0.0,
+    coalesce_junction_angle: float = 60.0,
+    coalesce_max_level_rows: int | None = None,
     row_group_size: int = 10_000,
     row_group_size_policy: Literal['constant', 'zoom-scaled'] = "constant",
     full_column_stats: bool = False,
@@ -721,29 +733,34 @@ convert(
     memory_limit: int | None = None,
     in_flight_batches: int = 0,
     read_workers: int = 0,
+    shards: int | None = None,
+    pivot: int = 6,
+    shard_dir: str | os.PathLike[str] | None = None,
+    shard_prepare: bool = False,
     save_plan: str | os.PathLike[str] | None = None,
     plan: str | os.PathLike[str] | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
-) -> ConvertReport | LayeredConvertReport
+    remote_staging: Literal['auto', 'full', 'rolling'] = "auto",
+) -> ConvertReport | LayeredConvertReport | ShardedConvertReport | PreparedShards
 ```
 
 Convert GeoParquet to PMTiles in one call, like `tylertoo tiles`.
 
-Runs the same core facade as `tylertoo tiles`, with the same options and defaults, so the chain — the removed-after-export intermediate overview, its free-space preflight, the option rules, and the declared zoom range — matches the CLI. `overview()` followed by `export_pmtiles()` is the same chain in two steps. Sharded builds (`--shard`, `--plan-only`) have no keyword: run them with the CLI the wheel installs, `python -m tylertoo`.
+Runs the same core facade as `tylertoo tiles`, with the same options and defaults, so the chain — the removed-after-export intermediate overview, its free-space preflight, the option rules, and the declared zoom range — matches the CLI. `overview()` followed by `export_pmtiles()` is the same chain in two steps. Use `shards` for a build you can resume after failure. `--shard` and `--plan-only` have no keyword: use `python -m tylertoo`.
 
 ### Parameters
 
 * `input`: See `overview()`. First write in-memory data (DuckDB, Polars, PyArrow, or GeoPandas) to a GeoParquet file using `gpio` or DuckDB `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
 * `output`: PMTiles archive to write.
 * `min_zoom`: See `overview()`.
-* `max_zoom`: See `overview()`.
+* `max_zoom`: Finest zoom. Defaults to `"auto"`; see `overview()` for how it chooses a zoom. With `entry_zoom`, `representation`, `magnitude_ladder`, `tile_range`, or `preset="tippecanoe"`, defaults to 14. Ignored with `gsds`. With no signal (one location or only empty geometry), warns and uses 14.
 * `layer_name`: MVT layer name, or `None` for the input's file stem.
 * `tile_size_limit`: See `export_pmtiles()`. `"auto"` is no limit with `verbatim`.
 * `simple_clip_fastpath`: See `export_pmtiles()`.
-* `feature_order`: See `export_pmtiles()`.
+* `feature_order`: See `export_pmtiles()`. If your tiles would lack the property, `convert()` raises `ValueError` before conversion, except it checks `COL:value` counts from `cluster_categories` after conversion because their labels come from the data.
 * `spill_dir`: Scratch directory for the intermediate overview and the export's spill (the CLI's `--spill-dir`). Without this, the intermediate goes to `$TMPDIR`, then the output's directory. Set it when `$TMPDIR` is small or a tmpfs. Before reading, a `UserWarning` reports space shortages for staged input and staged layers only. After pass 1, space shortages for the intermediate overview and pass-2 spill are logged as warnings by `tylertoo_core` during the run (with a recheck when pass 2 measures the selected properties), appear in the report as `disk_shortage` diagnostics, and are raised as a `UserWarning` once the run succeeds.
-* `layer_column`: Put each feature in the layer named by its value in this column (the CLI's `--layer-column`), and null or blank values in `"_unknown"`. The column is not written as a property. Thinning uses each layer's own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted once in the report. Excludes `layer_name`, `keep_overview`, `save_plan`, `plan` and `variable_depth`. At most 64 layers.
+* `layer_column`: Put each feature in the layer named by its value in this column (the CLI's `--layer-column`), and null or blank values in `"_unknown"`. The column is not written as a property. Thinning uses each layer's own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted once in the report. Excludes `layer_name`, `keep_overview` and `variable_depth`. At most 64 layers.
 * `bands`: The CLI's `--band`, a list of "LO-HI:KIND" strings. Ranges are inclusive; use "Z:KIND" for one zoom. Kinds `geom`, `point` and `square` draw features; `grid`, `h3`, `s2` and `a5` draw occupied grid cells. Cells and features share one tiles layer. Cells carry `cell` (the cell id), `point_count` (features counted by centroid) and per-cell totals. `accumulate_attributes` and `cluster_categories` total into cells without `cluster`. Requires at least one feature band, with contiguous ranges. No overlaps. Uncovered zooms are empty, with a warning. Excludes `min_zoom`, `max_zoom`, `gsds` and `representation`.
 * `include_properties`: See `overview()`.
 * `exclude_properties`: See `overview()`.
@@ -752,7 +769,6 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `valve_scope`: See `export_pmtiles()`.
 * `valve_max_step`: See `export_pmtiles()`.
 * `max_compressed_tile_size`: See `export_pmtiles()`. `"auto"` is no limit with `verbatim`.
-* `coverage_fill`: See `export_pmtiles()`.
 * `max_zoom_simplify_factor`: See `export_pmtiles()`.
 * `variable_depth`: See `export_pmtiles()`.
 * `gsds`: See `overview()`.
@@ -765,9 +781,11 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `extent`: See `export_pmtiles()`.
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`.
-* `keep_overview`: Keep the intermediate overview file at this path instead of removing it. Its directory must exist.
+* `string_properties`: See `export_pmtiles()`.
+* `property_min_zooms`: See `export_pmtiles()`.
+* `keep_overview`: Keep the overview file at this path instead of removing it: each feature once, with its source geometry and its geometry at every zoom. Its directory must exist.
 * `bake`: Also write a copy of the input with the archive baked in at this path (see `bake()`). Needs a single local input file.
-* `temp_compression`: Compression of the temporary intermediate overview, `"lz4"` (default) or `"zstd"`. `"zstd"` writes a file about a third smaller for 5-7% more CPU. No effect with `keep_overview`, whose file is always ZSTD.
+* `temp_compression`: Compression of the temporary intermediate overview, `"lz4"` (default) or `"zstd"`. Choose the codec for your temporary storage. No effect with `keep_overview`, whose file is always ZSTD.
 * `tile_range`: See `export_pmtiles()`.
 * `gsd_base`: See `overview()`.
 * `sort_key`: See `overview()`.
@@ -794,6 +812,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `line_visibility`: See `overview()`.
 * `polygon_visibility`: See `overview()`.
 * `drop_rate`: See `overview()`.
+* `drop_tile_target`: See `overview()`.
 * `drop_gamma`: See `overview()`.
 * `density_drop`: See `overview()`.
 * `drop_lines`: See `overview()`.
@@ -804,7 +823,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `coalesce_lines`: See `overview()`.
 * `coalesce_snap`: See `overview()`.
 * `coalesce_junction_angle`: See `overview()`.
-* `coalesce_max_level_rows`: See `overview()`.
+* `coalesce_max_level_rows`: `None` allows up to 10,000,000 candidate lines or less when memory is short; 2,000,000 with `profile="bounded"`. `profile="speed"` skips the memory check. A value sets the only limits, regardless of memory. See `overview()` for geometry limits and saved-plan behavior.
 * `row_group_size`: See `overview()`.
 * `row_group_size_policy`: See `overview()`.
 * `full_column_stats`: See `overview()`.
@@ -815,21 +834,25 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `memory_limit`: See `overview()`.
 * `in_flight_batches`: See `overview()`.
 * `read_workers`: See `overview()`.
-* `save_plan`: See `overview()`.
-* `plan`: See `overview()`.
+* `shards`: Number of data shards. Builds the same tiles as a run without it: a coarse job, data shards, then a merge. Use it to resume after failure: run the same call again to keep finished jobs and run the rest. An ordinary run is faster on one machine. Up to four shards run as separate processes, dividing cores and memory. A signed input URL with a query is refused; use `python -m tylertoo` with `--files-from`.
+* `pivot`: First zoom of the data shards, or 6. Requires `shards`. Must be above `min_zoom` and at most the finest zoom. The coarse job builds lower zooms and the plan.
+* `shard_dir`: Build directory for `shards`, or the output path plus `.build`. Removed after writing the output. A directory for different input, options, or tylertoo version is refused.
+* `shard_prepare`: Write the build directory and stop, so that a cluster can run the jobs with `shard_job()`. Requires `shards`. Put the build directory, input, and output on storage every job can reach. Defaults to `False`.
+* `save_plan`: See `overview()`. With `layer_column`, writes a directory holding each layer's rows and plan. Allow disk for a copy of the selected input. Data shards need it on shared storage. You can move or rename the directory.
+* `plan`: See `overview()`. With `layer_column`, reads the directory that `save_plan` writes. `overview()` does not read it.
 * `tile_format`: See `export_pmtiles()`.
 * `mlt_profile`: See `export_pmtiles()`.
 
 ### Returns
 
-`ConvertReport | LayeredConvertReport`: Both halves' reports, keyed `"convert"` and `"export"` like the CLI's `tiles --report` JSON. With `layer_column`, a `LayeredConvertReport` holding one such report per layer.
+`ConvertReport | LayeredConvertReport | ShardedConvertReport | PreparedShards`: Both halves' reports, keyed `"convert"` and `"export"` like the CLI's `tiles --report` JSON. With `layer_column`, a `LayeredConvertReport` holding one such report per layer. With `shards`, a `ShardedConvertReport`: `jobs` holds the coarse job first, then the data shards, with each job's `job`, `tiles`, `duration_secs`, and `diagnostics`. A job finished by an earlier run reports what it did then. `merge` holds the merge report; `duration_secs` measures this call. With `shard_prepare`, a `PreparedShards` with the build directory and its jobs.
 
 ### Raises
 
-* `ConfigError`: Invalid or conflicting options, refused before any input is read.
+* `ConfigError`: Invalid or conflicting options, refused before any input is read. Also raised for a refused sharded build directory.
 * `ValueError`: A missing or mistyped column, or a property selection the input cannot satisfy.
 * `MemoryError`: Too little memory for this input.
-* `RuntimeError`: Conversion or export failed.
+* `RuntimeError`: Conversion, export, a data shard, or the merge failed. Finished shard jobs are kept; run the same call again to build only the rest.
 
 ### Example
 
@@ -839,6 +862,46 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 ... )
 >>> sorted(report)
 ['convert', 'export']
+```
+
+## `shard_job`
+
+```python
+shard_job(
+    dir: str | os.PathLike[str],
+    job: str,
+    *,
+    workers: int | None = None,
+    memory_limit: int | None = None,
+) -> ShardJobReport | ShardMergeReport
+```
+
+Run one job of a prepared sharded build.
+
+Prepare the build with `convert(shards=N, shard_prepare=True)`. Run `"coarse"` first, then the data shards in any order, then `"merge"`. A coarse job or data shard that has already finished does nothing. The merge removes the build directory, so it runs once. The build directory, the input, and the output must be on storage that every job can reach.
+
+### Parameters
+
+* `dir`: Build directory.
+* `job`: `"coarse"`, a data shard such as `"shard-0000"` or its index `"0"`, or `"merge"`. `PreparedShards` lists them.
+* `workers`: Worker threads for this job. By default, the build's own setting.
+* `memory_limit`: Memory limit for this job, in bytes. By default, the build's own setting.
+
+### Returns
+
+`ShardJobReport | ShardMergeReport`: A `ShardJobReport`, or a `ShardMergeReport` for the merge.
+
+### Raises
+
+* `ConfigError`: An unknown keyword or job, a bad value, or a directory that holds no build of this tylertoo version.
+* `RuntimeError`: The job failed, or one that must come first has not finished.
+
+### Example
+
+```python
+>>> build = convert("in.parquet", "out.pmtiles", shards=4, shard_prepare=True)
+>>> for job in build["jobs"]:
+...     report = shard_job(build["dir"], job)
 ```
 
 ## Report types
@@ -853,11 +916,10 @@ class OverviewReport(TypedDict):
     source_losses: list[SourceLoss] | SpilledSourceLosses
     input_rows: int
     source_row_ranges: list[tuple[int, int]]
-    mode: Literal['duplicating', 'partitioning']
     levels: list[LevelReport]
     skipped_empty_levels: list[SkippedLevel]
     input_features: int
-    total_rows: int
+    drawn_features: int
     total_vertices: int
     total_compressed_bytes: int
     row_groups_total: int
@@ -874,10 +936,12 @@ class OverviewReport(TypedDict):
     effective_max_row_group_size: int | None
 ```
 
+* `drawn_features`: Features that draw at each level, summed over the levels. The file holds each feature once.
+* `total_compressed_bytes`: Compressed size of all the output's columns.
 * `skipped_empty_levels`: Planned levels with nothing visible.
 * `row_groups_read`: Row groups selected by `bbox` and `filter`.
 * `antimeridian_suspect_features`: Features wider than 180° of longitude, usually a broken antimeridian crossing.
-* `out_of_range_features`: Features dropped or clipped because their coordinates are outside the valid range. Longitude past ±180° but within ±540° wraps and is not counted.
+* `out_of_range_features`: Features dropped or clipped because their coordinates are outside the valid range. Longitude past ±180° but within ±540° wraps and is not counted. For EPSG:3857, y is valid up to 89.9° latitude.
 * `unprojectable_features`: Features beyond ±85.05° latitude, which Web Mercator cannot tile.
 * `wrapped_features`: Features past ±180° longitude but within ±540°, drawn wrapped across the antimeridian. Expected for 0..360 data; otherwise the declared CRS may be wrong. Not a loss.
 * `crs_assumed_wgs84`: True when the input declared no CRS and lon/lat WGS84 was assumed. If the coordinates are not lon/lat degrees, the output is misplaced.
@@ -903,6 +967,7 @@ class Diagnostic(TypedDict):
     input: NotRequired[str]
     total: NotRequired[int]
     levels: NotRequired[list[int]]
+    zooms: NotRequired[list[int]]
     gsd_min: NotRequired[float]
     gsd_max: NotRequired[float]
     input_features: NotRequired[int]
@@ -953,6 +1018,12 @@ class LevelReport(TypedDict):
     compressed_bytes: int
 ```
 
+* `level`: Position among the levels that draw something, from 0, the coarsest.
+* `feature_count`: Features that draw at this level.
+* `vertex_count`: Vertices of their geometries at this level.
+* `uncompressed_bytes`: Size of the level's own columns: its geometry and per-level values.
+* `compressed_bytes`: Compressed size of the same columns.
+
 ### `SkippedLevel`
 
 A planned level omitted because no features are visible.
@@ -998,7 +1069,6 @@ Exported tile counts and encoding diagnostics.
 class ExportReport(TypedDict):
     diagnostics: list[Diagnostic]
     source_losses: list[SourceLoss] | SpilledSourceLosses
-    mode: str
     min_zoom: int
     max_zoom: int
     zooms: list[ZoomReport]
@@ -1015,10 +1085,10 @@ class ExportReport(TypedDict):
     variable_depth: VariableDepthReport | None
 ```
 
-* `oversized_tiles`: Tiles that exceeded a size limit and triggered size reduction.
-* `over_limit_tiles`: Tiles the size valve could not bring under the limit, including one-feature tiles; written as is. Unlike `oversized_tiles`, counts tiles still over the limit, not all tiles that triggered size reduction. The report prints one summary line for these tiles; its `tiles_over_limit` diagnostic lists the largest ten (`z`, `x`, `y`, compressed `bytes`) under `largest`. Under `size_valve="merge"`, in a tile of lines or polygons, only a lone feature still over the cap at the extent floor is written over it, with a warning. Merged features are never split into their sources. `merged_tiles` counts tiles whose lone survivor is merged.
-* `merged_features`: Tile features merged into a neighbor to fit a size limit (`size_valve="merge"`).
-* `valve_dropped_features`: Tile features dropped to fit a size limit.
+* `oversized_tiles`: Tiles that exceeded a size limit and triggered size reduction. The build prints one line with the features joined and left out, and options to keep more.
+* `over_limit_tiles`: Tiles the size valve could not bring under the limit; written as is. Unlike `oversized_tiles`, counts tiles still over the limit, not all tiles that triggered size reduction. The report prints one summary line for these tiles; its `tiles_over_limit` diagnostic lists the largest ten (`z`, `x`, `y`, compressed `bytes`) under `largest`. Under `size_valve="merge"`, in a tile of lines or polygons, only a lone feature still over the cap at the extent floor is written over it, with a warning. Merged features are never split into their sources. `merged_tiles` counts tiles whose lone survivor is merged.
+* `merged_features`: Tile features absorbed into surviving groups (`size_valve="merge"`). Groups join nearby lines or polygons with similar values and keep one member's ID and columns. Always 0 with `size_valve="drop"`.
+* `valve_dropped_features`: Tile features dropped to fit a size limit, including sources carried by dropped merges. The merge valve drops features only when joining, a coarser grid, and dissolving polygon borders do not suffice.
 * `encode_dropped_features`: Features removed by clipping. A nonzero count logs a warning for lost content.
 * `encode_quantized_features`: Features that collapsed at the tile extent, usually harmless edge slivers.
 * `skipped_property_columns`: Columns MVT cannot encode, such as binary. Struct, list, and map columns become JSON strings.
@@ -1043,9 +1113,6 @@ class ZoomReport(TypedDict):
     valve_dropped_features: int
     max_valve_passes: int
     valve_passes: int
-    fill_polygons: int
-    fill_vertices: int
-    fill_shed: int
     stopped_tiles: int
     reduced_extent_tiles: int
     min_reduced_extent: int | None
@@ -1053,10 +1120,10 @@ class ZoomReport(TypedDict):
     dropped_merged_sources: int
 ```
 
-* `reduced_extent_tiles`: Tiles written at a coarser grid by the merge valve.
-* `min_reduced_extent`: Smallest grid used for those tiles; None otherwise.
+* `reduced_extent_tiles`: Tiles drawn on a coarser grid by the merge valve.
+* `min_reduced_extent`: Coarsest grid used for those tiles; None otherwise.
 * `dropped_merged_features`: Whole merged features shed at the extent floor.
-* `dropped_merged_sources`: Source features carried by those dropped merges.
+* `dropped_merged_sources`: Source features carried by those dropped merges, also counted in `valve_dropped_features`.
 * `stopped_tiles`: Tiles at this zoom that end their branch, with nothing stored below (`variable_depth=True`); 0 otherwise.
 
 ### `SkippedPropertyColumn`
@@ -1237,7 +1304,7 @@ class LayeredConvertReport(TypedDict):
 * `empty_layers`: Layers whose features all generalized or filtered away, left out of the archive.
 * `filtered_rows`: Input rows `filter` or `bbox` dropped before the split, in no layer.
 * `total_tiles`: Distinct tiles in the merged archive.
-* `diagnostics`: The merge's own diagnostics.
+* `diagnostics`: The merge's own diagnostics, and those of the layers in `empty_layers`.
 
 ### `LayerReport`
 
@@ -1255,6 +1322,86 @@ class LayerReport(TypedDict):
 * `input_rows`: Input rows routed to this layer, after `filter` and `bbox`. Row numbers in the layer's reports count these rows, in input order.
 * `convert`: The layer's overview conversion.
 * `export`: The layer's PMTiles export.
+
+### `ShardedConvertReport`
+
+The report of a `convert(shards=...)` run.
+
+```python
+class ShardedConvertReport(TypedDict):
+    jobs: list[ShardJobReport]
+    merge: ShardMergeReport
+    diagnostics: list[Diagnostic]
+    duration_secs: float
+```
+
+* `jobs`: Coarse job first, then data shards in index order. Jobs finished by an earlier run report what they did then.
+* `merge`: Merge report, with the output's tile counts.
+* `diagnostics`: Combined job warnings and counters.
+* `duration_secs`: Wall-clock seconds for this call.
+
+### `ShardJobReport`
+
+One job of a `convert(shards=...)` run.
+
+```python
+class ShardJobReport(TypedDict):
+    job: str
+    tiles: int
+    duration_secs: float
+    diagnostics: list[Diagnostic]
+```
+
+* `job`: `"coarse"`, or `"shard-"` followed by the shard's index.
+* `tiles`: Tiles in the job's archive.
+* `duration_secs`: Wall-clock seconds in the run that built this job.
+* `diagnostics`: The job's warnings and counters.
+
+### `ShardMergeReport`
+
+The merge of a `convert(shards=...)` run.
+
+```python
+class ShardMergeReport(TypedDict):
+    inputs: int
+    tiles_total: int
+    per_zoom_tile_counts: dict[int, int]
+    min_zoom: int
+    max_zoom: int
+    unique_tiles: int
+    bytes_written: int
+    inputs_without_bounds: list[str]
+    metadata: PublicationMetadata
+    metadata_conflicts: list[str]
+    inputs_without_metadata: list[str]
+    duration_secs: float
+```
+
+* `inputs`: Number of archives merged.
+* `tiles_total`: Tiles in the output, counting each tile location.
+* `per_zoom_tile_counts`: Tile counts keyed by zoom.
+* `min_zoom`: Coarsest zoom declared by inputs that hold tiles.
+* `max_zoom`: Finest zoom declared by inputs that hold tiles.
+* `unique_tiles`: Distinct tile bodies written.
+* `bytes_written`: Bytes of tile data in the output.
+* `inputs_without_bounds`: Inputs with no usable bounds, excluded from the output's bounds.
+* `metadata`: Publication metadata written to the output.
+* `metadata_conflicts`: Name or description fields that inputs disagree on, left out of the output.
+* `inputs_without_metadata`: Inputs with absent or invalid JSON metadata, which pass on no credit.
+* `duration_secs`: Wall-clock seconds for the merge.
+
+### `PreparedShards`
+
+What `convert(shard_prepare=True)` prepared.
+
+```python
+class PreparedShards(TypedDict):
+    dir: str
+    jobs: list[str]
+```
+
+* `dir`: Path of the build directory.
+* `jobs`: Jobs to pass to `shard_job()`: the coarse job, the data shards, then the merge.
 
 ## Errors
 

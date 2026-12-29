@@ -1,10 +1,8 @@
 //! Input-source abstraction: local files or remote objects (issue #210).
 //!
-//! The overview converter historically opened its input with
-//! [`std::fs::File`]. This module generalizes that to an [`InputSource`]
-//! that can also point at an object in remote storage (`s3://`, `https://`,
-//! `http://`, `gs://`), served to the existing *synchronous* parquet reader
-//! plumbing through the [`tylertoo_io::ChunkReader`] trait:
+//! An input is an [`InputSource`]: a local file, or an object in remote storage
+//! (`s3://`, `https://`, `http://`, `gs://`) served to the *synchronous*
+//! parquet reader plumbing through the [`tylertoo_io::ChunkReader`] trait:
 //!
 //! - the parquet footer is fetched with range requests,
 //! - each column chunk of each *selected* row group is fetched as ONE byte
@@ -38,11 +36,16 @@
 //! - **L3**, one network range request, taken only on the first touch of a
 //!   chunk.
 //!
-//! See `docs/remote-reads.md` for the fetch-count implications.
+//! See the `ENVIRONMENT` const in `environment.rs` for the staging controls.
 //!
 //! Remote support is compiled behind the `remote` cargo feature; the CLI and
 //! Python bindings enable it by default. Without the feature, URL inputs
 //! fail with a clear `InputError::RemoteDisabled` error.
+
+// Environment variable names are shared with the generated reference.
+pub(crate) const CONCURRENCY_VAR: &str = "TYLERTOO_STAGING_CONCURRENCY";
+pub(crate) const MEM_BUDGET_VAR: &str = "TYLERTOO_STAGING_MEM_BUDGET_BYTES";
+pub(crate) const COALESCE_VAR: &str = "TYLERTOO_STAGING_COALESCE_BYTES";
 
 use std::fs::File;
 use std::io::Read;
@@ -110,6 +113,17 @@ pub enum InputError {
         /// The underlying Parquet error.
         #[doc(hidden)]
         error: ParquetError,
+    },
+    /// The input is an overview file that is no source. Its format is older than
+    /// this build reads, so its rows repeat each feature once per level, or a
+    /// job of a sharded build kept it, so it holds only a part of the features.
+    #[error("{input}: {reason}")]
+    #[non_exhaustive]
+    OldOverview {
+        /// Display name of the input (path or URL).
+        input: String,
+        /// What is wrong with the file, and what to do.
+        reason: String,
     },
     /// The input looks like a URL but uses a scheme we do not support.
     #[error(
@@ -281,7 +295,7 @@ pub struct FetchStats {
 /// disk spill, and cached footer of the original.
 #[derive(Debug, Clone)]
 pub enum InputSource {
-    /// A local filesystem path (the historical behavior).
+    /// A local filesystem path.
     Local(PathBuf),
     /// A remote object read over range requests.
     #[cfg(feature = "remote")]
@@ -481,6 +495,55 @@ impl InputSource {
         }
     }
 
+    /// Drop everything a remote part's disk spill holds (#219), freeing its
+    /// disk space at once (the spill file is anonymous). Later reads fetch
+    /// over the network, or from whatever is staged next. No-op for a local
+    /// file. Rolling staging ([`crate::input_set::ConvertSource::rolling_stage_window`])
+    /// calls this once a read has finished with a part.
+    pub(crate) fn release_spill(&self) {
+        match self {
+            InputSource::Local(_) => {}
+            #[cfg(feature = "remote")]
+            InputSource::Remote(r) => r.release_spill(),
+        }
+    }
+
+    /// Set (or clear, with `None`) this part's rolling-staging window: see
+    /// [`crate::input_set::ConvertSource::set_rolling_stage_window`]. No-op
+    /// for a local file.
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(clippy::unused_self, reason = "only a remote part stages")
+    )]
+    pub(crate) fn set_rolling_stage_window(&self, window: Option<u64>) {
+        #[cfg(not(feature = "remote"))]
+        let _ = window;
+        #[cfg(feature = "remote")]
+        if let InputSource::Remote(r) = self {
+            r.set_rolling_stage_window(window);
+        }
+    }
+
+    /// This part's rolling-staging window, `None` for a local file or when
+    /// pass 0 stages the whole read up front.
+    pub(crate) fn rolling_stage_window(&self) -> Option<u64> {
+        match self {
+            InputSource::Local(_) => None,
+            #[cfg(feature = "remote")]
+            InputSource::Remote(r) => r.rolling_stage_window(),
+        }
+    }
+
+    /// Bytes this part's disk spill currently reserves (test seam).
+    #[cfg(test)]
+    pub(crate) fn spill_bytes(&self) -> u64 {
+        match self {
+            InputSource::Local(_) => 0,
+            #[cfg(feature = "remote")]
+            InputSource::Remote(r) => r.spill_bytes(),
+        }
+    }
+
     /// Drop a remote object's decoded footer (#815); a later open re-parses
     /// it, from the kept encoded tail when there is one.
     pub(crate) fn release_footer(&self) {
@@ -553,6 +616,7 @@ impl InputSource {
                 let remote = r.plan_staging(selected, roots)?;
                 Ok(PartStaging {
                     bytes_to_stage: remote.bytes_to_stage(),
+                    bytes_to_fetch: remote.bytes_to_fetch(),
                     requests: remote.request_count(),
                     largest_request: remote.largest_request(),
                     remote,
@@ -649,6 +713,7 @@ pub(crate) struct StagingReport {
 #[derive(Debug, Default)]
 pub(crate) struct PartStaging {
     bytes_to_stage: u64,
+    bytes_to_fetch: u64,
     requests: usize,
     largest_request: u64,
     #[cfg(feature = "remote")]
@@ -656,6 +721,12 @@ pub(crate) struct PartStaging {
 }
 
 impl PartStaging {
+    /// Bytes of the requests still to make: [`Self::bytes_to_stage`] less
+    /// what the spill already holds.
+    pub(crate) fn bytes_to_fetch(&self) -> u64 {
+        self.bytes_to_fetch
+    }
+
     /// Compressed bytes of the column chunks this part stages: the selected
     /// row groups' projected chunks, whether or not an earlier staging
     /// already spilled some of them. It is the part's spill footprint, and
@@ -975,6 +1046,9 @@ fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
 }
 
 #[cfg(feature = "remote")]
+mod s3_credentials;
+
+#[cfg(feature = "remote")]
 pub(crate) mod remote {
     //! Remote object-store backend (`remote` feature).
 
@@ -984,9 +1058,10 @@ pub(crate) mod remote {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use bytes::Bytes;
-    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
+    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
     use object_store::client::{
         HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
     };
@@ -996,13 +1071,13 @@ pub(crate) mod remote {
     // ObjectStoreExt: object_store 0.14 moved `get_range` and `head` off the
     // base trait onto an extension trait.
     use object_store::{
-        ClientConfigKey, ClientOptions, CredentialProvider, GetOptions, ObjectStore,
-        ObjectStoreExt, ObjectStoreScheme,
+        ClientConfigKey, ClientOptions, GetOptions, ObjectStore, ObjectStoreExt, ObjectStoreScheme,
     };
     use tylertoo_io::ParquetError;
     use tylertoo_io::ReaderMetadata;
     use url::Url;
 
+    use super::s3_credentials::{error_chain, not_configured, CachedCredentials};
     use super::{param_name, redact_query, FetchStats, InputError, InputReader};
 
     /// Readahead for the *sequential* read path
@@ -1115,7 +1190,8 @@ pub(crate) mod remote {
     /// prefix listing and its N per-part sources, or N `--files-from`
     /// manifest entries in the same bucket, all share one store instance
     /// (the AWS credential chain probe in [`build_s3`] is otherwise paid
-    /// per part).
+    /// per part). Inputs that connect at once wait for the first one's store
+    /// (#954); other origins are not held up.
     pub(crate) fn store_and_location(
         url_str: &str,
     ) -> Result<(Arc<dyn ObjectStore>, ObjectPath), InputError> {
@@ -1150,19 +1226,47 @@ pub(crate) mod remote {
             .query()
             .filter(|_| matches!(scheme, ObjectStoreScheme::Http));
         let key = url[..url::Position::BeforePath].to_ascii_lowercase();
-        let stores = STORES.get_or_init(Default::default);
         let env = store_env();
-        if let Some((_, store)) = stores
+        // Read before a slot is locked, because it logs: a logger (Python's)
+        // could re-enter a conversion of the same origin.
+        let overrides = effective_client_overrides();
+        // One slot per origin, so a changed environment replaces its store
+        // rather than growing the cache.
+        let slot = match query {
+            Some(_) => Arc::default(),
+            None => Arc::clone(
+                STORES
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(key.clone())
+                    .or_default(),
+            ),
+        };
+        let arrived = Instant::now();
+        let mut slot = slot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .filter(|(built_from, _)| query.is_none() && *built_from == env)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, store)) = slot.store.as_ref().filter(|(from, _)| *from == env) {
             return Ok((Arc::clone(store), location));
         }
-        let overrides = effective_client_overrides();
+        // Share a failure with the callers that waited through it: each would
+        // sit out the same credential timeout in turn. Later ones try again.
+        if let Some((_, _, message)) = slot
+            .failure
+            .as_ref()
+            .filter(|(ended, from, _)| *ended >= arrived && *from == env)
+        {
+            return Err(InputError::RemoteConfig(message.clone()));
+        }
+        let mut warning = None;
         let store: Arc<dyn ObjectStore> = match scheme {
-            ObjectStoreScheme::AmazonS3 => build_s3(&url)?,
+            ObjectStoreScheme::AmazonS3 => {
+                build_s3(&url, &overrides, &mut warning).map_err(|message| {
+                    slot.failure = Some((Instant::now(), env.clone(), message.clone()));
+                    InputError::RemoteConfig(message)
+                })?
+            }
             ObjectStoreScheme::GoogleCloudStorage => Arc::new(
                 overrides
                     .iter()
@@ -1200,20 +1304,25 @@ pub(crate) mod remote {
                 })
             }
         };
-        // A concurrent resolve may have raced us; either instance works,
-        // last insert wins. One entry per origin, so a changed environment
-        // replaces its store rather than growing the cache.
-        if query.is_none() {
-            stores
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, (env, Arc::clone(&store)));
+        slot.store = Some((env, Arc::clone(&store)));
+        drop(slot);
+        if let Some(warning) = warning {
+            log::warn!("{warning}");
         }
         Ok((store, location))
     }
 
-    /// Cached stores per origin, each with the [`store_env`] that built it.
-    type StoreCache = std::collections::HashMap<String, (StoreEnv, Arc<dyn ObjectStore>)>;
+    /// One [`StoreSlot`] per origin, locked while its store is built.
+    type StoreCache = std::collections::HashMap<String, Arc<Mutex<StoreSlot>>>;
+
+    /// An origin's store and its last failed build, each with the
+    /// [`store_env`] it was built from.
+    #[derive(Default)]
+    struct StoreSlot {
+        store: Option<(StoreEnv, Arc<dyn ObjectStore>)>,
+        /// When it ended, and why.
+        failure: Option<(Instant, StoreEnv, String)>,
+    }
 
     /// The variables a store or client was built from: see [`store_env`].
     type StoreEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
@@ -1262,6 +1371,14 @@ pub(crate) mod remote {
             key.as_ref().to_ascii_uppercase()
         );
         true
+    }
+
+    /// Whether a valid `object_store` boolean option is on, in its syntax.
+    fn config_flag(value: &str) -> bool {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes" | "y"
+        )
     }
 
     /// Mirror the reachable `ClientOptions` settings: `object_store`'s client
@@ -1315,12 +1432,8 @@ pub(crate) mod remote {
             keys.dedup();
             for key in keys {
                 let Some(value) = value(key) else { continue };
-                // Match object_store's boolean syntax (values have already
-                // been validated by client_overrides).
-                let enabled = matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "1" | "true" | "on" | "yes" | "y"
-                );
+                // Values have already been validated by client_overrides.
+                let enabled = config_flag(&value);
                 builder = match key {
                     AllowHttp => builder.https_only(!enabled),
                     NoSystemCertificates if enabled => builder.tls_certs_only(std::iter::empty()),
@@ -1684,17 +1797,12 @@ pub(crate) mod remote {
                 ranges.sort_by_key(|r| r.start);
                 ranges
             });
-            // Size the chunk-cache eviction budget to the largest row group's
-            // working set (#261). The arrow reader interleaves a row group's
-            // projected column chunks across batches, so if their combined size
-            // exceeds the cache the reader thrashes — a chunk is evicted and
-            // re-fetched on the next batch. A remote input whose geometry
-            // column chunk alone dwarfs the 256 MiB floor then re-fetches that
-            // chunk on every page read (measured 96× on fieldmaps-adm4, whose
-            // 3 row groups each carry a 1.3 GiB geometry chunk). Holding one
-            // row group's chunks resident bounds the fetch to ≈ 1× per pass;
-            // memory stays O(largest row group), which the whole-chunk fetch
-            // already materializes to serve a range.
+            // Size the chunk-cache eviction budget to the largest row group's working
+            // set (#261). The arrow reader interleaves a row group's projected column
+            // chunks across batches, so if their combined size exceeds the cache, a
+            // chunk is evicted and re-fetched on the next batch. Memory stays O(largest
+            // row group), which the whole-chunk fetch already materializes to serve a
+            // range.
             let max_row_group: u64 = metadata
                 .metadata()
                 .row_groups()
@@ -1733,6 +1841,46 @@ pub(crate) mod remote {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .dir = dir.map(Path::to_path_buf);
+        }
+
+        /// See [`super::InputSource::set_rolling_stage_window`].
+        #[cfg_attr(not(feature = "remote"), allow(clippy::unused_self))]
+        pub(crate) fn set_rolling_stage_window(&self, window: Option<u64>) {
+            self.spill
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rolling_window = window;
+        }
+
+        /// See [`super::InputSource::rolling_stage_window`].
+        pub(crate) fn rolling_stage_window(&self) -> Option<u64> {
+            self.spill
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rolling_window
+        }
+
+        /// See [`super::InputSource::spill_bytes`].
+        #[cfg(test)]
+        pub(crate) fn spill_bytes(&self) -> u64 {
+            self.spill
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write_offset
+        }
+
+        /// See [`super::InputSource::release_spill`]. Keeps the spill's
+        /// directory, window and disabled state; drops the file (freeing its
+        /// space) and every chunk it indexed, staged or still landing.
+        pub(crate) fn release_spill(&self) {
+            let mut spill = self
+                .spill
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            spill.file = None;
+            spill.index.clear();
+            spill.pending.clear();
+            spill.write_offset = 0;
         }
 
         /// Parse (and cache) the footer, returning the shared metadata.
@@ -2158,11 +2306,19 @@ pub(crate) mod remote {
     /// Build an S3 store for `url` with the standard AWS credential chain
     /// (env, shared config/credentials incl. `AWS_PROFILE`, SSO, IMDS —
     /// what DuckDB's `credential_chain` provider and gpio users expect).
-    /// If the chain resolves no credentials the store falls back to
-    /// unsigned requests, so public buckets work anonymously.
-    fn build_s3(url: &Url) -> Result<Arc<dyn ObjectStore>, InputError> {
+    /// If the chain has nothing configured the store falls back to unsigned
+    /// requests, so public buckets work anonymously; `AWS_SKIP_SIGNATURE=true`
+    /// asks for that without consulting the chain.
+    /// The caller logs `warning`, once the store's slot is unlocked. An error
+    /// is a message naming the bucket, since every input there shares it.
+    fn build_s3(
+        url: &Url,
+        overrides: &[(ClientConfigKey, String)],
+        warning: &mut Option<String>,
+    ) -> Result<Arc<dyn ObjectStore>, String> {
         use aws_credential_types::provider::ProvideCredentials;
 
+        let bucket = &url[..url::Position::BeforePath];
         // `from_env` honors explicit AWS_* env overrides (region, endpoint,
         // static keys); `with_url` extracts the bucket (and, for
         // virtual-hosted https URLs, the region embedded in the host).
@@ -2181,40 +2337,51 @@ pub(crate) mod remote {
             sdk_config.region().map(AsRef::as_ref),
             custom_endpoint_configured(),
         ) else {
-            return Err(InputError::RemoteConfig(format!(
-                "no AWS region configured for {url}: set AWS_REGION (e.g. \
+            return Err(format!(
+                "no AWS region configured for {bucket}: set AWS_REGION (e.g. \
                  AWS_REGION=us-east-2) or add a region to your AWS profile"
-            )));
+            ));
         };
         builder = builder.with_region(region);
 
-        // Credentials: probe the chain once; if it resolves, install a
-        // refreshing bridge provider (SSO/STS credentials expire), else go
-        // unsigned for public buckets.
-        let mut anonymous = true;
-        if let Some(provider) = sdk_config.credentials_provider() {
-            match runtime().block_on(provider.provide_credentials()) {
-                Ok(_) => {
-                    builder = builder.with_credentials(Arc::new(SdkCredentialBridge(provider)));
-                    anonymous = false;
-                }
-                Err(e) => {
-                    log::warn!(
-                        "no AWS credentials resolved ({e}); \
-                         falling back to unsigned (anonymous) S3 requests"
-                    );
-                }
+        // Credentials: load once here and refresh from there (SSO/STS
+        // credentials expire). Only a chain with nothing configured goes
+        // unsigned, for public buckets: any other failure is the user's to
+        // see, not to be turned into S3's "access denied" (#954).
+        let skip_signature = builder
+            .get_config_value(&AmazonS3ConfigKey::SkipSignature)
+            .is_some_and(|v| config_flag(&v));
+        let provider = sdk_config
+            .credentials_provider()
+            .filter(|_| !skip_signature);
+        builder = match provider.map(|p| (runtime().block_on(p.provide_credentials()), p)) {
+            Some((Ok(first), provider)) => {
+                builder.with_credentials(Arc::new(CachedCredentials::new(provider, &first)))
             }
-        }
-        if anonymous {
-            builder = builder.with_skip_signature(true);
-        }
-        for (k, v) in effective_client_overrides() {
-            builder = builder.with_config(AmazonS3ConfigKey::Client(k), v);
+            Some((Err(e), _)) if !not_configured(&e) => {
+                return Err(format!(
+                    "cannot load AWS credentials for {bucket}: {}. If the bucket is \
+                     public, set AWS_SKIP_SIGNATURE=true to read it without \
+                     credentials",
+                    error_chain(&e)
+                ));
+            }
+            Some((Err(e), _)) => {
+                *warning = Some(format!(
+                    "no AWS credentials resolved ({}); \
+                     falling back to unsigned (anonymous) S3 requests",
+                    error_chain(&e)
+                ));
+                builder.with_skip_signature(true)
+            }
+            None => builder.with_skip_signature(true),
+        };
+        for (k, v) in overrides {
+            builder = builder.with_config(AmazonS3ConfigKey::Client(*k), v);
         }
 
         Ok(Arc::new(builder.build().map_err(|e| {
-            InputError::RemoteConfig(format!("cannot configure S3 store for {url}: {e}"))
+            format!("cannot configure S3 store for {bucket}: {e}")
         })?))
     }
 
@@ -2226,6 +2393,9 @@ pub(crate) mod remote {
         env.or_else(|| sdk.map(str::to_owned))
             .or_else(|| custom_endpoint.then(|| "us-east-1".to_owned()))
     }
+
+    #[cfg(test)]
+    mod s3_tests;
 
     #[cfg(test)]
     mod region_tests {
@@ -2257,7 +2427,7 @@ pub(crate) mod remote {
     /// e.g. `TYLERTOO_HTTP_HTTP2_ONLY=true`, `TYLERTOO_HTTP_TIMEOUT=60s`) on
     /// every remote store, whatever the scheme, so one sweep knob works on
     /// both https and s3 hosts. Experimental, like the `TYLERTOO_STAGING_*`
-    /// knobs: see `docs/OVERVIEW_TUNING.md` ("Remote staging (env)").
+    /// knobs: see the `ENVIRONMENT` const in `environment.rs`.
     const CLIENT_VAR_PREFIX: &str = "TYLERTOO_HTTP_";
 
     /// Parse `TYLERTOO_HTTP_*` variables out of `vars` into client options,
@@ -2378,34 +2548,6 @@ pub(crate) mod remote {
         ))
     }
 
-    /// Bridges the AWS SDK credential chain (profiles, SSO, IMDS, ...) into
-    /// `object_store`'s credential provider, re-resolving on each request so
-    /// expiring credentials refresh (the SDK chain caches internally).
-    #[derive(Debug)]
-    struct SdkCredentialBridge(aws_credential_types::provider::SharedCredentialsProvider);
-
-    #[async_trait::async_trait]
-    impl CredentialProvider for SdkCredentialBridge {
-        type Credential = AwsCredential;
-
-        async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-            use aws_credential_types::provider::ProvideCredentials;
-            let creds =
-                self.0
-                    .provide_credentials()
-                    .await
-                    .map_err(|e| object_store::Error::Generic {
-                        store: "S3",
-                        source: Box::new(e),
-                    })?;
-            Ok(Arc::new(AwsCredential {
-                key_id: creds.access_key_id().to_string(),
-                secret_key: creds.secret_access_key().to_string(),
-                token: creds.session_token().map(str::to_string),
-            }))
-        }
-    }
-
     /// Floor for the per-reader column-chunk fetch cache. The true working set
     /// is one row group's compressed column chunks (the arrow reader
     /// interleaves the columns of the row group it is decoding), so
@@ -2454,7 +2596,7 @@ pub(crate) mod remote {
     /// overridable through a `TYLERTOO_STAGING_*` environment variable so the
     /// #290 parameter sweep can vary them per run without rebuilding.
     /// Experimental sweep knobs, not stable API — see
-    /// `docs/OVERVIEW_TUNING.md` ("Remote staging (env)").
+    /// the `ENVIRONMENT` const in `environment.rs`.
     ///
     /// The knobs change I/O *scheduling* only (how many range requests are in
     /// flight at once, and where one request ends and the next begins): the
@@ -2465,14 +2607,14 @@ pub(crate) mod remote {
     mod staging_tunables {
         use super::{STAGE_COALESCE_WINDOW, STAGE_MAX_CONCURRENCY, STAGE_MEM_BUDGET};
 
+        /// Override for [`STAGE_COALESCE_WINDOW`], in bytes.
+        pub(super) use crate::input::COALESCE_VAR;
         /// Override for [`STAGE_MAX_CONCURRENCY`]: ceiling on in-flight
         /// row-group spans.
-        pub(super) const CONCURRENCY_VAR: &str = "TYLERTOO_STAGING_CONCURRENCY";
+        pub(super) use crate::input::CONCURRENCY_VAR;
         /// Override for [`STAGE_MEM_BUDGET`]: transient-memory budget, in
         /// bytes (same unit as `TYLERTOO_AUTO_MEM_LIMIT_BYTES`).
-        pub(super) const MEM_BUDGET_VAR: &str = "TYLERTOO_STAGING_MEM_BUDGET_BYTES";
-        /// Override for [`STAGE_COALESCE_WINDOW`], in bytes.
-        pub(super) const COALESCE_VAR: &str = "TYLERTOO_STAGING_COALESCE_BYTES";
+        pub(super) use crate::input::MEM_BUDGET_VAR;
 
         /// Hard ceiling on the concurrency override: each in-flight span is a
         /// task holding a whole row group's bytes, so an absurd value is a
@@ -2486,8 +2628,7 @@ pub(crate) mod remote {
         /// bomb rather than a sweep point.
         pub(super) const COALESCE_MAX: u64 = 1024 * 1024 * 1024;
 
-        /// The resolved staging knobs. Defaults are the constants that were
-        /// hardcoded before #290's minimum landed.
+        /// The resolved staging knobs.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(super) struct StagingTunables {
             /// Ceiling on in-flight row-group spans ([`CONCURRENCY_VAR`]).
@@ -2843,6 +2984,14 @@ pub(crate) mod remote {
             self.bytes_to_stage
         }
 
+        /// See [`super::PartStaging::bytes_to_fetch`].
+        pub(crate) fn bytes_to_fetch(&self) -> u64 {
+            self.requests
+                .iter()
+                .map(|r| r.span.end - r.span.start)
+                .fold(0, u64::saturating_add)
+        }
+
         /// See [`super::PartStaging::request_count`].
         pub(crate) fn request_count(&self) -> usize {
             self.requests.len()
@@ -2910,13 +3059,10 @@ pub(crate) mod remote {
     /// Stage several remote parts' plans at once (pass 0, #727 §2).
     ///
     /// Every request of every part goes into ONE queue, in part then file
-    /// order, so concurrency spans parts: a prefix of many small parts no
-    /// longer pays one round trip per part in series. A request is admitted
+    /// order, so concurrency spans parts. A request is admitted
     /// while fewer than the concurrency ceiling are in flight and the bytes
     /// in flight stay within the memory budget, and always when nothing is
     /// in flight (so a request larger than the budget still runs, alone).
-    /// This replaces the per-part `budget / largest span` concurrency, under
-    /// which one large span throttled every other span of its part.
     /// `budget` (a memory-budget grant, #788, or
     /// [`super::unbudgeted_stage_admission`]) is the admission's byte budget.
     pub(crate) fn stage_parts(
@@ -3079,10 +3225,9 @@ pub(crate) mod remote {
     /// The in-memory [`ChunkCache`] holds only one row group's working set, so
     /// across the streaming pipeline's multiple passes (assign, coarse levels,
     /// finest streamed last) a chunk evicted from memory is otherwise
-    /// re-fetched over the network — paying remote bandwidth 2–3× for the bulk
-    /// of the file (measured 3.0× on fieldmaps-adm4). Spilling every fetched
-    /// chunk to a local temp file and draining re-reads from disk bounds remote
-    /// traffic to ≈1× the object, regardless of pass or level count.
+    /// re-fetched over the network. Spilling every fetched chunk to a local
+    /// temp file and draining re-reads from disk bounds remote traffic to ≈1×
+    /// the object, regardless of pass or level count.
     ///
     /// The temp file is anonymous ([`tempfile::tempfile`]): it is unlinked on
     /// creation, so it never appears in the filesystem and the OS reclaims its
@@ -3113,6 +3258,11 @@ pub(crate) mod remote {
         /// missing bytes. A chunk joins `index` only once all of its pieces
         /// have landed.
         pending: std::collections::HashMap<u64, PendingChunk>,
+        /// Rolling staging's window in bytes (`None`: pass 0 stages the whole
+        /// read up front). Kept here, beside the spill directory, because it
+        /// is a property of how this part's spill is used; see
+        /// `ConvertSource::set_rolling_stage_window`.
+        rolling_window: Option<u64>,
     }
 
     /// A chunk whose pieces are still landing (#727 §1): its reserved slot
@@ -3292,9 +3442,7 @@ pub(crate) mod remote {
     /// `cap` is the eviction budget. It starts at the [`CHUNK_CACHE_MAX_BYTES`]
     /// floor and is raised at open time to the largest row group's working set
     /// ([`RemoteSource::open_builder`]) so that a row group whose column chunks
-    /// exceed the floor is never evicted mid-read — the fix for issue #261,
-    /// where a >256 MiB geometry chunk was evicted on insert and re-fetched
-    /// on every page read (measured 96× re-fetch on a vertex-heavy input).
+    /// exceed the floor is never evicted mid-read (#261).
     #[derive(Debug)]
     struct ChunkCache {
         entries: std::collections::HashMap<u64, (Range<u64>, Bytes)>,
@@ -5193,8 +5341,7 @@ mod tests {
         assert!(msg.contains("s3://"), "message lists alternatives: {msg}");
     }
 
-    /// #452: a missing input used to surface as a bare "io error: No such
-    /// file or directory", with nothing saying which file.
+    /// #452: the error for a missing input says which file.
     #[test]
     fn opening_a_missing_file_names_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -5638,12 +5785,9 @@ mod tests {
             buf
         }
 
-        /// #261 regression: when a row group's working set exceeds the chunk
-        /// cache floor, a single in-order read must still move ≈ the object's
-        /// bytes, not re-fetch the wide column per page. With a tiny `cap_base`
-        /// the pre-fix cache evicted the wide chunk on insert and re-fetched it
-        /// on every page read (measured 96× on a vertex-heavy input); the
-        /// footer-sized cap keeps the row group's chunks resident.
+        /// #261 regression: when a row group's working set exceeds the chunk cache
+        /// floor, a single in-order read must still move ≈ the object's bytes, not
+        /// re-fetch the wide column per page.
         #[test]
         fn oversized_row_group_is_not_refetched_per_page() {
             let bytes = two_column_multipage_parquet(4096);
@@ -5669,14 +5813,8 @@ mod tests {
             );
         }
 
-        /// #219: across multiple passes over a remote input, each byte must
-        /// move over the network at most once. The streaming converter reads
-        /// the input several times (assign pass, coarse-level pass, finest
-        /// streamed last); the in-memory chunk cache holds only one row group's
-        /// working set, so without a local spill each pass re-fetches the bulk
-        /// of the file (measured 3.0× on fieldmaps-adm4). The disk spill drains
-        /// re-reads from local disk, bounding remote traffic to ≈1× the object
-        /// regardless of pass count. With a `cap_base` far below one row group
+        /// #219: across multiple passes over a remote input, each byte must move
+        /// over the network at most once. With a `cap_base` far below one row group
         /// the in-memory cache cannot bridge passes, so only the spill keeps the
         /// ratio down.
         #[test]

@@ -10,7 +10,7 @@
 //! artery. That ordering — chain first, gate/thin the *chains* — is the
 //! entire payoff.
 //!
-//! # Model (duplicating mode, non-canonical levels only)
+//! # Model (non-canonical levels only)
 //!
 //! Per overview level:
 //!
@@ -21,28 +21,23 @@
 //! 2. **Chain** segments within a group whose endpoints coincide, in two
 //!    phases: **exact** coordinate matching first (GSD-independent — the
 //!    dominant case, since OSM/Overture segments share exact node
-//!    coordinates), then a **snap** pass that joins the resulting chains'
+//!    coordinates), then an optional **snap** pass that joins the resulting chains'
 //!    free endpoints quantized to `snap_gsd_factor × GSD` grid cells
 //!    (closing sub-resolution digitization gaps). Both phases join nodes
-//!    of **degree 2** unconditionally — junctions (degree >= 3) terminate
-//!    chains by default, preserving network topology. Optionally
-//!    ([`CoalesceParams::junction_angle_deg`] > 0, default OFF per
-//!    maintainer render review), the incident pairs at a junction that
-//!    continue each other within that deviation of straight merge
-//!    best-pair first (stroke building).
+//!    of **degree 2** unconditionally. At junctions (degree >= 3), incident
+//!    pairs that continue each other within
+//!    [`CoalesceParams::junction_angle_deg`] of straight merge best-pair
+//!    first (default 60 degrees). Set the angle to 0 to stop at junctions.
 //! 3. The merged feature takes the attributes of its **highest-priority
 //!    member** (the same `Priority` order the cell-winner stage uses),
 //!    and records the number of merged source segments
 //!    (`coalesced_count`, 1 for unmerged).
-//! 4. The **visibility gate** and **cell-winner thinning** then run on the
+//! 4. The **visibility gate** and optional **cell-winner thinning** then run on the
 //!    merged chains (gate on the chain's bbox diagonal; one chain per
 //!    `line_thinning × GSD` grid cell, best `Priority` wins).
 //!
-//! The canonical level is NEVER coalesced (spec §2.4 value fidelity), and
-//! coalescing is INERT in partitioning mode (merged geometries violate
-//! §2.3's feature-once / geometry-verbatim contract; spec §13.5).
-//! Coalescing is ON by default in the conversion options (maintainer
-//! render review 2026-07-03: defaults should look right), with an opt-out.
+//! The canonical level is NEVER coalesced (spec §2.3).
+//! Coalescing is ON by default in the conversion options, with an opt-out.
 //!
 //! # DIVERGENCE FROM TIPPECANOE
 //!
@@ -51,14 +46,10 @@
 //! path); its shared-node machinery protects junction vertices during
 //! simplification rather than building strokes. Our endpoint chaining
 //! through degree-2 nodes (plus angle-limited junction continuation)
-//! matches planetiler's `mergeLineStrings` behavior (the standard
-//! cartographic stroke-building operation), while keeping tippecanoe's
+//! is the standard cartographic stroke-building operation, while keeping tippecanoe's
 //! *philosophy*: never merge across attribute (class) boundaries,
-//! deterministic output. We also merge with a snap tolerance of one GSD —
-//! two endpoints
-//! closer than one ground sample are indistinguishable at the level — where
-//! planetiler uses exact matches after tile-grid quantization (an
-//! equivalent idea in tile space).
+//! deterministic output. By default, we join only exactly equal endpoints;
+//! an optional GSD-based snap pass can join nearby endpoints.
 //!
 //! # Determinism
 //!
@@ -76,34 +67,34 @@ use rayon::prelude::*;
 use super::assign::{
     sort_unstable_maybe_par, AssignConfig, AssignFeature, FeatureKind, Priority, SortDirection,
 };
-use super::level::Crs;
 
 /// Name of the merged-segment-count column written when coalescing is
 /// enabled (INT32, 1 for unmerged rows; always 1 at the canonical level).
 pub const COALESCED_COUNT_COLUMN: &str = "coalesced_count";
 
-/// Default endpoint snap tolerance, in GSD multiples: two endpoints within
-/// one ground sample distance are indistinguishable at the level.
-pub const DEFAULT_SNAP_GSD_FACTOR: f64 = 1.0;
+/// Default endpoint snap tolerance, in GSD multiples: 0 joins only
+/// exactly equal endpoints.
+pub const DEFAULT_SNAP_GSD_FACTOR: f64 = 0.0;
 
 /// Default junction continuation threshold, in degrees.
 ///
-/// **`0` = OFF** (strict degree-2 chaining): the maintainer's Portland junction-angle
-/// sweep (`corpus/data/bench/q3/portland-roads-junction{00,30}.pmtiles`,
-/// reviewed 2026-07-03) found strict degree-2 chaining renders better —
-/// junction continuation over-merges. The knob remains available
-/// (`--coalesce-junction-angle DEG`): at a junction (node degree >= 3)
-/// the pair of incident lines that best continue each other merge when
-/// their deviation from a straight continuation is at most the angle.
-pub const DEFAULT_JUNCTION_ANGLE_DEG: f64 = 0.0;
+/// At a junction (node degree >= 3), the pair of incident lines that best
+/// continue each other merge when their deviation from straight is at most
+/// 60 degrees. Set `--coalesce-junction-angle 0` for strict degree-2 chaining.
+pub const DEFAULT_JUNCTION_ANGLE_DEG: f64 = 60.0;
 
-/// Default per-level candidate-row ceiling above which coalescing is skipped.
+/// Default upper limit on candidate lines per level when no value is set.
 ///
-/// This is a bounded-memory guard; see `docs/OVERVIEW_TUNING.md`. Chaining
-/// needs the level's line geometries in memory at once; levels larger than
-/// this are near-canonical, where segments are individually visible and
-/// coalescing matters least.
-pub const DEFAULT_COALESCE_MAX_LEVEL_ROWS: usize = 2_000_000;
+/// Above 2,000,000 lines or 1.024 GB of modelled geometry, joining must also
+/// fit the run's memory allowance. `--profile bounded` stops at 2,000,000
+/// lines; `--profile speed` skips the memory check. A user-set limit replaces
+/// this ceiling and skips the memory check.
+pub const DEFAULT_COALESCE_MAX_LEVEL_ROWS: usize = 10_000_000;
+
+/// The ceiling a run that names none never goes below, and all it gets under
+/// `--profile bounded` (#964). Above it the join must also fit the run's
+/// memory (`chain_stage_price`).
+pub const BOUNDED_COALESCE_MAX_LEVEL_ROWS: usize = 2_000_000;
 
 /// Nominal retained bytes per candidate line, used to read the
 /// [`DEFAULT_COALESCE_MAX_LEVEL_ROWS`] row ceiling as a **memory** ceiling
@@ -111,32 +102,23 @@ pub const DEFAULT_COALESCE_MAX_LEVEL_ROWS: usize = 2_000_000;
 ///
 /// A row count does not bound memory: 2M two-point road segments model at
 /// 168 MiB of retained geometry, 2M 500-vertex contour lines at ~15 GiB. The
-/// guard's whole purpose is the bound, so it trips on whichever comes
-/// first — `coalesce_max_level_rows` lines, or `coalesce_max_level_rows ×`
+/// count and geometry guards trip on whichever comes first:
+/// the resolved candidate limit, or that limit times
 /// this many bytes of *modelled* line geometry ([`collected_line_bytes`]:
 /// 56 B + 16 B per vertex). At the default ceiling that second limb is
-/// 2M × 512 B = 1.024 GB (≈977 MiB, "≈1 GB") modelled — ≈1.2 GiB resident,
-/// since the model omits allocator headers, `Vec` growth slack and the side
-/// vectors.
+/// 10M × 512 B = 5.12 GB (≈4.77 GiB) modelled. Resident memory is higher:
+/// the model omits allocator headers, `Vec` growth slack and the side vectors.
 ///
 /// **Where the byte limb binds.** 512 B is 56 + 16 × 28.5, so on a line set
 /// averaging more than ~28 vertices per line it trips *before* the row limb:
-/// in practice, once the input's lines total more than ~57–64 million
-/// vertices while numbering under 2M (e.g. 2M lines × 29 vertices, 1M × 61,
-/// 250k × 253). Road networks split at intersections sit well under it
-/// (Overture transportation segments average ≈8 vertices, ≈190 B modelled),
-/// but **unsplit** line data does not: OSM ways, rivers and streams,
-/// admin/coastline boundaries, contours, GPS tracks. Such inputs lose
-/// coalescing where the row-only guard used to allow it — the one intended
-/// output change of #449. To restore it, raise `--coalesce-max-level-rows`
-/// (it scales both limbs: 4,000,000 allows 4M lines / 2.048 GB modelled), at
-/// the cost of that much more resident geometry plus the chain-stage peak
-/// on top (`docs/OVERVIEW_TUNING.md`, "Line coalescing").
-///
-/// (The synthetic 37-vertex lines of #569's germany-segments benchmark
-/// proxy — 648 B modelled — would trip the byte limb from ~1.58M lines up
-/// to the 2M row ceiling; at the proxy's 6M lines the row limb trips first
-/// either way. The proxy is not a typical road segment.)
+/// at the default ceiling, once the input's lines total more than ~285–320
+/// million vertices while numbering under 10M (e.g. 10M lines × 29 vertices,
+/// 5M × 61, 1.25M × 253). Road networks split at intersections sit well under
+/// it, but **unsplit** line data does not: OSM ways, rivers and streams,
+/// admin/coastline boundaries, contours, GPS tracks. To join such inputs, raise
+/// `--coalesce-max-level-rows` (it scales both limbs: 20,000,000 allows 20M
+/// lines / 10.24 GB modelled and skips the default memory check), at the cost
+/// of that much more resident geometry plus the chain-stage peak on top.
 pub(crate) const COALESCE_NOMINAL_BYTES_PER_LINE: u64 = 512;
 
 /// Modelled bytes of one line's `Geometry<f64>` slot in the coalescing
@@ -146,7 +128,7 @@ pub(crate) const COALESCE_NOMINAL_BYTES_PER_LINE: u64 = 512;
 /// guard's verdict decides whether the output is coalesced, so the model must
 /// not move when a `geo` upgrade changes the enum's layout — the same input
 /// and options must produce the same file across tylertoo versions. 56 is the
-/// layout at the time of #449 (the `Polygon` variant, two `Vec`s + tag);
+/// `Polygon` variant's layout (two `Vec`s + tag);
 /// `geometry_slot_model_covers_the_real_slot` fails if a future layout grows
 /// past it, which is the cue to revisit (not silently re-derive) the model.
 pub(crate) const COALESCE_MODEL_SLOT_BYTES: u64 = 56;
@@ -162,9 +144,7 @@ pub(crate) const COALESCE_MODEL_COORD_BYTES: u64 = 16;
 ///
 /// Deliberately a *model*, not a measurement: it must be a pure function of
 /// the geometry so the [`super::convert::coalesce_effective`] verdict is
-/// identical on every platform, allocator, batch size and `geo` version (the
-/// streaming and buffered engines are byte-identical by contract, and both
-/// evaluate it). It undercounts the true resident cost — per-allocation
+/// identical on every platform, allocator, batch size and `geo` version. It undercounts the true resident cost — per-allocation
 /// malloc headers, `Vec` growth slack, and the parallel
 /// `rows`/`sort_keys`/`groups` side vectors (~100–120 B per line all told) —
 /// which the row limb of the ceiling covers.
@@ -173,10 +153,9 @@ pub(crate) fn collected_line_bytes(g: &Geometry<f64>) -> u64 {
     COALESCE_MODEL_SLOT_BYTES + (g.coords_count() as u64) * COALESCE_MODEL_COORD_BYTES
 }
 
-/// Resident bytes per collected line that [`collected_line_bytes`] leaves
-/// out, measured with dhat on 594,621 Overture segments (#851): the scratch
-/// `Vec`s' growth slack and its `rows`/`sort_keys`/`groups` side vectors,
-/// 162 MiB held against 118 MiB modelled, about 77 B per line.
+/// Resident bytes per collected line that [`collected_line_bytes`] leaves out
+/// (#851): the scratch `Vec`s' growth slack and its `rows`/`sort_keys`/`groups`
+/// side vectors.
 ///
 /// A price, not part of the guard's model: [`collected_line_bytes`] decides
 /// whether a file is coalesced, so it must not move; this only sizes memory.
@@ -184,8 +163,7 @@ pub(crate) const LINE_SCRATCH_UNMODELLED_BYTES_PER_LINE: u64 = 80;
 
 /// Bytes per collected line of the exact-endpoint join every level of the
 /// chain stage shares ([`ExactChains`]): the borrowed inputs, the ranks, and
-/// the joined pieces. Measured 145 B per line alongside
-/// [`LINE_SCRATCH_UNMODELLED_BYTES_PER_LINE`].
+/// the joined pieces.
 pub(crate) const EXACT_JOIN_BYTES_PER_LINE: u64 = 150;
 
 /// What the chain stage holds before any level runs: the line scratch
@@ -197,14 +175,29 @@ pub(crate) fn chain_stage_resident_bytes(lines: usize, modelled: u64) -> u64 {
         .saturating_add(modelled)
 }
 
+/// Modelled transient of one level's chain stage, as a multiple of the
+/// line scratch's modelled bytes ([`collected_line_bytes`]): the joinable
+/// pieces and sorted endpoint incidences, the merged chain runs, and the
+/// simplified table. What every level shares (the scratch and the exact
+/// join, [`chain_stage_resident_bytes`]) comes off the budget first.
+pub(crate) const CHAIN_STAGE_TRANSIENT_FACTOR: u64 = 2;
+
+/// The least the chain stage can run in: what every level shares, plus one
+/// level's transient.
+pub(crate) fn chain_stage_price(lines: usize, modelled: u64) -> u64 {
+    chain_stage_resident_bytes(lines, modelled)
+        .saturating_add(modelled.saturating_mul(CHAIN_STAGE_TRANSIENT_FACTOR))
+}
+
 /// One candidate line feature for a level's coalescing pass.
 #[derive(Debug, Clone)]
 pub struct CoalesceInput<'a> {
     /// Caller-owned feature identifier (typically the source row index).
     pub index: usize,
-    /// The feature's geometry. Only single `LineString`s participate in
-    /// chaining; `MultiLineString`/`Line` features pass through as
-    /// unmerged singletons (still gated and thinned as chains of one).
+    /// The feature's geometry. Only single lines participate in chaining: a
+    /// `LineString`, or a `MultiLineString` with one non-empty part.
+    /// Everything else passes through as unmerged singletons (still gated
+    /// and thinned as chains of one).
     pub geom: &'a Geometry<f64>,
     /// Cell-winner sort key (Q1 ranking), for priority inheritance.
     pub sort_key: Option<f64>,
@@ -293,7 +286,6 @@ impl Default for CoalesceParams {
 pub fn coalesce_level_lines(
     lines: &[CoalesceInput<'_>],
     gsd_m: f64,
-    crs: Crs,
     config: &AssignConfig,
     params: &CoalesceParams,
 ) -> Vec<CoalescedLine<'static>> {
@@ -307,9 +299,9 @@ pub fn coalesce_level_lines(
     );
     // One level only, so the chains take the exact join's runs instead of
     // borrowing them: the owned result then copies input lines only.
-    let (chains, prio) = exact.into_chains(snap_tol(gsd_m, crs, params));
+    let (chains, prio) = exact.into_chains(snap_tol(gsd_m, params));
     let count = chains.len();
-    coalesce_chains(chains, count, lines, &prio, gsd_m, crs, config, params)
+    coalesce_chains(chains, count, lines, &prio, gsd_m, config, params)
         .into_iter()
         .map(|c| CoalescedLine {
             rep: c.rep,
@@ -321,10 +313,9 @@ pub fn coalesce_level_lines(
 
 /// A level's snap tolerance: `snap_gsd_factor` GSDs, or none at a
 /// non-positive GSD.
-fn snap_tol(gsd_m: f64, crs: Crs, params: &CoalesceParams) -> f64 {
-    let gsd_units = crs.meters_to_units(gsd_m);
-    if gsd_units > 0.0 {
-        params.snap_gsd_factor * gsd_units
+fn snap_tol(gsd_m: f64, params: &CoalesceParams) -> f64 {
+    if gsd_m > 0.0 {
+        params.snap_gsd_factor * gsd_m
     } else {
         0.0
     }
@@ -340,7 +331,6 @@ fn snap_tol(gsd_m: f64, crs: Crs, params: &CoalesceParams) -> f64 {
 pub fn coalesce_level_lines_with<'e>(
     exact: &'e ExactChains<'_>,
     gsd_m: f64,
-    crs: Crs,
     config: &AssignConfig,
     params: &CoalesceParams,
 ) -> Vec<CoalescedLine<'e>> {
@@ -357,14 +347,13 @@ pub fn coalesce_level_lines_with<'e>(
         return Vec::new();
     }
     // --- 1+2. Build chains (grouped endpoint joins + junction continuation).
-    let (count, chains) = exact.chains(snap_tol(gsd_m, crs, params));
+    let (count, chains) = exact.chains(snap_tol(gsd_m, params));
     coalesce_chains(
         chains,
         count,
         &exact.lines,
         &exact.prio,
         gsd_m,
-        crs,
         config,
         params,
     )
@@ -372,27 +361,21 @@ pub fn coalesce_level_lines_with<'e>(
 
 /// Steps 3-4 of a level over its `count` chains: merge, gate, thin, budget.
 /// `prio` holds each line's cell-winner priority (Q1), parallel to `lines`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the level's chains, their count, and the level's inputs"
-)]
 fn coalesce_chains<'g>(
     chains: impl IntoIterator<Item = RawChain<'g>>,
     count: usize,
     lines: &[CoalesceInput<'_>],
     prio: &[Priority],
     gsd_m: f64,
-    crs: Crs,
     config: &AssignConfig,
     params: &CoalesceParams,
 ) -> Vec<CoalescedLine<'g>> {
     let budget = params.budget;
-    let gsd_units = crs.meters_to_units(gsd_m);
 
     // --- 3. Merge geometry + inherit the best member's attributes, and
     // --- 4a. gate on the CHAIN's bbox diagonal, one chain at a time: no
     // per-level `Vec` of chains or of merged lines between the steps (#851).
-    let gate = config.line_visibility * gsd_units;
+    let gate = config.line_visibility * gsd_m;
     let gate_sq = gate * gate;
     let mut gated: Vec<(CoalescedLine, AssignFeature)> = Vec::with_capacity(count);
     for chain in chains {
@@ -428,7 +411,7 @@ fn coalesce_chains<'g>(
     }
 
     // --- 4b. Cell-winner thinning among the surviving chains. ----------------
-    let cell_size = gsd_units * config.line_thinning;
+    let cell_size = gsd_m * config.line_thinning;
     let mut survivors = gated;
     if cell_size > 0.0 && !cell_size.is_nan() {
         let gated = &survivors;
@@ -474,15 +457,13 @@ fn coalesce_chains<'g>(
                 .enumerate()
                 .map(|(pos, (_, f))| AssignFeature { index: pos, ..*f })
                 .collect();
-            let cands: Vec<usize> = (0..survivors.len()).collect();
             let mut chosen = super::assign::select_budget_survivors(
-                &cands,
-                &[],
-                max_chains,
+                (0..survivors.len()).into_par_iter(),
+                rayon::iter::empty(),
+                (max_chains, 0.0),
                 &feats,
                 config.sort_direction,
                 gsd_m,
-                crs,
                 gamma,
             );
             chosen.sort_unstable();
@@ -526,7 +507,7 @@ fn piece_direction(c: &[geo::Coord<f64>], end: End) -> Option<(f64, f64)> {
 /// right-angle turn.
 fn continuation_deviation_deg(a: (f64, f64), b: (f64, f64)) -> f64 {
     let dot = (a.0 * b.0 + a.1 * b.1).clamp(-1.0, 1.0);
-    180.0 - dot.acos().to_degrees()
+    180.0 - libm::acos(dot).to_degrees()
 }
 
 /// `[xmin, ymin, xmax, ymax]` of a geometry (`[0;4]` when undefined).
@@ -594,6 +575,21 @@ fn assemble_walk<'c>(
         out_coords.shrink_to_fit();
     }
     (out_members, out_coords)
+}
+
+/// The run a line chains by, of two or more vertices: a `LineString`'s, or
+/// that of the only non-empty part of a `MultiLineString`. It is every vertex
+/// the feature has, so a join drops nothing and the feature's bbox, which
+/// ranks it, is the run's. `None` is not chainable.
+fn chain_run(g: &Geometry<f64>) -> Option<&[geo::Coord<f64>]> {
+    let parts = match g {
+        Geometry::LineString(ls) => std::slice::from_ref(ls),
+        Geometry::MultiLineString(mls) => &mls.0[..],
+        _ => return None,
+    };
+    let mut runs = parts.iter().map(|p| &p.0[..]).filter(|c| !c.is_empty());
+    runs.next()
+        .filter(|c| c.len() >= 2 && runs.next().is_none())
 }
 
 /// Fewest lines [`ExactChains::new`] ranks in parallel.
@@ -679,19 +675,23 @@ pub struct ExactChains<'a> {
 impl<'a> ExactChains<'a> {
     /// Run the exact-endpoint join over `lines`, and rank them under
     /// `sort_direction`.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic in practice: only lines that have a run are joined.
     pub fn new(
         lines: Vec<CoalesceInput<'a>>,
         junction_angle_deg: f64,
         sort_direction: SortDirection,
     ) -> Self {
-        // Chainable = plain LineString with >= 2 coordinates. Everything else
-        // (MultiLineString, Line, degenerate) is an unmerged singleton.
+        // What `chain_run` refuses (true multi-part, Line, degenerate) is an
+        // unmerged singleton.
         let mut chainable: Vec<usize> = Vec::new(); // positions in `lines`
         let mut singles: Vec<usize> = Vec::new(); // positions in `lines`
         for (pos, l) in lines.iter().enumerate() {
-            match l.geom {
-                Geometry::LineString(ls) if ls.0.len() >= 2 => chainable.push(pos),
-                _ => singles.push(pos),
+            match chain_run(l.geom) {
+                Some(_) => chainable.push(pos),
+                None => singles.push(pos),
             }
         }
         #[cfg(test)]
@@ -716,10 +716,7 @@ impl<'a> ExactChains<'a> {
         } else {
             lines.par_iter().map(rank).collect()
         };
-        let run = |pi: usize| match lines[chainable[pi]].geom {
-            Geometry::LineString(ls) => &ls.0[..],
-            _ => unreachable!("chainable lines are LineStrings"),
-        };
+        let run = |pi: usize| chain_run(lines[chainable[pi]].geom).expect("a chainable line");
         let walks = join_walks(
             chainable.len(),
             run,
@@ -765,8 +762,9 @@ impl<'a> ExactChains<'a> {
     /// Exact-join piece `src`'s coordinate run.
     fn run(&self, src: usize) -> &[geo::Coord<f64>] {
         match &*self.geoms[src] {
+            // Not `chain_run`: joining 0.0 to -0.0 can merge to one vertex.
             Geometry::LineString(ls) => &ls.0[..],
-            _ => unreachable!("an exact-join piece is a LineString"),
+            g => chain_run(g).expect("an unmerged piece is chainable"),
         }
     }
 
@@ -1129,7 +1127,7 @@ impl<'a> JunctionIndex<'a> {
         let mut angles: Vec<_> = dirs
             .iter()
             .enumerate()
-            .filter_map(|(i, d)| d.map(|(x, y)| (y.atan2(x), i)))
+            .filter_map(|(i, d)| d.map(|(x, y)| (libm::atan2(y, x), i)))
             .collect();
         angles.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let order: Vec<_> = angles.into_iter().map(|(_, i)| i).collect();
@@ -1459,7 +1457,7 @@ mod tests {
     const TINY_GSD: f64 = 1e-6;
 
     fn cfg() -> AssignConfig {
-        AssignConfig::default()
+        super::super::convert::ConvertOptions::pre_964().assign
     }
 
     fn params(snap: f64, junction: f64, budget: Option<(usize, f64)>) -> CoalesceParams {
@@ -1474,12 +1472,9 @@ mod tests {
         coalesce_level_lines(
             lines,
             gsd_m,
-            Crs::Epsg3857,
             &cfg(),
-            &CoalesceParams {
-                junction_angle_deg: 0.0, // strict degree-2 (junction tests are explicit)
-                ..CoalesceParams::default()
-            },
+            // One GSD of snap, strict degree-2 (junction tests are explicit).
+            &params(1.0, 0.0, None),
         )
     }
 
@@ -1613,13 +1608,7 @@ mod tests {
         let b = ls(&[(100.0, 0.0), (200.0, 0.0)]);
         let c = ls(&[(100.0, 0.0), (100.0, 100.0)]);
         let lines = [input(0, &a), input(1, &b), input(2, &c)];
-        let out = coalesce_level_lines(
-            &lines,
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 30.0, None),
-        );
+        let out = coalesce_level_lines(&lines, TINY_GSD, &cfg(), &params(1.0, 30.0, None));
         assert_eq!(
             out.len(),
             2,
@@ -1640,13 +1629,7 @@ mod tests {
         let n = ls(&[(100.0, 0.0), (100.0, 100.0)]);
         let s = ls(&[(100.0, -300.0), (100.0, 0.0)]);
         let lines = [input(0, &e), input(1, &w), input(2, &n), input(3, &s)];
-        let out = coalesce_level_lines(
-            &lines,
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 30.0, None),
-        );
+        let out = coalesce_level_lines(&lines, TINY_GSD, &cfg(), &params(1.0, 30.0, None));
         assert_eq!(out.len(), 2, "both through-streets continue: {out:?}");
         assert!(out.iter().all(|l| l.count == 2));
     }
@@ -1659,22 +1642,10 @@ mod tests {
         let branch = ls(&[(100.0, 0.0), (100.0, 100.0)]); // 90° off
         let lines = [input(0, &a), input(1, &bent), input(2, &branch)];
         // 30° threshold: nothing continues (45° and 90° both exceed it).
-        let strict = coalesce_level_lines(
-            &lines,
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 30.0, None),
-        );
+        let strict = coalesce_level_lines(&lines, TINY_GSD, &cfg(), &params(1.0, 30.0, None));
         assert_eq!(strict.len(), 3, "45° bend exceeds 30°: {strict:?}");
         // 60° threshold: the 45° pair merges; the 90° branch still doesn't.
-        let loose = coalesce_level_lines(
-            &lines,
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 60.0, None),
-        );
+        let loose = coalesce_level_lines(&lines, TINY_GSD, &cfg(), &params(1.0, 60.0, None));
         assert_eq!(loose.len(), 2, "45° bend within 60°: {loose:?}");
         assert_eq!(loose.iter().map(|l| l.count).max(), Some(2));
     }
@@ -1691,13 +1662,7 @@ mod tests {
         ia.group = 1;
         ib.group = 2;
         ic.group = 1;
-        let out = coalesce_level_lines(
-            &[ia, ib, ic],
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 30.0, None),
-        );
+        let out = coalesce_level_lines(&[ia, ib, ic], TINY_GSD, &cfg(), &params(1.0, 30.0, None));
         // Within group 1 the node is degree 2 (a + c) — but they meet at
         // 90°... degree-2 joins are unconditional, so a + c chain; b stays.
         assert_eq!(out.len(), 2, "no cross-group merge: {out:?}");
@@ -1726,7 +1691,7 @@ mod tests {
         let b = ls(&[(100.0, 0.0), (200.0, 0.0)]); // exact match
         let c = ls(&[(200.0000001, 0.0), (300.0, 0.0)]); // near, not exact
         let lines = [input(0, &a), input(1, &b), input(2, &c)];
-        let out = coalesce_level_lines(&lines, 1.0, Crs::Epsg3857, &cfg(), &params(0.0, 0.0, None));
+        let out = coalesce_level_lines(&lines, 1.0, &cfg(), &params(0.0, 0.0, None));
         assert_eq!(out.len(), 2);
         assert_eq!(out.iter().map(|l| l.count).max(), Some(2));
     }
@@ -1813,8 +1778,141 @@ mod tests {
         let b = ls(&[(100.0, 0.0), (200.0, 0.0)]); // touches mls part 1's end
         let lines = [input(0, &mls), input(1, &b)];
         let out = run(&lines, TINY_GSD);
-        assert_eq!(out.len(), 2, "multilines never chain");
+        assert_eq!(out.len(), 2, "true multi-part lines never chain");
         assert!(out.iter().all(|l| l.count == 1));
+    }
+
+    fn mls(parts: &[&[(f64, f64)]]) -> Geometry<f64> {
+        Geometry::MultiLineString(MultiLineString::new(
+            parts.iter().map(|p| LineString::from(p.to_vec())).collect(),
+        ))
+    }
+
+    #[test]
+    fn one_part_multilinestring_joins_as_its_line_does() {
+        let a = mls(&[&[(0.0, 0.0), (100.0, 0.0)]]);
+        let b = ls(&[(200.0, 0.0), (100.0, 0.0)]);
+        // Empty parts hold nothing, so this is one line too.
+        let c = mls(&[&[], &[(200.0, 0.0), (300.0, 0.0)], &[]]);
+        let out = run(&[input(0, &a), input(1, &b), input(2, &c)], TINY_GSD);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].count, 3);
+        assert_eq!(
+            coords_of(&out[0].geom),
+            [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)]
+        );
+    }
+
+    /// A join would drop the stray vertex, yet rank the line by a bbox that
+    /// holds it.
+    #[test]
+    fn a_line_beside_a_one_vertex_part_passes_through() {
+        let a = mls(&[&[(0.0, 0.0), (1.0, 0.0)], &[(100.0, 100.0)]]);
+        let b = ls(&[(1.0, 0.0), (3.0, 0.0)]);
+        let out = run(&[input(0, &a), input(1, &b)], TINY_GSD);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!((&*out[0].geom, &*out[1].geom), (&a, &b));
+    }
+
+    /// Two lines from 0.0 to -0.0 join by bits and dedupe by value.
+    #[test]
+    fn a_join_that_dedupes_to_one_vertex_does_not_panic() {
+        let a = mls(&[&[(0.0, 0.0), (-0.0, 0.0)]]);
+        let b = mls(&[&[(-0.0, 0.0), (-0.0, -0.0)]]);
+        let lines = [input(0, &a), input(1, &b)];
+        let chains = build_chains(&lines, 1.0, 0.0);
+        assert_eq!(coords_of(&chains[0].geom), [(0.0, 0.0)]);
+    }
+
+    #[test]
+    fn unjoined_or_partless_multilinestrings_keep_their_geometry() {
+        for g in [
+            mls(&[&[(0.0, 0.0), (100.0, 0.0)]]),
+            mls(&[&[], &[(0.0, 0.0), (100.0, 0.0)]]),
+            mls(&[&[(0.0, 0.0)], &[(100.0, 0.0)]]),
+            mls(&[&[], &[(100.0, 0.0)]]),
+            mls(&[&[]]),
+            mls(&[]),
+        ] {
+            let touching = ls(&[(500.0, 0.0), (600.0, 0.0)]);
+            let mut cfg = cfg();
+            cfg.line_visibility = 0.0;
+            let lines = [input(0, &g), input(1, &touching)];
+            let out = coalesce_level_lines(&lines, TINY_GSD, &cfg, &CoalesceParams::default());
+            assert_eq!(out.len(), 2, "{out:?}");
+            assert_eq!(*out[0].geom, g);
+        }
+    }
+
+    proptest::proptest! {
+        /// Lines wrapped in a one-part `MultiLineString`, all or some of
+        /// them, chain as the plain lines do.
+        #[test]
+        fn wrapped_lines_chain_as_plain_ones(
+            // A small jittered grid: shared, snappable and free ends.
+            lines in proptest::collection::vec(
+                proptest::collection::vec((0..5u8, 0..5u8, 0..3u8), 0..5),
+                0..40,
+            ),
+            // 0: plain, 1: one part, 2: beside empty parts.
+            wrap in proptest::collection::vec(0..3u8, 40),
+            groups in 1..3u32,
+            snap in proptest::sample::select(vec![0.0, 1.0, 3.0]),
+            angle in proptest::sample::select(vec![0.0, 30.0, 60.0, 180.0]),
+            gsd in proptest::sample::select(vec![1e-6, 1.0, 10.0]),
+            visibility in proptest::sample::select(vec![0.0, 2.0]),
+            budget in proptest::option::of((1..10usize, 0.5..2.0f64)),
+        ) {
+            let plain: Vec<LineString<f64>> = lines
+                .iter()
+                .map(|l| {
+                    l.iter()
+                        .map(|&(x, y, j)| {
+                            (f64::from(x) * 10.0 + f64::from(j) * 0.4, f64::from(y) * 10.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let chains = |wrap: &dyn Fn(usize) -> u8| {
+                let geoms: Vec<Geometry<f64>> = plain
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| match wrap(i) {
+                        0 => Geometry::LineString(l.clone()),
+                        1 => MultiLineString::new(vec![l.clone()]).into(),
+                        _ => MultiLineString::new(vec![
+                            LineString::new(vec![]),
+                            l.clone(),
+                            LineString::new(vec![]),
+                        ])
+                        .into(),
+                    })
+                    .collect();
+                let inputs: Vec<_> = geoms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, geom)| CoalesceInput {
+                        index: i,
+                        geom,
+                        sort_key: (i % 3 > 0).then_some((i % 4) as f64),
+                        group: i as u32 % groups,
+                    })
+                    .collect();
+                let mut cfg = cfg();
+                cfg.line_visibility = visibility;
+                let params = params(snap, angle, budget);
+                coalesce_level_lines(&inputs, gsd, &cfg, &params)
+                    .into_iter()
+                    .map(|c| {
+                        use geo::CoordsIter;
+                        (c.rep, c.count, c.geom.coords_iter().collect::<Vec<_>>())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let want = chains(&|_| 0);
+            proptest::prop_assert_eq!(&chains(&|_| 1), &want);
+            proptest::prop_assert_eq!(&chains(&|i| wrap[i]), &want);
+        }
     }
 
     // --- gate + thinning on chains (THE payoff ordering) ----------------------
@@ -1850,10 +1948,9 @@ mod tests {
         // Use a lenient gate for this test.
         let cfg = AssignConfig {
             line_visibility: 0.5, // gate 500 m < 900 m diag
-            ..AssignConfig::default()
+            ..super::super::convert::ConvertOptions::pre_964().assign
         };
-        let out =
-            coalesce_level_lines(&lines, 1000.0, Crs::Epsg3857, &cfg, &params(1.0, 0.0, None));
+        let out = coalesce_level_lines(&lines, 1000.0, &cfg, &params(1.0, 0.0, None));
         assert_eq!(out.len(), 1, "one chain per thinning cell: {out:?}");
     }
 
@@ -1865,10 +1962,9 @@ mod tests {
         let lines = [input(0, &long), input(1, &short)];
         let cfg = AssignConfig {
             line_visibility: 0.1,
-            ..AssignConfig::default()
+            ..super::super::convert::ConvertOptions::pre_964().assign
         };
-        let out =
-            coalesce_level_lines(&lines, 1000.0, Crs::Epsg3857, &cfg, &params(1.0, 0.0, None));
+        let out = coalesce_level_lines(&lines, 1000.0, &cfg, &params(1.0, 0.0, None));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].rep, 0, "longer chain out-ranks in its cell");
     }
@@ -1901,16 +1997,9 @@ mod tests {
             line_visibility: 0.1,
             ..AssignConfig::default()
         };
-        let all =
-            coalesce_level_lines(&lines, 1000.0, Crs::Epsg3857, &cfg, &params(1.0, 0.0, None));
+        let all = coalesce_level_lines(&lines, 1000.0, &cfg, &params(1.0, 0.0, None));
         assert_eq!(all.len(), 3, "no budget keeps all: {all:?}");
-        let cut = coalesce_level_lines(
-            &lines,
-            1000.0,
-            Crs::Epsg3857,
-            &cfg,
-            &params(1.0, 0.0, Some((2, 1.0))),
-        );
+        let cut = coalesce_level_lines(&lines, 1000.0, &cfg, &params(1.0, 0.0, Some((2, 1.0))));
         assert_eq!(cut.len(), 2, "budget of 2 binds: {cut:?}");
         let reps: Vec<usize> = cut.iter().map(|c| c.rep).collect();
         assert_eq!(reps, vec![0, 1], "lowest-priority (shortest) chain drops");
@@ -1987,17 +2076,12 @@ mod tests {
 
 /// Golden differential for the chain builder (#570 / #579 review).
 ///
-/// #570 rewrote the chain builder's internals (borrowed coordinate runs, a
-/// sorted incidence list instead of a node `HashMap`, position-indexed
-/// priorities) with the claim that output is unchanged. This pins that claim:
-/// 1500 seeded hostile cases (shared endpoints of degree 2 to 4+, duplicate
-/// and reversed-duplicate lines, zero-length and one-vertex lines, closed
-/// self-touching rings, repeated vertices, `MultiLineStrings`, antimeridian
-/// coordinates, NaN/inf/-0.0, mixed groups and sort keys, shuffled indices,
-/// every junction/snap/budget/gate setting) digest to the value the
-/// pre-#570 builder produced. The same generator was also run for 40,000
-/// cases (up to 20,000 lines each) against the pre-#570 code directly, with
-/// identical results. A change to this digest is an output change.
+/// Pins the chain builder's output (#570): 1500 seeded hostile cases (shared
+/// endpoints of degree 2 to 4+, duplicate and reversed-duplicate lines,
+/// zero-length and one-vertex lines, closed self-touching rings, repeated
+/// vertices, `MultiLineStrings`, antimeridian coordinates, NaN/inf/-0.0, mixed
+/// groups and sort keys, shuffled indices, every junction/snap/budget/gate
+/// setting). A change to this digest is an output change.
 #[cfg(test)]
 mod golden_digest {
     use super::*;
@@ -2145,12 +2229,13 @@ mod golden_digest {
             None
         };
         let gsd = [0.0, 1e-6, 0.5, 5.0, 100.0, 5000.0][r.below(6) as usize];
-        let crs = if mode == 1 || r.below(2) == 0 {
-            Crs::Epsg4326
+        // Tiny grids too: the digests were recorded with degree-sized ones.
+        let gsd = if mode == 1 || r.below(2) == 0 {
+            gsd / 111_320.0
         } else {
-            Crs::Epsg3857
+            gsd
         };
-        let mut cfg = AssignConfig::default();
+        let mut cfg = super::super::convert::ConvertOptions::pre_964().assign;
         if r.below(3) == 0 {
             cfg.line_visibility = 0.0;
         }
@@ -2162,7 +2247,7 @@ mod golden_digest {
             junction_angle_deg: junction,
             budget,
         };
-        let out = coalesce_level_lines(&lines, gsd, crs, &cfg, &params);
+        let out = coalesce_level_lines(&lines, gsd, &cfg, &params);
         let merged = out.iter().filter(|c| c.count > 1).count();
         (out, merged)
     }
@@ -2202,9 +2287,13 @@ mod golden_digest {
         // #850 re-pinned both: the chain budget's cells are laid in Web
         // Mercator and shared out in Z-order with a running total, and a
         // tile it would empty keeps one chain, so it keeps other chains.
-        assert_eq!(merged, 9573, "the generator must keep exercising joins");
+        // #870 re-pinned both: the tiny-grid cases were lon/lat degrees, whose
+        // budget cells were projected first; lines come in meters now.
+        // One-part `MultiLineString`s joining re-pinned both again: to what the
+        // same cases give with those lines unwrapped.
+        assert_eq!(merged, 10430, "the generator must keep exercising joins");
         assert_eq!(
-            h, 0xa62e_9311_bc67_5b01,
+            h, 0x4143_7acf_fd58_986d,
             "chain builder output changed against the pre-#570 golden digest"
         );
     }
@@ -2506,6 +2595,7 @@ mod chain_stage_cost_tests {
             })
             .collect();
         let params = CoalesceParams {
+            snap_gsd_factor: 1.0,
             junction_angle_deg: 0.0,
             ..CoalesceParams::default()
         };
@@ -2517,14 +2607,8 @@ mod chain_stage_cost_tests {
         let (peak, chains) = pool.install(|| {
             let profiler = dhat::Profiler::builder().testing().build();
             let base = dhat::HeapStats::get().curr_bytes;
-            let chains = coalesce_level_lines_with(
-                &exact,
-                gsd_m,
-                Crs::Epsg3857,
-                &AssignConfig::default(),
-                &params,
-            )
-            .len();
+            let chains =
+                coalesce_level_lines_with(&exact, gsd_m, &AssignConfig::default(), &params).len();
             let peak = dhat::HeapStats::get().max_bytes - base;
             drop(profiler);
             (peak, chains)
@@ -2571,12 +2655,9 @@ mod chain_stage_cost_tests {
     const SEGMENTS: usize = 10;
 
     /// Bytes per exact piece one level's chain stage may hold at once when
-    /// every piece stays its own chain. Measured 217 B with the chains
-    /// consumed as assembled and thinning ranking in place (249 B before).
+    /// every piece stays its own chain.
     const UNSNAPPED_PEAK_BYTES_PER_PIECE: usize = 230;
 
     /// Bytes per exact-join piece one level's chain stage may hold at once.
-    /// Measured 109 B with flat walks and 24 B incidents (163 B before them,
-    /// 237 B before #851).
     const PEAK_BYTES_PER_PIECE: usize = 115;
 }

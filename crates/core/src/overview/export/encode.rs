@@ -98,7 +98,7 @@ pub(super) enum OrderKey<'a> {
 }
 
 impl<'a> OrderKey<'a> {
-    pub(super) fn of(m: &'a Member, name: &str) -> Self {
+    pub(super) fn of<G>(m: &'a Member<G>, name: &str) -> Self {
         let Some((_, v)) = m.props.iter().find(|(k, _)| *k == name) else {
             return Self::Missing;
         };
@@ -141,31 +141,12 @@ impl<'a> OrderKey<'a> {
     }
 }
 
-/// Warn when `order` names a column the layer does not publish.
+/// Whether `order` names a column the layer will not publish. `false` for
+/// [`FeatureOrder::Input`], which names nothing.
 ///
 /// Checked against the published property names rather than the raw schema, so
 /// it stays right for a column whose name was restored from the rename
 /// provenance (#359) and for one that is deliberately not exported.
-pub(super) fn warn_if_order_column_is_absent(
-    schema: &Schema,
-    published: &PublishedNames,
-    order: &FeatureOrder,
-) {
-    let FeatureOrder::Column { name, .. } = order else {
-        return;
-    };
-    if !order_column_is_absent(schema, published, order) {
-        return;
-    }
-    log::warn!(target: LOG_TARGET,
-        "--feature-order names {name:?}, which this layer does not publish, so \
-         the order is unchanged (input row order). Available: {}",
-        published_property_names(schema, published).join(", ")
-    );
-}
-
-/// Whether `order` names a column the layer will not publish. `false` for
-/// [`FeatureOrder::Input`], which names nothing.
 pub(super) fn order_column_is_absent(
     schema: &Schema,
     published: &PublishedNames,
@@ -196,13 +177,6 @@ pub(super) fn published_property_names(schema: &Schema, published: &PublishedNam
         .collect()
 }
 
-/// Order members for encoding: tile-major always, then within each tile by
-/// `order`.
-///
-/// The `(key, seq)` sort is load-bearing beyond aesthetics — `encode_members`
-/// groups tiles by scanning runs of equal `key`, so members must stay
-/// contiguous per tile. A within-tile reorder therefore runs as a second,
-/// per-run pass rather than as a different global sort key.
 /// Compare two members of one tile under a [`FeatureOrder::Column`] request.
 ///
 /// The column decides, and `seq` — the source row index — breaks ties, so the
@@ -211,9 +185,9 @@ pub(super) fn published_property_names(schema: &Schema, published: &PublishedNam
 /// not already in `seq` order (which is the case after the oversized-tile
 /// valve has ranked by vertex count). `descending` reverses the column only;
 /// tied features keep input order either way.
-pub(super) fn compare_by_feature_order(
-    a: &Member,
-    b: &Member,
+pub(super) fn compare_by_feature_order<G>(
+    a: &Member<G>,
+    b: &Member<G>,
     name: &str,
     descending: bool,
 ) -> std::cmp::Ordering {
@@ -222,23 +196,21 @@ pub(super) fn compare_by_feature_order(
     ord.then_with(|| a.seq.cmp(&b.seq))
 }
 
-pub(super) fn sort_members_for_encode(members: &mut [Member], order: &FeatureOrder) {
-    // #876: timed as a wall only; a per-key body would cost more than the key.
-    crate::tile_trace::wait("sort", |_| {
-        members.par_sort_unstable_by_key(|m| (m.key, m.seq));
-    });
-    let FeatureOrder::Column { name, descending } = order else {
-        return;
-    };
-    // `chunk_by_mut` yields the same runs `encode_members` will group on.
-    for tile in members.chunk_by_mut(|a, b| a.key == b.key) {
-        tile.sort_by(|a, b| compare_by_feature_order(a, b, name, *descending));
+/// Items sorted as one task of [`sort_chunked`].
+const SORT_CHUNK_MEMBERS: usize = 16 * 1024;
+
+/// Sort by a `key` no two items share, in chunks over the pool.
+pub(super) fn sort_chunked<T: Send, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K + Sync) {
+    if items.len() > SORT_CHUNK_MEMBERS {
+        let chunks = items.chunks_mut(SORT_CHUNK_MEMBERS).collect();
+        crate::owner_map::owner_map_into(chunks, |c: &mut [T]| c.sort_unstable_by_key(&key));
     }
+    // The stable sort merges the sorted chunks.
+    items.sort_by_key(key);
 }
 
-/// One tile's members, already in `(key, seq)` order, into feature order:
-/// [`sort_members_for_encode`]'s per-tile step.
-pub(super) fn sort_tile_for_encode(tile: &mut [Member], order: &FeatureOrder) {
+/// One tile's members, already in `seq` order, into feature order.
+pub(super) fn sort_tile_for_encode<G>(tile: &mut [Member<G>], order: &FeatureOrder) {
     if let FeatureOrder::Column { name, descending } = order {
         tile.sort_by(|a, b| compare_by_feature_order(a, b, name, *descending));
     }
@@ -247,8 +219,8 @@ pub(super) fn sort_tile_for_encode(tile: &mut [Member], order: &FeatureOrder) {
 /// Record which of a tile's members reached it and which were lost, by
 /// source row, when a `--feature-id` is set (#443): a source drawn in any
 /// tile at any zoom is never lost.
-pub(super) fn account_sources(
-    members: &[Member],
+pub(super) fn account_sources<G>(
+    members: &[Member<G>],
     mvt: &TileMvt,
     zoom: u8,
     opts: &ExportOptions,
@@ -289,12 +261,7 @@ pub(super) fn account_sources(
 /// the parallel encode section (#227). A tile whose every member encoded to
 /// nothing (#431) is an empty carrier the writer loop skips: there is no
 /// tile to write, but the drops must still reach the report.
-pub(super) fn encoded_tile(
-    x: u32,
-    y: u32,
-    mvt: TileMvt,
-    fill: FillTally,
-) -> Result<EncodedTile, ExportError> {
+pub(super) fn encoded_tile(x: u32, y: u32, mvt: TileMvt) -> Result<EncodedTile, ExportError> {
     check_mlt(&mvt)?;
     if mvt.features == 0 {
         return Ok(EncodedTile {
@@ -308,8 +275,6 @@ pub(super) fn encoded_tile(
             encode_quantized: mvt.quantized,
             oversized: mvt.oversized,
             valve: mvt.valve,
-            // The tile is not written, so neither is its fill.
-            fill: FillTally::default(),
         });
     }
     let hash = TileHasher::hash(&mvt.data);
@@ -326,7 +291,6 @@ pub(super) fn encoded_tile(
         encode_quantized: mvt.quantized,
         oversized: mvt.oversized,
         valve: mvt.valve,
-        fill,
     })
 }
 
@@ -336,16 +300,14 @@ pub(super) fn encode_members(
     members: Vec<Member>,
     zoom: u8,
     opts: &ExportOptions,
-    fills: Option<&coverage_fill::FillMap>,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<EncodedTile>, ExportError> {
     encode_layer_members(
         gzip_cache,
-        members,
+        members.into_iter().map(packed).collect(),
         zoom,
         &TileEncoding::single(opts),
-        fills,
         timers,
         diagnostics,
     )
@@ -353,72 +315,53 @@ pub(super) fn encode_members(
 
 pub(super) fn encode_layer_members(
     gzip_cache: &Arc<TileGzipCache>,
-    mut members: Vec<Member>,
+    runs: Vec<Run>,
     zoom: u8,
     opts: &TileEncoding<'_>,
-    fills: Option<&coverage_fill::FillMap>,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<EncodedTile>, ExportError> {
-    if opts.layers.is_empty() {
-        sort_members_for_encode(&mut members, &opts.feature_order);
-    } else {
-        // Joint reads already ordered each layer; preserve their concatenation.
-        members.sort_by_key(|m| m.key);
-    }
-
-    // Runs of equal key. `members` is sorted by key above, so consecutive
-    // grouping is total grouping.
-    let groups: Vec<&[Member]> = members.chunk_by(|a, b| a.key == b.key).collect();
+    // #876: timed as a wall only; a per-key body would cost more than the key.
+    let members = crate::tile_trace::wait("sort", |_| TileRuns::new(runs));
+    let mut tiles: Vec<_> = members.tiles().into_iter().enumerate().collect();
 
     // Encode AND gzip-compress every tile in the parallel section, so the serial
     // writer loop only dedups and appends bytes (issue #227). Compression must
     // match the writer's `tile_compression` (Gzip) so `add_tile_precompressed`
     // stays byte-identical to the old serial `add_tile_with_count` path.
     // #535: `encode` is timed per tile, inside this closure (core-seconds).
-    let encode_tile = |g: &[Member]| -> Option<Result<EncodedTile, ExportError>> {
-        let _encode = ExportTimers::scope(&timers.encode);
+    let encode_tile = |g: &mut [Member]| -> Option<Result<EncodedTile, ExportError>> {
         let (x, y) = key_to_xy(g[0].key, zoom);
-        let tb = TileCoord::new(x, y, zoom).bounds();
-        // #788: the tile's fill is owned for the encode and dropped once
-        // its fill commands are built; a spilled fill's read can fail.
-        let fill = fills.map(|f| {
-            ExportTimers::time(&timers.fill_encode, || {
-                f.get(g[0].key).map(|polys| {
-                    polys.map(|polys| fill_features(&polys, g, &tb, opts, diagnostics))
-                })
-            })
-        });
-        let (fill, mut fill_tally) = match fill.transpose() {
-            Ok(fill) => fill.flatten().unwrap_or_default(),
-            Err(error) => return Some(Err(error)),
-        };
-        let mvt = encode_tile_layers(
-            gzip_cache,
-            g,
-            &tb,
-            &opts.for_tile(zoom, x, y),
-            &fill,
-            &mut fill_tally,
-            diagnostics,
-        );
+        let tb = tile_box(TileCoord::new(x, y, zoom));
+        let mvt = encode_tile_layers(gzip_cache, g, &tb, &opts.for_tile(zoom, x, y), diagnostics);
         if let Err(error) = account_sources(g, &mvt, zoom, opts, diagnostics) {
             return Some(Err(error));
         }
-        if let Some(f) = fills {
-            f.note_shed(fill_tally.shed);
-        }
-        Some(encoded_tile(x, y, mvt, fill_tally))
+        Some(encoded_tile(x, y, mvt))
     };
     // #876: each tile's span in the trace, with what it encoded to.
-    let encode_group = |g: &[Member]| {
-        let span = crate::tile_trace::tile(g[0].key, zoom);
-        let done = encode_tile(g);
+    let encode_group = |tile: std::ops::Range<usize>| {
+        let span = crate::tile_trace::tile(members.key(&tile), zoom);
+        let _encode = ExportTimers::scope(&timers.encode);
+        let mut g = match members.unpack(tile) {
+            Ok(g) => g,
+            Err(error) => return Some(Err(error)),
+        };
+        // Joined layers follow each other, each in its own order.
+        for g in g.chunk_by_mut(|a, b| a.layer == b.layer) {
+            let layer = opts.layers.get(usize::from(g[0].layer));
+            sort_tile_for_encode(g, layer.map_or(&opts.feature_order, |l| &l.order));
+        }
+        let vertices = match &span {
+            Some(_) => g.iter().map(|m| m.geom.coords_count()).sum(),
+            None => 0,
+        };
+        let done = encode_tile(&mut g);
         if let Some(span) = span {
             let t = done.as_ref().and_then(|r| r.as_ref().ok());
             span.close(&crate::tile_trace::TileFacts {
                 members: g.len(),
-                vertices: g.iter().map(|m| m.geom.coords_count()).sum(),
+                vertices,
                 passes: t.map_or(0, |t| t.valve.passes),
                 merged: t.map_or(0, |t| t.valve.merged),
                 raw_bytes: t.map_or(0, |t| t.raw_len),
@@ -430,15 +373,10 @@ pub(super) fn encode_layer_members(
     // serial chain, so a dense tile that starts late sets the wall of its
     // level group. The results are put back in key order, so the output is
     // unchanged.
-    let mut order: Vec<usize> = (0..groups.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(groups[i].len()));
+    tiles.sort_by_key(|(_, g)| std::cmp::Reverse(g.len()));
     let mut done: Vec<(usize, Option<Result<EncodedTile, ExportError>>)> =
         crate::tile_trace::wait("tiles", |site| {
-            order
-                .into_par_iter()
-                .with_max_len(1)
-                .map(|i| (i, site.body(|| encode_group(groups[i]))))
-                .collect()
+            crate::owner_map::stealing_map(tiles, |(i, g)| (i, site.body(|| encode_group(g))))
         });
     done.sort_unstable_by_key(|(i, _)| *i);
     done.into_iter().filter_map(|(_, r)| r).collect()
@@ -463,6 +401,8 @@ pub(super) struct TileMvt {
     /// Raw bytes and the gzip of exactly those bytes. Mutable access to the
     /// raw buffer invalidates gzip before exposing the buffer.
     pub(super) data: TileData,
+    /// The share of the MVT's bytes that is outlines; the rest is attributes.
+    pub(super) outline_share: f64,
     /// MVT features actually written to the layer. A `GeometryCollection`
     /// member contributes one per geometry kind it holds (#431).
     pub(super) features: usize,
@@ -482,15 +422,6 @@ pub(super) struct TileMvt {
     pub(super) mlt_error: Option<String>,
 }
 
-// A read-only cached-gzip view for fill's existing cost observer. All raw
-// mutation goes through TileData's invalidating mutable view.
-impl std::ops::Deref for TileMvt {
-    type Target = TileData;
-    fn deref(&self) -> &Self::Target {
-        &self.data
-    }
-}
-
 /// What the size valve did to one tile (#745), for the report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ValveTally {
@@ -508,171 +439,63 @@ pub(super) struct ValveTally {
     /// Encodes the tile took, the first included: 1 for a tile that fit at
     /// once, under either valve.
     pub(super) passes: u32,
-    /// The merge threshold the tile ended on.
-    pub(super) mingap: u64,
     /// Tiles the valve left over the limit: 0 or 1 per tile, summed (#814).
     pub(super) over_limit: usize,
     /// The over-cap tile's lone survivor absorbed another source feature.
     pub(super) over_limit_merged: bool,
+    /// Of the merged and dropped members, those the tile's grid shows nothing
+    /// of, so no tile would have had them. Less than none where a coarser grid
+    /// shows nothing of others.
+    pub(super) undrawn: isize,
 }
 
-/// One #750 coverage-fill feature of a tile: the fill polygons that joined
-/// one of the tile's features, drawn with that feature's id and tags. Built
-/// once per tile; the fill then takes only the room the size valve leaves
-/// ([`with_fill`]).
-pub(super) struct FillFeature {
-    pub(super) id: Option<u64>,
-    pub(super) source_row: u64,
-    pub(super) props: SharedProps,
-    pub(super) cmds: Vec<u32>,
-    /// Its polygons and their vertices, for the report.
-    pub(super) polygons: usize,
-    pub(super) vertices: usize,
-    /// Its area in tile units², which decides what is shed first.
-    pub(super) area: f64,
-}
-
-impl FillFeature {
-    pub(super) fn encode_fill(
-        id: Option<u64>,
-        source_row: u64,
-        props: SharedProps,
-        polys: &[&coverage_fill::FillPolygon],
-        diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> Self {
-        #[cfg(test)]
-        coverage_fill::cost_probe::update(|c| c.fill_polygons_encoded += polys.len());
-        Self {
-            id,
-            source_row,
-            props,
-            cmds: crate::mvt::encode_tile_unit_polygons(polys.iter().copied(), diagnostics),
-            polygons: polys.len(),
-            vertices: polys.iter().flat_map(|p| p.iter()).map(Vec::len).sum(),
-            area: polys.iter().map(|p| coverage_fill::poly_area(p)).sum(),
-        }
-    }
-}
-
-/// What a tile's coverage fill drew (#750), for the report.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct FillTally {
-    /// Fill polygons drawn.
-    pub(super) polygons: usize,
-    /// Their vertices, holes included.
-    pub(super) vertices: usize,
-    /// Fill polygons left out to stay within [`fill_tile_bytes`], or to leave
-    /// the tile's own features their room ([`with_fill`]).
-    pub(super) shed: usize,
-}
-
-/// A tile's fill features: every fill polygon joins the member whose tile-unit
-/// bbox holds it ([`coverage_fill::assign_hosts`]), and each host's polygons
-/// are encoded once as one MultiPolygon.
-pub(super) fn fill_features(
-    polys: &[coverage_fill::FillPolygon],
-    members: &[Member],
-    tb: &TileBounds,
-    opts: &ExportOptions,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> (Vec<FillFeature>, FillTally) {
-    if members.is_empty() || polys.is_empty() {
-        return (Vec::new(), FillTally::default());
-    }
-    let (kept, shed) = coverage_fill::within_budget(polys, fill_tile_bytes(opts));
-    let polys: Vec<&coverage_fill::FillPolygon> = kept.into_iter().map(|i| &polys[i]).collect();
-    let polys = polys.as_slice();
-    let tally = FillTally {
-        polygons: polys.len(),
-        vertices: polys.iter().flat_map(|p| p.iter()).map(Vec::len).sum(),
-        shed,
-    };
-    let proj = crate::mvt::TileProjector::new(tb, opts.extent);
-    // A polygon fill takes a polygon's tags when the tile has polygons: a
-    // road's or a point's would colour it by the wrong attributes.
-    let polygonal =
-        |m: &Member| matches!(*m.geom, Geometry::Polygon(_) | Geometry::MultiPolygon(_));
-    let any_polygon = members.iter().any(polygonal);
-    let hosts: Vec<[f64; 4]> = members
-        .iter()
-        .map(|m| match m.geom.bounding_rect() {
-            Some(_) if any_polygon && !polygonal(m) => [f64::INFINITY; 4],
-            Some(r) => {
-                let (x0, y0) = proj.project(r.min().x, r.max().y);
-                let (x1, y1) = proj.project(r.max().x, r.min().y);
-                [x0, y0, x1, y1]
-            }
-            None => [f64::INFINITY; 4],
-        })
-        .collect();
-    let mut groups: std::collections::BTreeMap<usize, Vec<&coverage_fill::FillPolygon>> =
-        std::collections::BTreeMap::new();
-    for (poly, host) in polys
-        .iter()
-        .copied()
-        .zip(coverage_fill::assign_hosts(polys.iter().copied(), &hosts))
-    {
-        groups.entry(host).or_default().push(poly);
-    }
-    let feats = groups
-        .into_iter()
-        .map(|(host, group)| {
-            FillFeature::encode_fill(
-                members[host].id,
-                members[host].seq,
-                members[host].props.clone(),
-                &group,
-                diagnostics,
-            )
-        })
-        .filter(|f| !f.cmds.is_empty())
-        .collect();
-
-    (feats, tally)
-}
-
-/// Tile-byte allowance for a tile's #750 fill: a quarter of its size limit,
-/// with a compressed limit read as about twice that many raw bytes. This is
-/// separate from the memory workspace granted under `MemoryPhase::Fill`.
-/// Unlimited without a limit. At half the limit the size valve ran up to
-/// ten passes per dense tile squeezing the tile's own features into the
-/// rest, each pass re-encoding the whole tile; at a quarter, coverage on FTW
-/// Moldova was the same and the export 27% faster.
-pub(super) fn fill_tile_bytes(opts: &ExportOptions) -> usize {
-    let raw = opts.tile_size_limit.filter(|&l| l > 0);
-    let gz = opts
-        .compressed_tile_size_limit
-        .filter(|&l| l > 0)
-        .map(|l| l.saturating_mul(2));
-    match (raw, gz) {
-        (Some(a), Some(b)) => a.min(b) / 4,
-        (Some(a), None) | (None, Some(a)) => a / 4,
-        (None, None) => usize::MAX,
+impl ValveTally {
+    /// The features the tile lost: those joined, and those left out.
+    pub(super) fn lost(&self) -> (usize, usize) {
+        let undrawn = self.undrawn.clamp(0, self.merged as isize);
+        let left_out = self.dropped as isize - (self.undrawn - undrawn);
+        (self.merged - undrawn as usize, left_out.max(0) as usize)
     }
 }
 
 /// What [`build_mvt`] needs from a tile feature: a plain member, or a member
 /// with others merged into it (#745).
 pub(super) trait TileFeature: Sync {
-    fn geometry(&self) -> &Geometry<f64>;
+    /// Its own geometry, without the parts of members merged into it.
+    fn own_geometry(&self) -> &Geometry<f64>;
+    /// The width and height of what it draws, together.
+    fn size(&self) -> f64 {
+        let b = geo::BoundingRect::bounding_rect(self.own_geometry());
+        b.map_or(0.0, |b| b.width() + b.height())
+    }
+    /// The coordinates it draws, those of merged members included.
     fn coords_count(&self) -> usize {
-        self.geometry().coords_count()
+        self.own_geometry().coords_count()
+    }
+    /// Encode what it draws for a tile.
+    fn encode(
+        &self,
+        tb: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> EncodedFeatureGeometry {
+        EncodedFeatureGeometry::encode(self.own_geometry(), tb, extent, diagnostics)
     }
     fn properties(&self) -> &SharedProps;
     fn feature_id(&self) -> Option<u64>;
     fn source_row(&self) -> u64;
     /// The point-thinning rank ([`point_rank`]).
     fn rank(&self) -> u64;
-    fn band(&self) -> u16;
+    fn layer(&self) -> u16;
 }
 
 impl TileFeature for Member {
-    fn band(&self) -> u16 {
+    fn layer(&self) -> u16 {
         #[cfg(test)]
-        JOINT_BAND_READS.with(|n| n.set(n.get() + 1));
-        self.band
+        JOINT_LAYER_READS.with(|n| n.set(n.get() + 1));
+        self.layer
     }
-    fn geometry(&self) -> &Geometry<f64> {
+    fn own_geometry(&self) -> &Geometry<f64> {
         &self.geom
     }
     fn properties(&self) -> &SharedProps {
@@ -691,15 +514,26 @@ impl TileFeature for Member {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static JOINT_BAND_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static JOINT_LAYER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl TileFeature for coalesce_valve::Merged<'_> {
-    fn band(&self) -> u16 {
-        self.target.band
+    fn layer(&self) -> u16 {
+        self.target.layer
     }
-    fn geometry(&self) -> &Geometry<f64> {
-        self.geometry()
+    fn own_geometry(&self) -> &Geometry<f64> {
+        &self.target.geom
+    }
+    fn encode(
+        &self,
+        tb: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> EncodedFeatureGeometry {
+        self.encode(tb, extent, diagnostics)
+    }
+    fn size(&self) -> f64 {
+        self.size()
     }
     fn coords_count(&self) -> usize {
         self.coords_count()
@@ -719,11 +553,22 @@ impl TileFeature for coalesce_valve::Merged<'_> {
 }
 
 impl<T: TileFeature + ?Sized> TileFeature for &T {
-    fn band(&self) -> u16 {
-        (**self).band()
+    fn layer(&self) -> u16 {
+        (**self).layer()
     }
-    fn geometry(&self) -> &Geometry<f64> {
-        (**self).geometry()
+    fn own_geometry(&self) -> &Geometry<f64> {
+        (**self).own_geometry()
+    }
+    fn size(&self) -> f64 {
+        (**self).size()
+    }
+    fn encode(
+        &self,
+        tb: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> EncodedFeatureGeometry {
+        (**self).encode(tb, extent, diagnostics)
     }
     fn coords_count(&self) -> usize {
         (**self).coords_count()
@@ -742,12 +587,19 @@ impl<T: TileFeature + ?Sized> TileFeature for &T {
     }
 }
 
+/// A layer of a joined tile.
+pub(super) struct JoinedLayer {
+    pub(super) name: String,
+    pub(super) order: FeatureOrder,
+}
+
 /// The valve's export options and optional joint layer mapping. A normal
 /// export uses an empty mapping and the original single-layer build path.
 #[derive(Clone, Copy)]
 pub(super) struct TileEncoding<'a> {
     pub(super) options: &'a ExportOptions,
-    pub(super) layers: &'a [(u16, String)],
+    /// The layers of a joined tile, by [`Member::layer`]; empty for one export's own.
+    pub(super) layers: &'a [JoinedLayer],
     /// #768: every tile's valve floors (`--valve-scope smooth|zoom`).
     floors: Option<&'a valve_predict::ValveFloors>,
     /// The valve floors of the tile being encoded.
@@ -790,45 +642,35 @@ impl std::ops::Deref for TileEncoding<'_> {
 }
 
 /// Encode a single tile's members to MVT bytes, applying the size valve.
-///
-/// The valve fits the tile's own features alone, exactly as without a #750
-/// fill; the fill then takes only the room they leave ([`with_fill`]), so
-/// it never makes the valve merge or drop a real feature. `fill_tally`
-/// counts what of the fill is drawn and shed.
 #[cfg(test)]
 pub(super) fn encode_tile(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[Member],
     tb: &TileBounds,
     opts: &ExportOptions,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     encode_tile_layers(
         gzip_cache,
-        members,
+        &mut members.to_vec(),
         tb,
         &TileEncoding::single(opts),
-        fill,
-        fill_tally,
         diagnostics,
     )
 }
 
+/// The merge valve takes the geometries of `members` ([`coalesce_valve::Source`]).
 pub(super) fn encode_tile_layers(
     gzip_cache: &Arc<TileGzipCache>,
-    members: &[Member],
+    members: &mut [Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     if opts.size_valve == SizeValve::Merge && !is_point_like(members) {
-        return merge_to_fit(gzip_cache, members, tb, opts, fill, fill_tally, diagnostics);
+        return merge_to_fit(gzip_cache, members, tb, opts, diagnostics);
     }
-    drop_to_fit(gzip_cache, members, tb, opts, fill, fill_tally, diagnostics)
+    drop_to_fit(gzip_cache, members, tb, opts, diagnostics)
 }
 
 /// Retained input for the merge's joint valve. No overview is opened until a
@@ -846,8 +688,12 @@ pub(crate) struct JointSource {
 /// shed or merge members. Tile ids already include the zoom.
 #[derive(Clone, Default)]
 pub(crate) struct JointMembers {
+    /// Zero for a tile where the source draws nothing. A join's refit passes
+    /// over the source there: a shard may not hold it at all (#839).
     pub(super) tile_counts: BTreeMap<u64, usize>,
     pub(super) member_bytes: Option<u64>,
+    /// Features a tile lost to the valves: those joined, and those left out.
+    pub(crate) reduced: BTreeMap<u64, (usize, usize)>,
 }
 
 /// A merge's retained overview plans. Footers, columns, CRS and zoom ladders
@@ -858,9 +704,9 @@ pub(crate) struct JoinedTileFitter<'a> {
 
 pub(super) struct OpenedJointSource<'a> {
     pub(super) source: &'a JointSource,
-    pub(super) reader: OverviewReader,
+    pub(super) reader: OverviewFile,
     pub(super) columns: ResolvedColumns,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) zooms: Vec<u8>,
     /// #802: the finest level's pins, as the source export built them, so a
     /// refitted max-zoom tile keeps the borders its source export kept.
@@ -891,23 +737,62 @@ impl<'a> JoinedTileFitter<'a> {
 
     /// The joins this fitter may refit; the rest are reported and left to
     /// the source valves (see [`joined_tiles_within`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ExportError::TileExceedsMemory`] for a join past a shard's share: the
+    /// whole build would refit it, so leaving it would change the tiles.
     pub(crate) fn within_memory(
         &self,
         tiles: BTreeSet<u64>,
         diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> BTreeSet<u64> {
+    ) -> Result<BTreeSet<u64>, ExportError> {
         let limit = probe_oom_memory_limit().filter(|limit| {
             limit.source != MemoryLimitSource::Override && !skip_memory_preflight_from_env()
         });
         let Some(limit) = limit else {
-            return tiles;
+            return Ok(tiles);
         };
+        self.within_limit(tiles, limit, diagnostics)
+    }
+
+    pub(super) fn within_limit(
+        &self,
+        tiles: BTreeSet<u64>,
+        limit: MemoryLimit,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<BTreeSet<u64>, ExportError> {
         let fit = joined_tiles_within(
             &tiles,
             self.sources.iter().map(|s| &s.source.members),
             limit,
         );
         if let Some(first) = tiles.difference(&fit).next() {
+            if limit.source == MemoryLimitSource::Share {
+                let (zoom, x, y) = crate::pmtiles_writer::tile_id_to_zxy(*first)
+                    .map_err(|e| ExportError::Io(std::io::Error::other(e.to_string())))?;
+                let mut members = 0;
+                let mut estimate_bytes = 0u64;
+                for source in &self.sources {
+                    let source = &source.source.members;
+                    let count = source.tile_counts.get(first).copied().unwrap_or(0);
+                    members += count;
+                    estimate_bytes = estimate_bytes.saturating_add(
+                        (count as u64).saturating_mul(source.member_bytes.unwrap_or(0)),
+                    );
+                }
+                let coarsest = self.sources.iter().map(|s| s.source.min_zoom).min();
+                return Err(ExportError::TileExceedsMemory {
+                    level: usize::from(zoom.saturating_sub(coarsest.unwrap_or(0))),
+                    zoom,
+                    x,
+                    y,
+                    members,
+                    estimate_bytes,
+                    available_bytes: limit.bytes,
+                    limit_source: limit.source.describe(),
+                });
+            }
             diagnostics.warn(format!(
                 "{} joined tile(s) over a size cap (first id {first}) were not refitted: \
                  their members across layers exceed the {} of {} bytes",
@@ -916,7 +801,7 @@ impl<'a> JoinedTileFitter<'a> {
                 limit.bytes
             ));
         }
-        fit
+        Ok(fit)
     }
 
     pub(crate) fn open(
@@ -927,18 +812,18 @@ impl<'a> JoinedTileFitter<'a> {
         let sources = sources
             .into_iter()
             .map(|source| {
-                let reader = OverviewReader::open(&source.path)?;
+                let reader = OverviewFile::open(&source.path)?;
                 let zooms = resolve_level_zooms(reader.meta(), reader.num_levels())?;
                 let band = BandRead {
-                    source: reader.source(),
+                    file: &reader,
                     budget: export_budget(),
                     profile: source.options.profile,
                 };
                 let columns = resolve_export_columns((&reader, band), &source.options, &zooms)?;
-                let crs = crs_from_descriptor(reader.resolved_schema(), &source.path, replay)?;
+                let plane = reader.plane(zooms[zooms.len() - 1], &source.options)?;
                 let pins = finest_level_pins(
                     (&reader, band),
-                    crs,
+                    plane,
                     &source.options,
                     &mut export_budget(),
                     replay,
@@ -947,7 +832,7 @@ impl<'a> JoinedTileFitter<'a> {
                     source,
                     reader,
                     columns,
-                    crs,
+                    plane,
                     zooms,
                     pins,
                 })
@@ -987,7 +872,7 @@ impl<'a> JoinedTileFitter<'a> {
         // valve chains, while a wave reads each layer only once. The tile-set
         // restriction also prunes disjoint bboxes and prevents clipping holes
         // between requested ids, as in variable-depth and shard exports.
-        let tile_counts = tiles.iter().map(|&id| (id, 1)).collect();
+        let tile_counts: BTreeMap<_, _> = tiles.iter().map(|&id| (id, 1)).collect();
         let plan = LevelPlan::cut(
             zoom,
             plan_partitions(&tile_counts, zoom, 1),
@@ -996,14 +881,14 @@ impl<'a> JoinedTileFitter<'a> {
         );
         let mut replacements = BTreeMap::new();
         for wave in plan.waves() {
-            let mut buckets: Vec<Vec<Member>> = (0..wave.len()).map(|_| Vec::new()).collect();
+            let mut buckets: Vec<Vec<Run>> = (0..wave.len()).map(|_| Vec::new()).collect();
             let mut layers = Vec::new();
             let mut seq_base = 0;
             for OpenedJointSource {
                 source,
                 reader,
                 columns,
-                crs,
+                plane,
                 zooms,
                 pins,
             } in &self.sources
@@ -1014,23 +899,28 @@ impl<'a> JoinedTileFitter<'a> {
                 let Some(level_idx) = zooms.iter().position(|&z| z == zoom) else {
                     continue;
                 };
+                let counts = &source.members.tile_counts;
+                let mut drawn = tile_counts.clone();
+                drawn.retain(|id, _| counts.get(id) != Some(&0));
+                if drawn.is_empty() {
+                    continue;
+                }
                 let ctx = LevelCtx {
                     reader,
                     band: BandRead {
-                        source: reader.source(),
+                        file: reader,
                         budget: export_budget(),
                         profile: source.options.profile,
                     },
                     level_idx,
-                    crs: *crs,
+                    plane: *plane,
                     zoom,
                     opts: &source.options,
                     gzip_cache: &cache,
                     published: &columns.published,
                     feature_id: columns.feature_id.as_ref(),
                     timers: &timers,
-                    fills: None,
-                    tiles: Some(&tile_counts),
+                    tiles: Some(&drawn),
                     pins: pins.as_ref(),
                     // A joined tile is fitted alone (merge's joint valve).
                     floors: None,
@@ -1038,41 +928,44 @@ impl<'a> JoinedTileFitter<'a> {
                     work: &Mutex::new(ExportWorkTally::default()),
                 };
                 let collected = collect_wave(&ctx, wave, replay)?.buckets;
-                let mut bands = BTreeMap::new();
+                let layer = u16::try_from(layers.len()).map_err(|_| {
+                    ExportError::Io(std::io::Error::other("too many joint valve layers"))
+                })?;
+                layers.push(JoinedLayer {
+                    name: source.options.layer_name.clone(),
+                    order: source.options.feature_order.clone(),
+                });
                 let mut next_seq = seq_base;
-                for (bucket, mut members) in buckets.iter_mut().zip(collected) {
-                    sort_members_for_encode(&mut members, &source.options.feature_order);
-                    for m in &mut members {
-                        let next_band = u16::try_from(layers.len()).map_err(|_| {
-                            ExportError::Io(std::io::Error::other("too many joint valve bands"))
-                        })?;
-                        m.band = *bands.entry(m.band).or_insert_with(|| {
-                            layers.push((next_band, source.options.layer_name.clone()));
-                            next_band
-                        });
-                        m.seq += seq_base;
-                        next_seq = next_seq.max(m.seq + 1);
+                for (bucket, runs) in buckets.iter_mut().zip(collected) {
+                    for mut run in runs {
+                        (run.layer, run.seq_base) = (layer, seq_base);
+                        next_seq = next_seq.max(run.seq_end());
+                        bucket.push(run);
                     }
-                    bucket.extend(members);
                 }
                 seq_base = next_seq;
             }
-            // DIVERGENCE FROM TIPPECANOE: gaps and predecessors remain local to
-            // each overview row group, with concatenated layer sequences rather
-            // than one global spatial stream (tile.cpp:1176-1195, 2016-2050).
+            // DIVERGENCE FROM TIPPECANOE: only features of one layer join, and not
+            // a feature and the one before it in one global stream
+            // (tile.cpp:1176-1195, 2016-2050).
             let encoded = encode_buckets(
                 &cache,
-                (buckets, None),
+                buckets,
                 zoom,
                 &TileEncoding {
                     layers: &layers,
                     ..TileEncoding::single(opts)
                 },
-                None,
                 &timers,
                 replay,
             )?;
             for tile in encoded.into_iter().flatten() {
+                let (merged, left_out) = tile.valve.lost();
+                diagnostics.record(crate::diagnostics::Diagnostic::FeaturesReduced {
+                    count: merged + left_out,
+                    valve: opts.size_valve,
+                    merged,
+                });
                 diagnostics.record(crate::diagnostics::Diagnostic::Merged {
                     count: tile.valve.merged,
                 });
@@ -1225,54 +1118,51 @@ pub(super) fn build_mvt<M: TileFeature>(
     members: &[M],
     tb: &TileBounds,
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
-    build_mvt_with(gzip_cache, members, opts, fill, |m| {
-        EncodedFeatureGeometry::encode(m.geometry(), tb, opts.extent, diagnostics)
+    build_mvt_with(gzip_cache, members, opts, |m| {
+        m.encode(tb, opts.extent, diagnostics)
     })
 }
 
 // One encoder for both valves. The ordinary export takes the original build
-// path; only a joint retry supplies a band-to-layer mapping.
+// path; only a joint retry supplies the layers.
 pub(super) fn build_tile_layers<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
-    layers: &[(u16, String)],
+    layers: &[JoinedLayer],
     members: &[M],
     tb: &TileBounds,
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     if layers.is_empty() {
-        return build_mvt(cache, members, tb, opts, fill, diagnostics);
+        return build_mvt(cache, members, tb, opts, diagnostics);
     }
-    build_tile_layers_with(cache, layers, members, opts, fill, |m| {
-        EncodedFeatureGeometry::encode(m.geometry(), tb, opts.extent, diagnostics)
+    build_tile_layers_with(cache, layers, members, opts, |m| {
+        m.encode(tb, opts.extent, diagnostics)
     })
 }
 
 pub(super) fn build_tile_layers_with<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
-    layers: &[(u16, String)],
+    layers: &[JoinedLayer],
     members: &[M],
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
 ) -> TileMvt {
     if layers.is_empty() {
-        return build_mvt_with(cache, members, opts, fill, encode);
+        return build_mvt_with(cache, members, opts, encode);
     }
-    debug_assert!(fill.is_empty());
-    let mut out = build_mvt_with(cache, &[] as &[M], opts, &[], &encode);
+    let mut out = build_mvt_with(cache, &[] as &[M], opts, &encode);
     let mut bytes = Vec::new();
+    let mut outlines = 0.0;
     // Group in one member walk, preserving both the first occurrence of
     // each layer and the draw order within it. Rescanning all members for
-    // every layer, with a band-list search per member, was quadratic in
+    // every layer, with a layer-list search per member, was quadratic in
     // the number of layers on every valve pass.
     let mut grouped: Vec<(&String, Vec<&M>)> = Vec::new();
-    let mut bands = BTreeMap::new();
-    for (band, name) in layers {
+    let mut indices = BTreeMap::new();
+    for (layer, JoinedLayer { name, .. }) in (0u16..).zip(layers) {
         let index = grouped
             .iter()
             .position(|(n, _)| *n == name)
@@ -1280,10 +1170,10 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
                 grouped.push((name, Vec::new()));
                 grouped.len() - 1
             });
-        bands.insert(*band, index);
+        indices.insert(layer, index);
     }
     for member in members {
-        if let Some(&index) = bands.get(&member.band()) {
+        if let Some(&index) = indices.get(&member.layer()) {
             grouped[index].1.push(member);
         }
     }
@@ -1291,28 +1181,30 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
     // Layers encode independently; the joint valve re-encodes all of them on
     // every pass, so build them in parallel and join in layer order.
     let built: Vec<TileMvt> = crate::tile_trace::wait("layers", |site| {
-        grouped
-            .into_par_iter()
-            .map(|(name, selected)| {
-                site.body(|| {
-                    let layer_opts = ExportOptions {
-                        layer_name: name.clone(),
-                        tile_format: TileFormat::Mvt,
-                        ..opts.clone()
-                    };
-                    build_mvt_with(cache, &selected, &layer_opts, &[], |m| encode(*m))
-                })
+        crate::owner_map::owner_map(&grouped, |(name, selected)| {
+            site.body(|| {
+                let layer_opts = ExportOptions {
+                    layer_name: name.to_string(),
+                    tile_format: TileFormat::Mvt,
+                    ..opts.clone()
+                };
+                build_mvt_with(cache, selected, &layer_opts, |m| encode(*m))
             })
-            .collect()
+        })
     });
     for layer in built {
-        bytes.extend_from_slice(&layer.data);
+        // A layer's own export writes no tile where nothing is drawn.
+        if layer.features > 0 {
+            bytes.extend_from_slice(&layer.data);
+        }
         out.features += layer.features;
+        outlines += layer.outline_share * layer.data.len() as f64;
         out.unencodable += layer.unencodable;
         out.quantized += layer.quantized;
         out.source_ids.extend(layer.source_ids);
         out.source_losses.extend(layer.source_losses);
     }
+    out.outline_share = outlines / bytes.len().max(1) as f64;
     let (data, error) = match crate::tile_trace::stage(Stage::LFinish, || {
         crate::tile_format::finish_tile(bytes, opts.tile_format, opts.mlt_profile)
     }) {
@@ -1331,11 +1223,9 @@ pub(super) fn build_mvt_with<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
 ) -> TileMvt {
-    build_mvt_within(gzip_cache, members, opts, fill, encode, usize::MAX)
-        .expect("no limit to exceed")
+    build_mvt_within(gzip_cache, members, opts, encode, usize::MAX).expect("no limit to exceed")
 }
 
 /// [`build_mvt_with`], given up (`None`) as soon as the layer's encoded
@@ -1345,7 +1235,6 @@ pub(super) fn build_mvt_within<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
     raw_limit: usize,
 ) -> Option<TileMvt> {
@@ -1372,13 +1261,6 @@ pub(super) fn build_mvt_within<M: TileFeature>(
         }
     };
     let mut layer = crate::mvt::StreamingLayerBuilder::new(&opts.layer_name, opts.extent);
-    // #750: the coverage fill comes first, so a renderer draws it under the
-    // tile's own features. Each fill feature carries its host's id and tags.
-    for f in fill {
-        let geom = EncodedFeatureGeometry::Parts(vec![(f.cmds.clone(), GeomType::Polygon)]);
-        track(f.id.map(|_| f.source_row), &geom);
-        layer.add_borrowed_feature(f.id, geom, f.props.iter());
-    }
     if encode_in_parallel(members) {
         // Bound the geometry staging buffer as well as the serialized layer.
         // Intern and emit each chunk in original member order; only geometry
@@ -1413,11 +1295,10 @@ pub(super) fn build_mvt_within<M: TileFeature>(
             }
         }
     }
-    // The fill is drawn but is not the data's own features: the report,
-    // the tilestats and the empty-tile check count members only (#750).
-    let features = layer.feature_count() - fill.len();
+    let features = layer.feature_count();
     let unencodable = layer.dropped_features();
     let quantized = layer.quantized_features();
+    let outline_share = layer.outline_bytes() as f64 / layer.encoded_len().max(1) as f64;
     let (data, mlt_error) = match crate::tile_trace::stage(Stage::LFinish, || {
         crate::tile_format::finish_tile(layer.build(), opts.tile_format, opts.mlt_profile)
     }) {
@@ -1429,6 +1310,7 @@ pub(super) fn build_mvt_within<M: TileFeature>(
         source_ids,
         source_losses,
         data: data.into(),
+        outline_share,
         features,
         unencodable,
         quantized,
@@ -1492,7 +1374,7 @@ pub(crate) mod joined_tile_probe {
 
 #[cfg(test)]
 mod tests {
-    use geo::{LineString, Point};
+    use geo::Point;
 
     use super::super::tests::*;
     use super::*;
@@ -1506,11 +1388,11 @@ mod tests {
             key: 0,
             seq,
             rank: point_rank(seq),
-            geom: Geometry::Point(Point::new(seq as f64 * 0.001, 0.0)).into(),
+            geom: Geometry::Point(Point::new(seq as f64 * 0.001, 0.0)),
             props: SharedProps::new(vec![("level".into(), PropertyValue::Double(level))]),
             id: None,
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         }
     }
 
@@ -1518,7 +1400,8 @@ mod tests {
     /// features in iteration order, so this is the paint sequence.
     fn paint_order(members: Vec<Member>, order: &FeatureOrder) -> Vec<u64> {
         let mut m = members;
-        sort_members_for_encode(&mut m, order);
+        m.sort_by_key(|x| x.seq);
+        sort_tile_for_encode(&mut m, order);
         m.iter().map(|x| x.seq).collect()
     }
 
@@ -1533,6 +1416,25 @@ mod tests {
             ordered_member(5, 0.35),
         ];
         assert_eq!(paint_order(members, &FeatureOrder::Input), vec![2, 5, 7]);
+    }
+
+    #[test]
+    fn members_sorted_and_unpacked_in_chunks_keep_their_order() {
+        let n = 3 * SORT_CHUNK_MEMBERS as u64 + 1;
+        let runs: Vec<Run> = (0..n)
+            .map(|k| {
+                let mut m = ordered_member(k * 7919 % n, 0.0);
+                m.key = m.seq / 9_000;
+                packed(m)
+            })
+            .collect();
+        let members = TileRuns::new(runs);
+        let tiles = members.tiles().into_iter();
+        let seqs: Vec<u64> = tiles
+            .flat_map(|t| members.unpack(t).unwrap())
+            .map(|m| m.seq)
+            .collect();
+        assert_eq!(seqs, (0..n).collect::<Vec<_>>());
     }
 
     /// #361: styling a nested stack needs the small hot cores painted last.
@@ -1658,34 +1560,101 @@ mod tests {
     }
 
     /// Ordering is per tile: a sort must never move a member across tile keys,
-    /// or `encode_members`' run-grouping would silently split tiles.
+    /// which would silently split tiles.
     #[test]
     fn column_feature_order_never_reorders_across_tiles() {
         let mk = |key: u64, seq: u64, level: f64| Member {
             key,
             seq,
             rank: point_rank(seq),
-            geom: Geometry::Point(Point::new(0.0, 0.0)).into(),
+            geom: Geometry::Point(Point::new(0.0, 0.0)),
             props: SharedProps::new(vec![("level".into(), PropertyValue::Double(level))]),
             id: None,
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         };
         // Tile 1's low value must not migrate ahead of tile 0's high value.
-        let mut members = vec![mk(1, 0, 0.1), mk(0, 1, 0.9), mk(0, 2, 0.2)];
-        sort_members_for_encode(
-            &mut members,
-            &FeatureOrder::Column {
-                name: "level".to_string(),
-                descending: false,
-            },
-        );
+        let runs = [mk(1, 0, 0.1), mk(0, 1, 0.9), mk(0, 2, 0.2)].map(packed);
+        let order = FeatureOrder::Column {
+            name: "level".to_string(),
+            descending: false,
+        };
+        let runs = TileRuns::new(runs.into());
+        let mut members = Vec::new();
+        for tile in runs.tiles() {
+            let mut tile = runs.unpack(tile).unwrap();
+            sort_tile_for_encode(&mut tile, &order);
+            members.append(&mut tile);
+        }
         let keys: Vec<u64> = members.iter().map(|m| m.key).collect();
         assert_eq!(keys, vec![0, 0, 1], "tiles must stay grouped and ascending");
         assert_eq!(
             members.iter().map(|m| m.seq).collect::<Vec<_>>(),
             vec![2, 1, 0],
             "sorting applies within each tile, not across the whole level"
+        );
+    }
+
+    /// A joined tile draws each layer in the order its own export asked for,
+    /// whatever order the runs come in.
+    #[test]
+    fn joined_layers_keep_their_own_feature_orders() {
+        let column = |descending| FeatureOrder::Column {
+            name: "level".into(),
+            descending,
+        };
+        let layers = [
+            ("up", column(false)),
+            ("down", column(true)),
+            ("input", FeatureOrder::Input),
+        ]
+        .map(|(name, order)| JoinedLayer {
+            name: name.into(),
+            order,
+        });
+        let levels = [0.5, 0.2, 0.9];
+        let mut runs = Vec::new();
+        for layer in 0..3u16 {
+            for (seq, level) in (0..).zip(levels) {
+                let mut run = packed(ordered_member(seq, level));
+                (run.layer, run.seq_base) = (layer, 3 * u64::from(layer));
+                assert_eq!(run.seq_end(), 3 * u64::from(layer) + seq + 1);
+                runs.push(run);
+            }
+        }
+        runs.reverse();
+        let opts = ExportOptions::default();
+        let tiles = encode_layer_members(
+            &test_gzip_cache(),
+            runs,
+            0,
+            &TileEncoding {
+                layers: &layers,
+                ..TileEncoding::single(&opts)
+            },
+            &ExportTimers::default(),
+            &crate::diagnostics::Diagnostics::silent(),
+        )
+        .unwrap();
+        assert_eq!(tiles.len(), 1);
+        let gzip = crate::compression::Compression::Gzip;
+        let raw = crate::compression::decompress(&tiles[0].data, gzip).unwrap();
+        let drawn: Vec<(String, Vec<f64>)> = (decode_tile(&raw).layers.iter())
+            .map(|l| {
+                let level = |f: &crate::vector_tile::tile::Feature| {
+                    let v = &l.values[f.tags[1] as usize];
+                    v.double_value.or(v.float_value.map(f64::from)).unwrap()
+                };
+                (l.name.clone(), l.features.iter().map(level).collect())
+            })
+            .collect();
+        assert_eq!(
+            drawn,
+            [
+                ("up".into(), vec![0.2, 0.5, 0.9]),
+                ("down".into(), vec![0.9, 0.5, 0.2]),
+                ("input".into(), levels.to_vec()),
+            ]
         );
     }
 
@@ -1698,11 +1667,11 @@ mod tests {
             key: 0,
             seq,
             rank: point_rank(seq),
-            geom: Geometry::Point(Point::new(0.0, 0.0)).into(),
+            geom: Geometry::Point(Point::new(0.0, 0.0)),
             props: SharedProps::new(vec![("n".into(), v)]),
             id: None,
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         };
         let members = vec![
             mk(0, PropertyValue::Int(10)),
@@ -1758,41 +1727,10 @@ mod tests {
     fn drop_valve_point_tile_keeps_its_best_ranked_points() {
         let members: Vec<Member> = (0..10).map(|i| point_member(i as f64, 0.0, i)).collect();
         let kept = select_kept_members(&members, 3);
-        let xs: Vec<f64> = kept
-            .iter()
-            .map(|m| match &*m.geom {
-                Geometry::Point(p) => p.x(),
-                _ => unreachable!("built points"),
-            })
-            .collect();
+        let rows: Vec<u64> = kept.iter().map(|m| m.seq).collect();
         // Rows 0, 8 and 4 rank best: spread across the tile, not the prefix
         // 0..3, nor a stride 0, 3, 6.
-        assert_eq!(xs, vec![0.0, 4.0, 8.0]);
-    }
-
-    /// Sized geometries keep the largest-by-vertex-count survivors (pre-#280
-    /// behaviour, unchanged): the biggest features carry the tile's visual
-    /// signal.
-    #[test]
-    fn drop_valve_sized_tile_keeps_largest() {
-        let members: Vec<Member> = (1..=5)
-            .map(|n| {
-                let coords: Vec<(f64, f64)> = (0..n).map(|k| (k as f64, 0.0)).collect();
-                Member {
-                    key: 0,
-                    seq: n as u64,
-                    rank: point_rank(n as u64),
-                    geom: Geometry::LineString(LineString::from(coords)).into(),
-                    props: SharedProps::new(Vec::new()),
-                    id: None,
-                    gap: GAP_NONE,
-                    band: 0,
-                }
-            })
-            .collect();
-        let kept = select_kept_members(&members, 2);
-        let counts: Vec<usize> = kept.iter().map(|m| m.geom.coords_count()).collect();
-        assert_eq!(counts, vec![5, 4]);
+        assert_eq!(rows, [0, 4, 8]);
     }
 
     /// At z0 a point within the buffer of the date line reaches the tile
@@ -1805,15 +1743,12 @@ mod tests {
         let mut members: Vec<Member> = (0..90)
             .map(|i| point_member(-170.0 + 3.7 * i as f64, 10.0, i))
             .collect();
-        members.extend((90..100).map(|i| {
-            Member {
-                geom: Geometry::MultiPoint(geo::MultiPoint(vec![
-                    Point::new(179.5, i as f64 / 10.0),
-                    Point::new(-180.5, i as f64 / 10.0),
-                ]))
-                .into(),
-                ..point_member(0.0, 0.0, i)
-            }
+        members.extend((90..100).map(|i| Member {
+            geom: Geometry::MultiPoint(geo::MultiPoint(vec![
+                Point::new(0.499 * WORLD, i as f64),
+                Point::new(-0.501 * WORLD, i as f64),
+            ])),
+            ..point_member(0.0, 0.0, i)
         }));
         let kept: Vec<u64> = select_kept_members(&members, 10)
             .iter()
@@ -1830,20 +1765,20 @@ mod tests {
     #[test]
     fn only_a_pair_one_world_apart_draws_one_point() {
         let pair = |a: (f64, f64), b: (f64, f64)| Member {
-            geom: Geometry::MultiPoint(geo::MultiPoint(vec![a.into(), b.into()])).into(),
+            geom: Geometry::MultiPoint(geo::MultiPoint(vec![a.into(), b.into()])),
             ..point_member(0.0, 0.0, 0)
         };
-        let east = 179.3;
+        let (east, west) = (0.498 * WORLD, -0.4997 * WORLD);
         for wrapped in [
-            pair((east, 4.0), (east - 360.0, 4.0)),
-            pair((-179.9, 4.0), (-179.9 + 360.0, 4.0)),
+            pair((east, 4.0), (east - WORLD, 4.0)),
+            pair((west, 4.0), (west + WORLD, 4.0)),
         ] {
             assert!(is_point_like(&[wrapped]));
         }
         for real in [
             pair((10.0, 4.0), (20.0, 4.0)),
-            pair((179.5, 4.0), (-179.5, 4.0)),
-            pair((east, 4.0), (east - 360.0, 4.5)),
+            pair((east, 4.0), (-east, 4.0)),
+            pair((east, 4.0), (east - WORLD, 4.5)),
         ] {
             assert!(!is_point_like(&[real]));
         }
@@ -1926,76 +1861,25 @@ mod tests {
         );
     }
 
-    /// The oversized-tile valve must not become the draw order.
-    ///
-    /// `select_kept_members` ranks sized geometry by vertex count to choose
-    /// *which* features survive. That ranking is a selection signal; emitting
-    /// the survivors in it silently overrides a pinned `--feature-order`, and
-    /// it does so precisely on the dense tiles a caller pinned an order for.
-    /// Here vertex count runs with `level`, so "largest first" is the exact
-    /// inverse of the requested ascending order and the two are
-    /// distinguishable.
+    /// The size valve chooses which features stay, not the order they draw in:
+    /// that is the tile's, by input or `--feature-order`.
     #[test]
-    fn oversized_valve_keeps_the_requested_feature_order() {
-        let members: Vec<Member> = (1..=5u64)
-            .map(|i| {
-                let coords: Vec<(f64, f64)> = (0..i * 10)
-                    .map(|v| (v as f64 * 1e-6, v as f64 * 1e-6))
-                    .collect();
-                Member {
-                    key: 0,
-                    seq: i,
-                    rank: point_rank(i),
-                    geom: Geometry::LineString(coords.into_iter().collect()).into(),
-                    props: SharedProps::new(vec![(
-                        "level".into(),
-                        PropertyValue::Double(i as f64),
-                    )]),
-                    id: None,
-                    gap: GAP_NONE,
-                    band: 0,
-                }
+    fn what_the_valve_keeps_draws_in_the_order_it_had() {
+        let shape = |i: u64| {
+            let side = f64::from((i * 7 % 10) as u32) + 1.0;
+            Geometry::Rect(geo::Rect::new((0., 0.), (side, side)))
+        };
+        let members: Vec<Member> = (0..40)
+            .map(|i| Member {
+                geom: shape(i),
+                ..point_member(0.0, 0.0, i)
             })
             .collect();
-
-        let ordered = ExportOptions {
-            feature_order: FeatureOrder::Column {
-                name: "level".to_string(),
-                descending: false,
-            },
-            ..ExportOptions::default()
-        };
-        let kept = shed_to_fit(&members, 3, &ordered);
-        let levels: Vec<u64> = kept.iter().map(|m| m.seq).collect();
-        assert_eq!(
-            levels,
-            vec![3, 4, 5],
-            "the three largest survive, but they must be painted in ascending \
-             `level` order, not in the valve's largest-first ranking"
-        );
-
-        // Descending is the valve's own order here, so it must come back
-        // reversed relative to the ascending case rather than untouched.
-        let desc = ExportOptions {
-            feature_order: FeatureOrder::Column {
-                name: "level".to_string(),
-                descending: true,
-            },
-            ..ExportOptions::default()
-        };
-        let kept: Vec<u64> = shed_to_fit(&members, 3, &desc)
-            .iter()
-            .map(|m| m.seq)
-            .collect();
-        assert_eq!(kept, vec![5, 4, 3]);
-
-        // The default is unchanged: the valve's largest-first ranking stands,
-        // which is the pre-#280 behaviour this must stay byte-identical to.
-        let kept: Vec<u64> = shed_to_fit(&members, 3, &ExportOptions::default())
-            .iter()
-            .map(|m| m.seq)
-            .collect();
-        assert_eq!(kept, vec![5, 4, 3], "default order must not change");
+        for keep in [1, 7, 39, 40, 90] {
+            let kept = select_kept_members(&members, keep);
+            assert_eq!(kept.len(), keep.min(40));
+            assert!(kept.windows(2).all(|w| w[0].seq < w[1].seq));
+        }
     }
 
     /// `Some(0)` is the core off switch (CLI `--max-tile-size 0` / Python
@@ -2006,7 +1890,7 @@ mod tests {
         let members: Vec<Member> = (0..64)
             .map(|i| point_member(-100.0 + i as f64 * 0.001, 40.0, i))
             .collect();
-        let tb = TileCoord::new(0, 0, 0).bounds();
+        let tb = tile_box(TileCoord::new(0, 0, 0));
         let opts = ExportOptions {
             tile_size_limit: Some(0),
             ..Default::default()
@@ -2016,8 +1900,6 @@ mod tests {
             &members,
             &tb,
             &opts,
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         );
         assert!(!mvt.oversized, "Some(0) must disable the cap");

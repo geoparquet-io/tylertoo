@@ -6,7 +6,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema, SchemaRef};
 use parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory;
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -38,6 +38,13 @@ pub struct OverviewWriteOptions {
     pub geometry_columns: Vec<String>,
     /// Generated bbox structs, whose children are spatial pruning indexes.
     pub covering_columns: Vec<String>,
+    /// Nested binary leaves, by path, that get neither a dictionary nor
+    /// statistics whatever `full_column_stats` says: an overview's per-level
+    /// geometries, unique values nobody compares.
+    pub blob_leaves: Vec<Vec<String>>,
+    /// Integer leaves, by path, whose neighbours are close and seldom equal:
+    /// delta encoded, without a dictionary.
+    pub delta_leaves: Vec<Vec<String>>,
 }
 
 /// A Parquet batch writer constructed from this crate's encoding policy.
@@ -50,6 +57,7 @@ const BATCH_ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
 
 /// Construct a default Parquet writer (used by decoded-tile export), whose
 /// row groups end at 128 MiB of encoded bytes or the default row count.
+/// Uncompressed, or LZ4 for a file that is kept for a while.
 ///
 /// # Errors
 ///
@@ -57,8 +65,14 @@ const BATCH_ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
 pub fn batch_writer<W: Write + Send>(
     sink: W,
     schema: SchemaRef,
+    lz4: bool,
 ) -> Result<BatchWriter<W>, ParquetError> {
     let props = WriterProperties::builder()
+        .set_compression(if lz4 {
+            Compression::LZ4_RAW
+        } else {
+            Compression::UNCOMPRESSED
+        })
         .set_max_row_group_bytes(Some(BATCH_ROW_GROUP_BYTES))
         .build();
     ArrowWriter::try_new(sink, schema, Some(props)).map(BatchWriter)
@@ -158,6 +172,18 @@ fn overview_properties(
                 false,
             );
         }
+    }
+    for leaf in &options.blob_leaves {
+        let path = ColumnPath::from(leaf.clone());
+        builder = builder
+            .set_column_dictionary_enabled(path.clone(), false)
+            .set_column_statistics_enabled(path, EnabledStatistics::None);
+    }
+    for leaf in &options.delta_leaves {
+        let path = ColumnPath::from(leaf.clone());
+        builder = builder
+            .set_column_dictionary_enabled(path.clone(), false)
+            .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
     }
     if !options.full_column_stats {
         for field in source_schema.fields() {

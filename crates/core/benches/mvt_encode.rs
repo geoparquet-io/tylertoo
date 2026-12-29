@@ -14,6 +14,8 @@
 //!
 //! Run with: cargo bench --package tylertoo-core --bench `mvt_encode`
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
@@ -93,9 +95,6 @@ fn bench_encode_polygon(c: &mut Criterion) {
         });
     }
 
-    // One call took ~7 s until #759 (split_pinches re-sorted the ring after
-    // every pinch), so this ran at 10 samples and was skipped under
-    // CodSpeed. It is ~0.15 s now and runs everywhere.
     if let Some(poly) = load_antarctica_polygon() {
         let verts = poly.exterior().0.len() as u64;
         group.throughput(Throughput::Elements(verts));

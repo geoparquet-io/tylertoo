@@ -1,9 +1,9 @@
-//! Ordered input reading (#494; moved out of `pipeline.rs` by #538): one
+//! Ordered input reading (#494): one
 //! sequential reader, or several reader workers over disjoint row-group
 //! segments merged back into the identical batch sequence.
 //!
 //! Both passes read through here: pass 1's scan ([`super::stream`]) and the
-//! single-read pass-2 engine ([`super::pipeline`]). The module depends only on
+//! single read of pass 2 ([`super::pass2`]). The module depends only on
 //! the input set, the memory budget and [`ConvertError`], so neither caller
 //! has to import the other to read.
 
@@ -54,9 +54,12 @@ pub(super) enum ReadPass {
     Scan,
     /// Pass 2's level build: per-batch simplification across every level.
     Build,
+    /// Export's read of a level's rows, spread over a file in input order.
+    Level,
 }
 
 /// Whether [`read_in_order`]'s consumer wants more batches.
+#[derive(Clone, Copy)]
 pub(super) enum ReadFlow {
     Continue,
     /// The consumer hung up (its own downstream is gone). Not an error: the
@@ -69,16 +72,11 @@ pub(super) enum ReadFlow {
 /// shrink the caps). The caller asked for memory over speed, so a rich machine does not
 /// get to build the full [`READ_AHEAD_MAX_BATCHES`] queue per worker.
 ///
-/// This caps the *generous* end and nothing else. Halving the budget slice
-/// instead was measured and rejected: it took a 58-column fixture from 3
-/// reader threads to none under `bounded`, and `bounded` is a profile this
-/// parallel read exists to speed up (#494's Brazil measurement is a
-/// `--profile bounded` run). A ceiling on depth never costs a worker, and it
-/// only binds when `affordable / workers` was already above it.
+/// This caps the *generous* end and nothing else: a ceiling on depth never
+/// costs a worker, and it only binds when `affordable / workers` was already
+/// above it.
 ///
-/// 4, the floor (#874 RA sweep): peak RSS fell with every step down from 16
-/// (Moldova -18%, Overture places -13%) at 0-9% wall, and the floor is as low
-/// as a worker may go.
+/// 4 is the floor, as low as a worker may go (#874).
 const READ_AHEAD_BOUNDED_MAX_BATCHES: usize = READ_AHEAD_MIN_BATCHES;
 
 /// Most read workers under `bounded`: main's cap, its auto reader count's
@@ -113,9 +111,8 @@ struct ReadShape {
 ///
 /// From the footers when [`ReadTuning::footer`] is known
 /// ([`footer_price`]), and never past [`tylertoo_io::decoded_batch_limit`],
-/// the most the reader builds into one batch. Measured
-/// (`.788/PROFILE-LOG.md`, dhat): Moldova's 8,192-row batches hold 7.6 MiB
-/// live, priced at 17 MiB this way where the model below charged 64 MiB.
+/// the most the reader builds into one batch, or one row where that is larger
+/// (#955).
 ///
 /// Without footer bytes, the per-row model floored at a whole decoded batch.
 /// The model's fixed non-geometry term is not decoration: the geometry weight
@@ -123,12 +120,13 @@ struct ReadShape {
 /// column — pricing a row at `2 × avg_geom` alone under-charged wide schemas
 /// by 17-232×, which is how a bounded run at DEFAULTS once modelled 21 MiB of
 /// read-ahead and held +370 MiB.
-fn read_batch_price(tuning: ReadTuning) -> Price {
+pub(super) fn read_batch_price(tuning: ReadTuning) -> Price {
     let batch_size = tuning.batch_size.max(1) as u64;
     let limit = tylertoo_io::decoded_batch_limit();
     match tuning.footer {
         Some(FooterPrice { row_bytes: row, .. }) => Price::new(
-            row.saturating_mul(batch_size).clamp(1, limit.max(1)),
+            row.saturating_mul(batch_size)
+                .clamp(1, limit.max(row).max(1)),
             PriceBasis::Footer,
         ),
         None => Price::model(
@@ -142,9 +140,7 @@ fn read_batch_price(tuning: ReadTuning) -> Price {
 }
 
 /// What one reader holds besides its queue, in read batches (#716): the
-/// largest row group it decodes, at the footers' decoded row. Measured
-/// (`.788/PROFILE-LOG.md`, dhat): NZ parcels' pass-1 readers held about 49
-/// MiB each inside the parquet reader under 4 workers, unpriced until then.
+/// largest row group it decodes, at the footers' decoded row.
 fn reader_batches(tuning: ReadTuning) -> usize {
     let Some(footer) = tuning.footer else {
         return 0;
@@ -188,9 +184,7 @@ pub(super) fn grant_read_ahead(
 /// Decoded bytes per footer byte (#716). A footer's uncompressed size is
 /// AFTER dictionary and RLE encoding, so a dictionary string column decodes
 /// past it unless the footer also records its unencoded byte-array size,
-/// which pyarrow-written files do not. Measured (`.788/PROFILE-LOG.md`,
-/// dhat): Moldova's batches hold 0.96× their footer bytes, NZ parcels' (801
-/// byte-array chunks without the statistic) 1.9×. Priced at the worse one.
+/// which pyarrow-written files do not.
 const DECODED_PER_FOOTER_BYTE: u64 = 2;
 
 /// Bytes a decoded column adds to each row beyond its footer bytes: its
@@ -330,6 +324,11 @@ fn resolve_read_shape(tuning: ReadTuning) -> ReadShape {
     }
 }
 
+/// How many readers a read with `tuning` runs.
+pub(super) fn resolved_readers(tuning: ReadTuning) -> usize {
+    resolve_read_shape(tuning).workers
+}
+
 impl ReadShape {
     /// This shape with its depth held to `max_depth` (never below
     /// [`READ_AHEAD_MIN_BATCHES`]) and its segments to what that queue holds,
@@ -438,7 +437,7 @@ pub(super) fn read_in_order<F>(
 where
     F: FnMut(RecordBatch, usize, Duration) -> Result<ReadFlow, ConvertError>,
 {
-    read_in_order_capped(source, row_groups, projection, tuning, None, on_batch)
+    read_in_order_capped(source, row_groups, projection, (tuning, None), on_batch)
 }
 
 /// [`read_in_order`] with each worker's read-ahead held to at most
@@ -448,6 +447,299 @@ where
 /// reads, #817): the budget's depth would let the readers decode most of a
 /// band ahead of it. `None` is [`read_in_order`].
 pub(super) fn read_in_order_capped<F>(
+    source: &ConvertSource,
+    row_groups: Option<&RowGroupSelection>,
+    projection: Option<&[usize]>,
+    (tuning, max_depth): (ReadTuning, Option<usize>),
+    mut on_batch: F,
+) -> Result<(), ConvertError>
+where
+    F: FnMut(RecordBatch, usize, Duration) -> Result<ReadFlow, ConvertError>,
+{
+    if let Some(window) = source.rolling_stage_window() {
+        if !source.reads_locally(row_groups, projection) {
+            return read_rolling(
+                source,
+                (row_groups, projection),
+                tuning,
+                max_depth,
+                window,
+                &mut on_batch,
+            );
+        }
+    }
+    read_in_order_direct(source, row_groups, projection, tuning, max_depth, on_batch)
+}
+
+/// [`read_in_order_capped`] for a remote input under rolling staging
+/// ([`ConvertSource::set_rolling_stage_window`]): the read is cut into
+/// windows of consecutive parts of about `window` staged bytes each. Window
+/// `k + 1` is staged on a background thread while window `k` is read from
+/// the disk spill (in parallel, since it is fully staged), and window `k`'s
+/// parts release their spill as soon as it has been read. The spill
+/// therefore holds about two windows, not the whole read.
+///
+/// Delivers exactly what [`read_in_order_direct`] over the whole read
+/// delivers: windows end on part boundaries, where the sequential reader's
+/// batches end anyway, every window reads at the batch size planned for the
+/// whole read, and offsets continue across windows.
+fn read_rolling<F>(
+    source: &ConvertSource,
+    (row_groups, projection): (Option<&RowGroupSelection>, Option<&[usize]>),
+    tuning: ReadTuning,
+    max_depth: Option<usize>,
+    window: u64,
+    on_batch: &mut F,
+) -> Result<(), ConvertError>
+where
+    F: FnMut(RecordBatch, usize, Duration) -> Result<ReadFlow, ConvertError>,
+{
+    // Planned once for the whole read: a window's own plan could only be
+    // larger (fewer parts to cap it), so every window reads at this size.
+    let batch_size = source.read_batch_rows(
+        row_groups,
+        projection,
+        tuning.batch_size.max(1),
+        tylertoo_io::byte_array_limit(),
+    )?;
+    let tuning = ReadTuning {
+        batch_size,
+        ..tuning
+    };
+    let full: Vec<Vec<usize>> = match row_groups {
+        Some(sel) => sel.parts().to_vec(),
+        None => source
+            .part_row_group_row_counts()?
+            .iter()
+            .map(|groups| (0..groups.len()).collect())
+            .collect(),
+    };
+    let all = RowGroupSelection::from_parts(full.clone());
+    let part_bytes = source
+        .staging_plan_for(Some(&all), projection)?
+        .part_bytes();
+    let windows = rolling_windows(&part_bytes, window);
+    let select = |parts: &std::ops::Range<usize>| {
+        RowGroupSelection::from_parts(
+            full.iter()
+                .enumerate()
+                .map(|(i, groups)| {
+                    if parts.contains(&i) {
+                        groups.clone()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect(),
+        )
+    };
+    log::info!(
+        "[convert] rolling staging: {} B over {} window(s) of up to ~{window} B",
+        part_bytes.iter().sum::<u64>(),
+        windows.len()
+    );
+    // What the caller charged its budget for before it sized this read
+    // (`stream::reserve_rolling_stage`).
+    let admission = tuning.budget.staging_bytes();
+    debug_assert!(admission > 0, "rolling staging was not charged");
+    // Only the parts this read windows over are released, never another
+    // part's spill.
+    std::thread::scope(|scope| {
+        let stage = |parts: std::ops::Range<usize>| {
+            let selection = select(&parts);
+            scope.spawn(move || {
+                // A part outside the window has nothing selected, so it plans
+                // to nothing without its footer being looked at.
+                let plan = source.staging_plan_for(Some(&selection), projection)?;
+                source.stage_within(&plan, admission)
+            })
+        };
+        let mut next = windows.first().map(|w| stage(w.clone()));
+        let mut base = 0usize;
+        // Released at the end of every window, and on the way out for a
+        // window an early stop or an error left staged or half-read.
+        let release_from = |k: usize| {
+            for parts in windows.iter().skip(k).take(2) {
+                source.release_spills(parts.clone());
+            }
+        };
+        for (k, parts) in windows.iter().enumerate() {
+            let staged = next
+                .take()
+                .expect("each window is staged before it is read")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            match staged {
+                Ok(r) if r.failed_requests > 0 => log::warn!(
+                    "[convert] rolling staging left {} B of window {k} unstaged ({}); \
+                     the read fetches those chunks over the network",
+                    r.unstaged_bytes,
+                    r.first_error.as_deref().unwrap_or("unknown error")
+                ),
+                Ok(_) => {}
+                Err(e) => log::warn!(
+                    "[convert] rolling staging of window {k} failed ({e}); the read \
+                     fetches it over the network"
+                ),
+            }
+            next = windows.get(k + 1).map(|w| stage(w.clone()));
+            #[cfg(test)]
+            {
+                let held: u64 = source
+                    .parts()
+                    .iter()
+                    .map(crate::input::InputSource::spill_bytes)
+                    .sum();
+                ROLLING_PEAK_SPILL.fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+                ROLLING_WINDOWS_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let selection = select(parts);
+            let rows =
+                usize::try_from(source.selected_row_count(Some(&selection))?).unwrap_or(usize::MAX);
+            let mut stopped = false;
+            let read = read_in_order_direct(
+                source,
+                Some(&selection),
+                projection,
+                tuning,
+                max_depth,
+                |batch, offset, read_dur| {
+                    let flow = on_batch(batch, base + offset, read_dur)?;
+                    stopped |= matches!(flow, ReadFlow::Stop);
+                    Ok(flow)
+                },
+            );
+            if read.is_err() || stopped {
+                // Let the next window's staging land before freeing it.
+                if let Some(handle) = next.take() {
+                    let _ = handle.join();
+                }
+                release_from(k);
+                return read;
+            }
+            source.release_spills(parts.clone());
+            base += rows;
+        }
+        Ok(())
+    })
+}
+
+/// Held by each test that resets [`ROLLING_PEAK_SPILL`] and
+/// [`ROLLING_WINDOWS_READ`], which `cargo test` runs in one process.
+#[cfg(all(test, feature = "remote"))]
+pub(super) static ROLLING_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// Test counters for `read_rolling`: the most spill bytes held across every
+// part when a window starts being read (the window just staged plus whatever
+// the next one has landed so far), and the windows read. Process-wide,
+// because the passes read on their own reader threads; a test that resets
+// them holds [`ROLLING_TEST`].
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test-only counter read by one test"
+)]
+pub(super) static ROLLING_PEAK_SPILL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test-only counter read by one test"
+)]
+pub(super) static ROLLING_WINDOWS_READ: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Cut parts into consecutive windows of at most `window` staged bytes,
+/// never fewer than one part each (a part larger than the window is a window
+/// of its own). Parts are the unit because a part's sequential batches end
+/// at its last row: a window boundary there changes no batch.
+///
+/// A `window` under a [`MAX_ROLLING_WINDOWS`]th of the read is raised to it:
+/// each window looks at every part's (mostly empty) selection, which must not
+/// grow with the square of the part count.
+fn rolling_windows(part_bytes: &[u64], window: u64) -> Vec<std::ops::Range<usize>> {
+    let window = rolling_window(part_bytes, window);
+    let mut windows = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0u64;
+    for (i, &b) in part_bytes.iter().enumerate() {
+        if i > start && bytes.saturating_add(b) > window {
+            windows.push(start..i);
+            start = i;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(b);
+    }
+    if start < part_bytes.len() {
+        windows.push(start..part_bytes.len());
+    }
+    windows
+}
+
+/// About the most windows a rolling read is cut into (at most twice this,
+/// since two neighbouring windows together exceed the window size). The
+/// default window reaches it at 8 TiB.
+const MAX_ROLLING_WINDOWS: u64 = 4096;
+
+/// The window size a read of `part_bytes` uses when asked for `window`.
+fn rolling_window(part_bytes: &[u64], window: u64) -> u64 {
+    let all = part_bytes.iter().fold(0u64, |a, &b| a.saturating_add(b));
+    window.max(all.div_ceil(MAX_ROLLING_WINDOWS))
+}
+
+/// The most a rolling read of parts of `part_bytes` holds on the spill: the
+/// window being read and the one being fetched, each at most `window` bytes
+/// or one larger part. The two largest parts, since a read of fewer columns
+/// packs its windows differently.
+pub(super) fn rolling_peak_bytes(part_bytes: &[u64], window: u64) -> u64 {
+    let mut top = [rolling_window(part_bytes, window); 2];
+    for &b in part_bytes {
+        if b > top[0] {
+            top = [b, top[0]];
+        } else {
+            top[1] = top[1].max(b);
+        }
+    }
+    let all = part_bytes.iter().fold(0u64, |a, &b| a.saturating_add(b));
+    all.min(top[0].saturating_add(top[1]))
+}
+
+/// Deliver `plan`'s batches from one reader, for a pass that runs before the
+/// conversion (the `--max-zoom auto` sample, the `--layer-column` split). A
+/// remote input is staged first, or window by window under rolling staging;
+/// `what` names the read in the log, and `budget` already carries that
+/// staging's charge (`stream::reserve_rolling_stage`).
+pub(super) fn read_staged<F>(
+    source: &ConvertSource,
+    plan: &ReadPlan<'_>,
+    (budget, profile): (MemoryBudget, MemoryProfile),
+    what: &str,
+    mut on_batch: F,
+) -> Result<(), ConvertError>
+where
+    F: FnMut(RecordBatch) -> Result<ReadFlow, ConvertError>,
+{
+    super::stream::stage_for_read(source, plan, profile, what);
+    let tuning = ReadTuning {
+        budget,
+        batch_size: plan.batch_size,
+        workers: 1,
+        avg_geom_bytes: None,
+        footer: None,
+        profile,
+    };
+    read_in_order(
+        source,
+        plan.row_groups,
+        plan.projection,
+        tuning,
+        |batch, _, _| on_batch(batch),
+    )
+}
+
+/// [`read_in_order_capped`] without rolling staging: the read as one
+/// sequential or parallel pass.
+fn read_in_order_direct<F>(
     source: &ConvertSource,
     row_groups: Option<&RowGroupSelection>,
     projection: Option<&[usize]>,
@@ -529,14 +821,11 @@ where
 /// allow it (#717).
 ///
 /// [`ReadShape::segment_target_rows`] is a ceiling set by what a worker can
-/// buffer. On a machine with memory to spare it is large, and on its own it
-/// cut a 20-row-group input into 3 segments for 4 workers: the merge then
-/// drained worker 0's long first segment at one reader's speed while the
-/// others sat on full queues. Smaller segments keep every worker reading
-/// for the whole pass. Each one costs a reader open (the footer is reused)
-/// and, at its seam, one spliced batch. On the 20× Madagascar input, going
-/// from 1 to 4 segments per worker took pass 1 from 0.46 s to 0.26 s and pass
-/// 2 from 2.2 s to 1.55 s.
+/// buffer. On a machine with memory to spare it is large, and the merge would
+/// drain a long first segment at one reader's speed while the others sat on
+/// full queues. Smaller segments keep every worker reading for the whole pass.
+/// Each one costs a reader open (the footer is reused) and, at its seam, one
+/// spliced batch.
 const SEGMENTS_PER_WORKER: usize = 4;
 
 /// The segments [`read_in_order`] hands its workers: at most the shape's
@@ -552,7 +841,21 @@ fn plan_segments(
     let even = rows
         .div_ceil(shape.workers.saturating_mul(SEGMENTS_PER_WORKER).max(1))
         .max(1);
-    Ok(source.read_segments(row_groups, shape.segment_target_rows.min(even))?)
+    let segments = source.read_segments(row_groups, shape.segment_target_rows.min(even))?;
+    if let Some(selection) = row_groups {
+        debug_assert!(
+            segments
+                .iter()
+                .flat_map(|s| s.row_groups.iter().map(|&g| (s.part, g)))
+                .eq(selection
+                    .parts()
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(part, groups)| groups.iter().map(move |&g| (part, g)))),
+            "read_segments must keep the selection's order"
+        );
+    }
+    Ok(segments)
 }
 
 /// How many segments [`read_in_order`] would read concurrently for this
@@ -577,8 +880,8 @@ pub(super) fn parallel_read_segments(
     }
 }
 
-/// The pre-#494 path, unchanged and still the reference: one reader, one
-/// thread, batches straight through.
+/// The sequential path, and the reference: one reader, one thread, batches
+/// straight through.
 fn read_sequentially<F>(
     source: &ConvertSource,
     row_groups: Option<&RowGroupSelection>,
@@ -694,29 +997,20 @@ where
         let mut pending_read = Duration::ZERO;
         let mut current_part: Option<usize> = None;
 
-        let mut prev_rg: Option<usize> = None;
         for (seq, segment) in segments.iter().enumerate() {
             // The merge's correctness rests entirely on `read_segments`
-            // emitting parts in order and, within a part, ascending disjoint
-            // row-group runs — a cross-module contract that is otherwise only
-            // stated in prose. Enforce it here so a change on either side
-            // fails a debug build instead of silently reordering rows.
+            // emitting parts in order and, within a part, its row groups in
+            // the selection's order (`plan_segments` checks that) — a
+            // cross-module contract that is otherwise only stated in prose.
+            // Enforce it so a change on either side fails a debug build
+            // instead of silently reordering rows.
             if let Some(prev) = current_part {
                 debug_assert!(
                     segment.part >= prev,
                     "read_segments must emit parts in order: part {} after part {prev}",
                     segment.part
                 );
-                debug_assert!(
-                    segment.part > prev
-                        || prev_rg.is_none()
-                        || segment.row_groups.first().copied() > prev_rg,
-                    "read_segments must emit ascending, disjoint row-group runs \
-                     within a part: {:?} after row group {prev_rg:?}",
-                    segment.row_groups.first()
-                );
             }
-            prev_rg = segment.row_groups.last().copied();
             // A part boundary is a batch boundary: the sequential reader opens
             // a fresh reader per part, so a part's last batch is short.
             if current_part != Some(segment.part) {
@@ -752,6 +1046,14 @@ where
                     Ok(SegMsg::End) => break,
                     Ok(SegMsg::Batch(batch, read_dur)) => {
                         pending_read += read_dur;
+                        // Few of these are full, so joining them would copy
+                        // them all on this one thread.
+                        if source.view_rows().is_some() {
+                            match deliver(batch, &mut row_offset, &mut pending_read, on_batch)? {
+                                ReadFlow::Stop => return Ok(()),
+                                ReadFlow::Continue => continue,
+                            }
+                        }
                         regroup.push(batch);
                         while regroup.rows >= batch_size
                             || regroup.bounded_rows(batch_size) < regroup.rows
@@ -968,6 +1270,30 @@ mod read_tests {
     use std::fs::File;
     use std::sync::Arc;
 
+    /// A part larger than the window is staged whole, so two of them side by
+    /// side pass twice the window.
+    #[test]
+    fn rolling_peak_covers_parts_larger_than_the_window() {
+        assert_eq!(rolling_peak_bytes(&[10; 100], 50), 100);
+        assert_eq!(rolling_peak_bytes(&[10, 400, 300, 10], 50), 700);
+        assert_eq!(rolling_peak_bytes(&[10, 400, 10, 10], 50), 430);
+        assert_eq!(rolling_peak_bytes(&[10, 400, 100, 10], 200), 520);
+        assert_eq!(rolling_peak_bytes(&[10, 10], 50), 20);
+        assert_eq!(rolling_peak_bytes(&[], 50), 0);
+    }
+
+    /// A tiny window does not cut a many-part read into a window per part.
+    #[test]
+    fn a_rolling_read_has_a_bounded_number_of_windows() {
+        let parts = vec![1000; 100_000];
+        let windows = rolling_windows(&parts, 1);
+        assert!(windows.len() as u64 <= 2 * MAX_ROLLING_WINDOWS);
+        assert_eq!(windows.last().unwrap().end, parts.len());
+        let largest = windows.iter().map(|w| w.len() as u64 * 1000).max();
+        assert!(2 * largest.unwrap() <= rolling_peak_bytes(&parts, 1));
+        assert_eq!(rolling_windows(&[10; 3], 1), [0..1, 1..2, 2..3]);
+    }
+
     /// #846 review: the 101 `--cluster-categories` count columns cost 8 B
     /// each plus a validity bit per output row, and the pass-2 window price
     /// carries them.
@@ -981,7 +1307,7 @@ mod read_tests {
         let priced = footer.with_generated_int64_columns(101);
         assert_eq!(priced.row_bytes, 100 + 101 * 8 + 13);
         let budget = super::super::memory::MemoryBudget::with_available(None);
-        let window = budget.window_price(8192, Some(priced.row_bytes), 1.0, 13, None);
+        let window = budget.window_price(8192, Some(8192 * priced.row_bytes), 1.0, None);
         assert_eq!(window.bytes, 8192 * 2 * 921);
     }
     use tylertoo_io::test_support::ArrowWriter;
@@ -1935,12 +2261,21 @@ mod read_tests {
         assert_eq!((price.bytes, price.basis), (8_192_000, PriceBasis::Footer));
         let huge = read_batch_price(ReadTuning {
             footer: Some(FooterPrice {
-                row_bytes: u64::MAX,
+                row_bytes: 1 << 20,
                 group_rows: 0,
             }),
             ..tuning
         });
         assert_eq!(huge.bytes, tylertoo_io::decoded_batch_limit());
+        // #955: a batch holds at least one row, whatever that row costs.
+        let one_row = read_batch_price(ReadTuning {
+            footer: Some(FooterPrice {
+                row_bytes: 200 << 20,
+                group_rows: 0,
+            }),
+            ..tuning
+        });
+        assert_eq!(one_row.bytes, 200 << 20);
 
         let mut budget = tuning.budget;
         let before = budget.remaining();
@@ -2036,5 +2371,112 @@ mod read_tests {
             }),
             0
         );
+    }
+
+    /// #840: a level of an overview is one child of a struct. A leaf view
+    /// decodes, prices and shows that child alone, and reads row groups in
+    /// the order they are asked for, sequentially and in parallel.
+    #[test]
+    fn a_leaf_view_reads_one_struct_child_in_the_order_asked() {
+        use crate::input::InputSource;
+        use arrow_array::cast::AsArray as _;
+        use arrow_array::types::Int64Type;
+        use arrow_schema::{DataType, Field, Fields, Schema};
+
+        let children: Fields = ["l0", "l1"]
+            .map(|n| Field::new(n, DataType::Binary, true))
+            .to_vec()
+            .into();
+        let schema = |children: Fields| {
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("levels", DataType::Struct(children), false),
+            ]))
+        };
+        let full = schema(children.clone());
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut w = tylertoo_io::batch_writer(&mut file, full.clone(), false).unwrap();
+        for g in 0..40i64 {
+            let ids = Int64Array::from_iter_values(g * 10..g * 10 + 10);
+            let blob = |n: usize| {
+                std::sync::Arc::new(arrow_array::BinaryArray::from_iter_values(
+                    (0..10).map(|_| vec![7u8; n]),
+                )) as arrow_array::ArrayRef
+            };
+            let levels =
+                arrow_array::StructArray::new(children.clone(), vec![blob(9000), blob(3)], None);
+            w.write(
+                &RecordBatch::try_new(
+                    full.clone(),
+                    vec![std::sync::Arc::new(ids), std::sync::Arc::new(levels)],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            w.flush().unwrap();
+        }
+        w.close().unwrap();
+        let footer = tylertoo_io::open_parquet(file.reopen().unwrap())
+            .unwrap()
+            .reader_metadata()
+            .clone();
+        let one = schema(vec![children[1].clone()].into());
+        let view = ConvertSource::leaf_view(
+            InputSource::Local(file.path().to_path_buf()),
+            crate::resolved_schema::ResolvedSchema::resolve(&one).unwrap(),
+            footer,
+            crate::input_set::LeafView {
+                leaves: vec![0, 2],
+                rows: None,
+            },
+        );
+        assert_eq!(view.schema().unwrap().fields(), one.fields());
+
+        let groups: Vec<usize> = (0..40).rev().collect();
+        let want: Vec<i64> = groups
+            .iter()
+            .flat_map(|&g| g as i64 * 10..g as i64 * 10 + 10)
+            .collect();
+        let selection = RowGroupSelection::from_parts(vec![groups]);
+        let whole = ConvertSource::single(InputSource::Local(file.path().to_path_buf()));
+        let limit = 64 << 10;
+        let rows = |s: &ConvertSource| s.read_batch_rows(None, None, 10, limit).unwrap();
+        assert!(rows(&whole) < 10);
+        assert_eq!(rows(&view), 10, "the unread child costs nothing");
+
+        for (workers, projection) in [(1, None), (4, Some([0usize, 1].as_slice()))] {
+            let tuning = ReadTuning {
+                budget: MemoryBudget::with_available(Some(64 << 30)),
+                batch_size: 8,
+                workers,
+                avg_geom_bytes: None,
+                footer: None,
+                profile: MemoryProfile::Speed,
+            };
+            let mut ids = Vec::new();
+            read_in_order_capped(
+                &view,
+                Some(&selection),
+                projection,
+                (tuning, None),
+                &mut |batch: RecordBatch, _, _| {
+                    assert_eq!(batch.column(1).as_struct().num_columns(), 1);
+                    assert_eq!(
+                        batch
+                            .column(1)
+                            .as_struct()
+                            .column(0)
+                            .as_binary::<i32>()
+                            .value(0),
+                        [7; 3]
+                    );
+                    ids.extend_from_slice(batch.column(0).as_primitive::<Int64Type>().values());
+                    Ok(ReadFlow::Continue)
+                },
+            )
+            .unwrap();
+            assert_eq!(last_read_workers(), workers);
+            assert_eq!(ids, want, "{workers} readers");
+        }
     }
 }

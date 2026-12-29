@@ -7,8 +7,8 @@
 //! memory, via `super::source::with_eager_input`. Both readers preserve
 //! input order and use the same row addresses throughout the pipeline.
 //!
-//! Canonical duplicating levels and all partitioning levels retain original
-//! geometries. Other duplicating levels run the shared generalization stage.
+//! The canonical level retains the original geometries. Other levels run the
+//! shared generalization stage.
 //! The `streaming_matches_in_memory_*` tests pin the storage-mode equivalence.
 
 #[cfg(test)]
@@ -21,9 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{Array, RecordBatch, UInt32Array};
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use arrow_select::take::take;
 use geo::BoundingRect;
 use geo::Geometry;
 use geo_traits::to_geo::ToGeoGeometry;
@@ -32,10 +31,6 @@ use geo_traits::{
     LineStringTrait, MultiLineStringTrait, MultiPointTrait, MultiPolygonTrait, PointTrait,
     PolygonTrait,
 };
-use geoarrow::array::GeometryBuilder;
-use geoarrow::datatypes::GeometryType;
-use geoarrow_array::capacity::GeometryCapacity;
-use geoarrow_array::GeoArrowArray;
 
 use crate::input::InputSource;
 use crate::input_set::ConvertSource;
@@ -49,12 +44,12 @@ use super::assign::{
 };
 use super::cluster::{
     build_cluster_tables_summing, verify_sum_invariant, AccumulateSpec, ClusterEntry, ClusterSums,
-    ClusterTables, POINT_COUNT_COLUMN,
+    ClusterTable, ClusterTables, POINT_COUNT_COLUMN,
 };
 use super::coalesce::{
-    coalesce_level_lines_with, CoalesceParams, ExactChains, COALESCED_COUNT_COLUMN,
-    COALESCE_NOMINAL_BYTES_PER_LINE, DEFAULT_COALESCE_MAX_LEVEL_ROWS, DEFAULT_JUNCTION_ANGLE_DEG,
-    DEFAULT_SNAP_GSD_FACTOR,
+    coalesce_level_lines_with, CoalesceParams, ExactChains, BOUNDED_COALESCE_MAX_LEVEL_ROWS,
+    COALESCED_COUNT_COLUMN, COALESCE_NOMINAL_BYTES_PER_LINE, DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+    DEFAULT_JUNCTION_ANGLE_DEG, DEFAULT_SNAP_GSD_FACTOR,
 };
 use super::ladder::{
     build_ladder, dense_rank_span, entry_levels, EntryZoomKind, EntryZoomLadder, EntryZoomSpec,
@@ -62,16 +57,17 @@ use super::ladder::{
 use super::level::{
     gsd_with_base, zoom_for_gsd, AccumulatedColumn, ClusterCategories, ClusteringProvenance,
     CoalescingProvenance, Crs, DensityProvenance, EntryZoomProvenance, Generalization,
-    GeneralizationLevel, MemoryProfile, Mode, RankingProvenance, RepresentationBandProvenance,
-    GSD_TILE_BASE, METERS_PER_DEGREE,
+    GeneralizationLevel, MemoryProfile, RankingProvenance, RepresentationBandProvenance,
+    GSD_TILE_BASE,
 };
-use super::pipeline::{gib, MemoryLimit, MemoryLimitSource};
+use super::levels::LEVEL_COLUMN;
+use super::memory_limit::{MemoryLimit, MemoryLimitSource};
 use super::properties::{PropertySelection, PropertySelectionError};
 use super::read::ReadPass;
 use super::simplify::{
     simplify_for_level, CollapseMode, Representation, Simplified, SimplifyOptions,
 };
-use super::writer::{LevelWriteOutcome, RowGroupSizePolicy, WriterError, LEVEL_COLUMN};
+use super::writer::{RowGroupSizePolicy, WriterError};
 
 /// How the caller specifies the overview levels.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -82,7 +78,7 @@ pub enum LevelPlan {
     ZoomRange {
         /// Coarsest zoom (level 0).
         min_zoom: u8,
-        /// Finest zoom (canonical level in duplicating mode).
+        /// Finest zoom (the canonical level).
         max_zoom: u8,
     },
     /// An explicit list of per-level GSDs in **meters**, coarse→fine (strictly
@@ -136,11 +132,9 @@ impl LevelPlan {
                 // is named here rather than at export, after a full scan.
                 let mut previous: Option<(usize, f64, i64)> = None;
                 for (i, &g) in gsds.iter().enumerate() {
-                    // #371: a non-finite GSD has no meaningful zoom — `inf`
-                    // inverts to z = -inf, which is below the ceiling, so it
-                    // used to pass validation, convert, and only then fail at
-                    // export with "implies zoom 9223372036854775807". It is a
-                    // nonsense value; say so here, before any work.
+                    // #371: a non-finite GSD has no meaningful zoom: `inf` inverts to z = -inf,
+                    // which is below the ceiling. It is a nonsense value; say so here, before
+                    // any work.
                     if !g.is_finite() || g <= 0.0 {
                         return Err(ConvertError::InvalidLevels(Self::bad_gsd_message(i, g)));
                     }
@@ -190,7 +184,7 @@ impl LevelPlan {
 
     /// Resolve to the coarse→fine list of `(gsd_meters, zoom?)` level specs.
     ///
-    /// `gsd_base` is the GSD tile-band base (spec §5.2 / Q6); it scales the
+    /// `gsd_base` is the GSD tile-band base (spec §5.2); it scales the
     /// per-zoom GSDs of a [`ZoomRange`](LevelPlan::ZoomRange) plan and has no
     /// effect on an explicit [`Gsds`](LevelPlan::Gsds) plan (those GSDs are
     /// already in meters).
@@ -435,6 +429,72 @@ pub(super) const KNOWN_ROAD_CLASSES: &[&str] = &[
 /// contain before auto-detection treats it as Overture roads.
 pub(super) const ROAD_VOCAB_MIN_DISTINCT: usize = 3;
 
+/// How a remote input is staged to local disk for the passes
+/// ([`ConvertOptions::remote_staging`]). Output is identical whichever is
+/// chosen; only disk, network traffic and time differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum RemoteStaging {
+    /// `full`, unless the full staging would not fit the spill volume's free
+    /// space, or the run is a sharded build's coarse job (which reads the
+    /// whole input to draw only the coarse zooms): then `rolling`. The
+    /// default.
+    #[default]
+    Auto,
+    /// Pass 0 stages every selected row group's projected columns before
+    /// the passes start (#286/#788): the network is read once, and the spill
+    /// grows to the whole staged input.
+    Full,
+    /// Each read stages windows of about [`ROLLING_STAGE_WINDOW`] bytes ahead
+    /// of the reader and frees each one once read, so the spill holds about
+    /// two windows. Every pass fetches the columns it reads, so the network
+    /// carries more than `full` does (pass 1's geometry is fetched again in
+    /// pass 2).
+    Rolling,
+}
+
+impl RemoteStaging {
+    /// The CLI / Python spelling, the inverse of [`FromStr`](std::str::FromStr).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteStaging::Auto => "auto",
+            RemoteStaging::Full => "full",
+            RemoteStaging::Rolling => "rolling",
+        }
+    }
+}
+
+/// The spelling [`RemoteStaging::as_str`] gives.
+impl std::fmt::Display for RemoteStaging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RemoteStaging {
+    type Err = String;
+
+    /// Parse the CLI / Python spelling (auto|full|rolling), case-sensitively.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(RemoteStaging::Auto),
+            "full" => Ok(RemoteStaging::Full),
+            "rolling" => Ok(RemoteStaging::Rolling),
+            other => Err(format!(
+                "invalid remote staging '{other}' (auto|full|rolling)"
+            )),
+        }
+    }
+}
+
+/// Staged bytes per window under [`RemoteStaging::Rolling`]. The spill holds
+/// about two windows: the one being read and the one being fetched.
+pub const ROLLING_STAGE_WINDOW: u64 = 2 << 30;
+
+/// Overrides [`ROLLING_STAGE_WINDOW`], in bytes.
+pub(crate) const ROLLING_WINDOW_ENV: &str = "TYLERTOO_ROLLING_STAGE_WINDOW";
+
 /// Options for [`convert_to_overviews`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
@@ -442,11 +502,6 @@ pub(super) const ROAD_VOCAB_MIN_DISTINCT: usize = 3;
 #[cfg_attr(feature = "cli", command(group(clap::ArgGroup::new("overview_only").multiple(true))))]
 #[non_exhaustive]
 pub struct ConvertOptions {
-    /// Level materialization mode. Default [`Mode::Duplicating`].
-    #[cfg_attr(feature = "cli", arg(long, default_value = Self::default().mode.as_str(), value_parser = super::config::cli::spelled::<Mode>(&["duplicating", "partitioning"])))]
-    #[cfg_attr(feature = "cli", arg(help = "Level layout: `duplicating` writes each level in full, and `partitioning` writes each feature once, at its coarsest level", long_help = None))]
-    #[cfg_attr(feature = "cli", arg(group = "overview_only"))]
-    pub mode: Mode,
     /// How levels are specified (zoom range or explicit GSDs).
     #[cfg_attr(feature = "cli", arg(skip = Self::default().levels))]
     pub levels: LevelPlan,
@@ -467,6 +522,24 @@ pub struct ConvertOptions {
     #[serde(skip)]
     #[cfg_attr(feature = "cli", arg(skip = false))]
     pub auto_max_zoom: bool,
+    /// The caller named no max zoom, so `auto` gives way where it does not
+    /// serve (#964): `TilesOptions::settle_max_zoom`, the only reader.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) max_zoom_unset: bool,
+    /// The input is a cell table this run wrote, which no one can sort.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) cell_table: bool,
+    /// The zoom thinning counts from when it is coarser than the plan's
+    /// `max_zoom`: the assignment, the density budget and coalescing treat it
+    /// as their finest level. From it down, every level keeps every feature as
+    /// its own row and only loses vertices (tippecanoe's base zoom). `None`:
+    /// count from `max_zoom`.
+    /// Only the `auto_max_zoom` resolution sets it.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) thinning_base_zoom: Option<u8>,
     /// Thinning / visibility / sort configuration for level assignment.
     #[serde(flatten)]
     #[cfg_attr(feature = "cli", command(flatten))]
@@ -504,7 +577,7 @@ pub struct ConvertOptions {
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Ranking"))]
     #[cfg_attr(feature = "cli", arg(help = "Turn off automatic ranking for known schemas (Overture roads `class`/`road_class`, Overture places `confidence`)", long_help = None))]
     pub no_auto_rank: bool,
-    /// Per-level simplification options (duplicating mode only).
+    /// Per-level simplification options.
     #[serde(flatten)]
     #[cfg_attr(feature = "cli", command(flatten))]
     pub simplify: SimplifyOptions,
@@ -514,10 +587,10 @@ pub struct ConvertOptions {
     /// full geometry at z8–14 in ONE archive, no two-archive merge;
     /// `0-7:square` emits tippecanoe-style area-dithered placeholder squares
     /// for below-tolerance polygons in the band. Zooms not covered by a band
-    /// default to [`Representation::Geometry`]. Duplicating mode with a
+    /// default to [`Representation::Geometry`]. A
     /// [`LevelPlan::ZoomRange`] plan only; bands must not overlap, a
     /// non-geometry band must end strictly before `max_zoom` (the canonical
-    /// level stays verbatim, spec §2.4), and every zoom coarser than a
+    /// level is not simplified, spec §2.3), and every zoom coarser than a
     /// `point` zoom must also be `point` (the cascade's point passes through
     /// coarser levels regardless). Within a `point` band, polygons bypass
     /// the visibility gate (a dot is always visible) and thin on the
@@ -531,7 +604,7 @@ pub struct ConvertOptions {
     #[serde(flatten)]
     #[cfg_attr(feature = "cli", command(flatten))]
     pub density: DensityBudgetConfig,
-    /// GSD tile-band base for zoom→GSD derivation (spec §5.2 / Q6; the cogp-rs
+    /// GSD tile-band base for zoom→GSD derivation (spec §5.2; the cogp-rs
     /// `base` knob). Default [`GSD_TILE_BASE`] (1024). Larger ⇒ smaller GSDs
     /// (finer detail / less thinning); smaller ⇒ larger GSDs (coarser / more
     /// thinning). No effect on an explicit [`LevelPlan::Gsds`] plan.
@@ -541,27 +614,24 @@ pub struct ConvertOptions {
         default_value_t = ConvertOptions::default().gsd_base,
         help_heading = "Generalization"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Base of the zoom-to-GSD mapping, `gsd(z) = 40075016.69 / base / 2^z`: a larger base keeps more detail at every level. No effect with `--gsd`", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Base of the zoom-to-GSD mapping: a larger base keeps more detail at every level. Uses an equatorial circumference of {circumference} meters. No effect with `--gsd`", circumference = super::level::WEBMERC_CIRCUMFERENCE_M), long_help = None))]
     pub gsd_base: f64,
-    /// Emit the optional COGP compatibility footer key (§3.1). Default `false`.
-    #[serde(rename = "cogp_compat")]
-    #[cfg_attr(feature = "cli", arg(id = "cogp_compat", long = "cogp-compat"))]
-    #[cfg_attr(feature = "cli", arg(help = "Write the third-party `cogp` footer key for readers of that overview format. Partitioning mode only", long_help = None))]
-    #[cfg_attr(feature = "cli", arg(group = "overview_only"))]
-    pub cogp_compat_key: bool,
-    /// Maximum row-group size in rows for the output writer.
+    /// Maximum rows in a row group. In a kept overview, each row group holds
+    /// features that enter at one level.
     #[serde(rename = "row_group_size")]
     #[cfg_attr(feature = "cli", arg(long = "row-group-size", id = "row_group_size",
         default_value_t = ConvertOptions::default().max_row_group_size,
         help_heading = "Output layout"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Maximum rows per output row group at each level. The cap increases if a level would exceed Parquet's row-group limit", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Maximum rows per output row group. In a kept overview, each row group holds features that first appear at one level. The cap increases if the file would exceed Parquet's row-group limit", long_help = None))]
     #[cfg_attr(feature = "cli", arg(value_name = "ROW_GROUP_SIZE"))]
     pub max_row_group_size: usize,
     /// How the per-level row-group cap is derived from `max_row_group_size`
     /// (#202). Default [`RowGroupSizePolicy::Constant`]; `ZoomScaled` doubles
-    /// the cap per zoom step below the finest level (fewer requests on coarse
-    /// bands that wide viewports read mostly whole anyway).
+    /// the cap for each zoom that a level is coarser than the finest, so that
+    /// a wide viewport takes fewer requests. It applies to a kept overview:
+    /// the temporary one of `tiles` mixes levels in a row group and uses the
+    /// base cap.
     #[serde(with = "super::config::spelled")]
     #[cfg_attr(feature = "cli", arg(
         long,
@@ -569,7 +639,7 @@ pub struct ConvertOptions {
         value_parser = super::config::cli::spelled::<RowGroupSizePolicy>(&["constant", "zoom-scaled"]),
         help_heading = "Output layout"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "How the row-group cap varies by level: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "How the row-group cap varies with the level that a row group's features first appear at: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level. It has no effect on the temporary overview of `tiles`", long_help = None))]
     pub row_group_size_policy: RowGroupSizePolicy,
     /// Keep full Parquet statistics on every column (including high-cardinality
     /// string/binary property columns and the WKB geometry column). Default
@@ -589,12 +659,11 @@ pub struct ConvertOptions {
         default_value_t = ConvertOptions::default().read_batch_size,
         help_heading = "Memory & performance"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Rows per Arrow read batch. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#how-streaming-bounds-memory>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Rows per Arrow read batch, in the range {READ_BATCH_SIZE_MIN}..={READ_BATCH_SIZE_MAX}. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub read_batch_size: usize,
     /// Memory/throughput profile for the streaming pass-2 engine (#213/#212).
-    /// Default [`MemoryProfile::Auto`], resolved per mode + estimated output
-    /// size at convert entry. Changes speed and peak memory only — output is
-    /// byte-identical across profiles.
+    /// Default [`MemoryProfile::Auto`]. Changes only speed and peak memory, except for
+    /// large line inputs with default coalescing limits.
     #[serde(with = "super::config::spelled")]
     #[cfg_attr(feature = "cli", arg(
         long,
@@ -602,7 +671,7 @@ pub struct ConvertOptions {
         value_parser = super::config::cli::spelled::<MemoryProfile>(&["auto", "speed", "bounded"]),
         help_heading = "Memory & performance"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Memory profile: `speed` holds everything in RAM, `bounded` spills to disk and holds the least, and `auto` sizes every buffer to the machine and spills when it must. The default mimalloc build also purges freed pages immediately under `bounded` (at a speed cost); a `--no-default-features` build uses the system allocator. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#memory-profiles>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Memory profile: `speed` holds everything in RAM, `bounded` spills to disk and holds the least, and `auto` sizes every buffer to the machine and spills when it must. The default mimalloc build also purges freed pages immediately under `bounded` (at a speed cost); a build without mimalloc uses the system allocator. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     pub profile: MemoryProfile,
     /// Worker threads in the global Rayon pool (#876). `None` (default):
     /// a positive `RAYON_NUM_THREADS`, else every core under `auto` and
@@ -619,7 +688,7 @@ pub struct ConvertOptions {
         feature = "cli",
         arg(long, value_name = "N", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Worker threads for the whole run. Default: every core under `auto` and `speed`, at most 40 under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#worker-threads>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {WORKER_THREADS_MAX} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub workers: Option<usize>,
     /// Bytes of memory the run may use (#876), in place of the detected
     /// figure (the smaller of the cgroup headroom and `MemAvailable`).
@@ -632,19 +701,21 @@ pub struct ConvertOptions {
         value_parser = super::config::cli::parse_size_bytes,
         help_heading = "Memory & performance"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Memory the run may use, such as `24G`, in place of the detected available memory (cgroup limit or `MemAvailable`); overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#memory-limit>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Memory the run may use, in place of the detected available memory (cgroup limit or `MemAvailable`); overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     pub memory_limit: Option<usize>,
     /// Number of Arrow read batches allowed in flight through the streaming
     /// pass-2 pipeline at once. Pass 2 splits it in half (#494): one half is
     /// the read-ahead channel, the other the window of batches its consumers
     /// process concurrently, so it sets compute overlap across batches as
-    /// well as read-ahead. Default [`IN_FLIGHT_BATCHES_AUTO`], which
+    /// well as read-ahead. An automatic size widens the window past 32 cores,
+    /// to a quarter of them and at most 16 batches, except under `bounded`
+    /// (#922). Default [`IN_FLIGHT_BATCHES_AUTO`], which
     /// [`resolve_in_flight_batches`] expands to the machine's available
     /// parallelism (clamped to `[IN_FLIGHT_BATCHES_MIN, IN_FLIGHT_BATCHES_MAX]`)
     /// at pass-2 setup; any explicit positive value is honoured verbatim, except that pass 2
     /// under `bounded` holds at most 4 in flight.
     /// Higher improves core utilization at proportionally more peak memory
-    /// (`in_flight_batches × read_batch_size` input rows resident, plus the
+    /// (the channel's and the window's input batches resident, plus the
     /// window's output batches). 1 or 2 processes one batch at a time. Output
     /// is byte-identical for every value.
     #[cfg_attr(feature = "cli", arg(
@@ -654,7 +725,7 @@ pub struct ConvertOptions {
         value_parser = super::config::cli::parse_in_flight_batches,
         help_heading = "Memory & performance"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Read batches in flight at once, or `auto` to size it to the cores. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#read-concurrency>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Read batches in flight at once, or `auto` to size it to the cores. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     pub in_flight_batches: usize,
     /// Number of concurrent reader threads pass 2 (#494) and pass 1 (#717)
     /// each split the input across. Default [`READ_WORKERS_AUTO`], which
@@ -664,7 +735,7 @@ pub struct ConvertOptions {
     /// in-order merge re-chunks their output into exactly the batch sequence
     /// one reader would have produced. Explicit values are honoured up to
     /// [`read_workers_ceiling`] and clamped (with a warning) above it. Ignored
-    /// for remote inputs (see `super::pipeline`).
+    /// for remote inputs.
     #[cfg_attr(feature = "cli", arg(
         long,
         value_name = "N|auto",
@@ -672,20 +743,21 @@ pub struct ConvertOptions {
         value_parser = super::config::cli::parse_read_workers,
         help_heading = "Memory & performance"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Reader threads for both passes, or `auto` for half the cores in the first pass and a quarter in the second, up to 4. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#read-concurrency>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Reader threads for both passes, or `auto` to size each pass to the core count, up to {READ_WORKERS_MAX}. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub read_workers: usize,
-    /// Enable point clustering (plan Q4; opt-in per spec §11 Q4). Duplicating
-    /// mode only. When enabled, each level's point cell-winners absorb the
-    /// other point features in their cell: the output gains a `point_count`
-    /// INT64 NOT NULL column (1 at the canonical level) and the winner keeps
-    /// its own geometry and attributes (see [`super::cluster`]). Lines and
-    /// polygons are unaffected. Default `false`.
+    /// Enable point clustering (plan Q4; opt-in per spec §12.1). When enabled, each level's point cell-winners absorb the
+    /// other point features in their cell, and the winner keeps its own
+    /// geometry and attributes (see [`super::cluster`]). The column
+    /// `levels_point_count` holds the points counted at each level, 1 at the
+    /// finest, which readers publish as `point_count`. Lines and polygons are
+    /// unaffected. Default `false`.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Clustering"))]
-    #[cfg_attr(feature = "cli", arg(help = "Merge each thinning cell's points into its surviving point, which gains a `point_count` column. Duplicating mode only", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Merge each thinning cell's points into its surviving point, which gains a `point_count`. An input column with this name is renamed by appending underscores until unique", long_help = None))]
     pub cluster: bool,
     /// Numeric per-cluster attribute aggregation (Q6): for each spec, the
-    /// winner's value of the column becomes the aggregate over itself + the
-    /// absorbed features at that level. Requires [`cluster`](Self::cluster).
+    /// winner's value of the column at a level becomes the aggregate over itself
+    /// and the features it absorbed there. The source column stays as it is.
+    /// Requires [`cluster`](Self::cluster).
     /// Empty by default.
     #[serde(rename = "accumulate_attributes", with = "super::config::accumulation")]
     #[cfg_attr(feature = "cli", arg(long = "accumulate-attribute", id = "accumulate_attributes", value_name = "COL:OP", help_heading = "Clustering", value_parser = parse_accumulate))]
@@ -701,29 +773,23 @@ pub struct ConvertOptions {
         feature = "cli",
         arg(long, value_name = "COL", help_heading = "Clustering")
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Count a string column's values per cluster in `COL:value` columns (up to 100 values plus `other`, requires `--cluster`)", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Count a string column's values per cluster in `COL:value` columns (up to {max_categories} values plus `other`, requires `--cluster`)", max_categories = super::cluster::MAX_CLUSTER_CATEGORIES), long_help = None))]
     pub cluster_categories: Option<String>,
-    /// Enable line network coalescing (plan Q3). **Default `true`** (like
-    /// `line_thinning = 1.0` and the clustering point grid, chosen by
-    /// maintainer render review: defaults should look right). At each
-    /// non-canonical duplicating level, touching same-class line segments
+    /// Enable line network coalescing (plan Q3). **Default `true`**, chosen
+    /// by maintainer render review. At each
+    /// non-canonical level, touching same-class line segments
     /// are chained into single "stroke" LineStrings BEFORE the visibility
     /// gate and thinning run (see [`super::coalesce`]), so fragmented
-    /// networks read as connected arteries at coarse zooms. The output
-    /// gains a `coalesced_count` INT32 NOT NULL column (source segments
-    /// merged per row; 1 for unmerged rows and at the canonical level).
+    /// networks read as connected arteries at coarse zooms. The column
+    /// `levels_coalesced_count` holds the source segments merged at each level
+    /// (1 for unmerged rows and at the finest level), which readers publish as
+    /// `coalesced_count`.
     /// Points and polygons are unaffected.
-    ///
-    /// **Partitioning mode**: coalescing cannot be represented there (a
-    /// merged chain violates §2.3's feature-once/verbatim contract), so
-    /// this option is treated as INERT for partitioning conversions — the
-    /// output has no `coalesced_count` column and no coalescing provenance.
-    /// (The CLI additionally rejects an *explicit* request.)
     #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().coalesce_lines, action = clap::ArgAction::SetFalse, long = "no-coalesce-lines", help_heading = "Line coalescing"))]
-    #[cfg_attr(feature = "cli", arg(help = "Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing adds `coalesced_count`; an input column with this name is renamed by appending underscores until unique", long_help = None))]
     pub coalesce_lines: bool,
     /// Endpoint snap tolerance for coalescing, in GSD multiples (default
-    /// [`DEFAULT_SNAP_GSD_FACTOR`] = 1.0): after exact-endpoint chaining,
+    /// [`DEFAULT_SNAP_GSD_FACTOR`] = 0.0): after exact-endpoint chaining,
     /// chain ends within `factor × gsd` of each other are joined. `<= 0`
     /// disables the snap pass (exact coordinate matching only).
     #[cfg_attr(feature = "cli", arg(
@@ -734,32 +800,31 @@ pub struct ConvertOptions {
     ))]
     #[cfg_attr(feature = "cli", arg(help = "Join line ends within this many GSDs of each other when coalescing. Set 0 to join only ends that match exactly", long_help = None))]
     pub coalesce_snap: f64,
-    /// Per-level candidate ceiling for coalescing (default
-    /// [`DEFAULT_COALESCE_MAX_LEVEL_ROWS`]): chaining holds the level's
-    /// candidate line geometries in memory at once, so inputs over this
-    /// ceiling skip coalescing (with a log) instead of breaking the
-    /// streaming pipeline's memory bound.
+    /// Optional per-level candidate limit for line coalescing.
     ///
-    /// Two limbs, since a row count does not bound memory (#449): the
-    /// candidate line count, and the geometry those lines retain — this
-    /// value × 512 B of modelled per-line footprint, i.e. 1.024 GB (≈977
-    /// MiB modelled, ≈1.2 GiB resident) at the default ceiling. The byte
-    /// limb binds first on lines averaging more than ~28 vertices (unsplit
-    /// OSM ways, rivers, boundaries, contours); raise this value to coalesce
-    /// such inputs anyway, at a proportional memory cost. Exceeding either skips coalescing. Both are pure
-    /// functions of the input, so the verdict is identical across engines,
-    /// machines and read-batch sizes.
-    #[cfg_attr(feature = "cli", arg(
-        long,
-        value_name = "ROWS",
-        default_value_t = ConvertOptions::default().coalesce_max_level_rows,
-        help_heading = "Line coalescing"
-    ))]
-    #[cfg_attr(feature = "cli", arg(help = "Skip coalescing above this candidate-line count to bound memory. Long lines reach a corresponding geometry-size limit first", long_help = None))]
-    pub coalesce_max_level_rows: usize,
+    /// Unset by default: join up to [`DEFAULT_COALESCE_MAX_LEVEL_ROWS`]
+    /// (10,000,000) candidate lines or 5.12 GB of modelled line geometry,
+    /// whichever comes first. The byte limit uses 512 bytes per line, so
+    /// long lines can reach it before the count limit.
+    /// Above 2,000,000 lines or 1.024 GB of modelled geometry, the join must
+    /// also fit the run's memory allowance: 60% of detected memory or
+    /// `--memory-limit`. Otherwise, skip joining and warn with
+    /// `--coalesce-max-level-rows` as the remedy. `--profile bounded` stops
+    /// at 2,000,000 lines; `--profile speed` skips the memory check.
+    ///
+    /// With no value set, results can depend on the machine's free memory.
+    /// Pass 1 decides once; a saved `--plan` carries that decision for shards
+    /// and replays. A value set by the user is the only limit, regardless of
+    /// memory: it sets both the line count and the modelled geometry limit
+    /// at that count times 512 bytes.
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, value_name = "ROWS", help_heading = "Line coalescing")
+    )]
+    #[cfg_attr(feature = "cli", arg(help = "Limit candidate lines for joining: default 10,000,000, or less when memory is short; 2,000,000 with --profile bounded. Long lines can reach the geometry-size limit first. Set a value to use only these limits regardless of memory, or --profile speed to skip the memory check", long_help = None))]
+    pub coalesce_max_level_rows: Option<usize>,
     /// Junction continuation threshold for coalescing, in degrees (default
-    /// [`DEFAULT_JUNCTION_ANGLE_DEG`] = `0` = OFF, per maintainer render
-    /// review — strict degree-2 chaining looks better on road networks).
+    /// [`DEFAULT_JUNCTION_ANGLE_DEG`] = `60`, per maintainer render review).
     /// When `> 0`: at junction nodes (degree >= 3), compatible incident
     /// lines that continue each other within this deviation from straight
     /// merge best-pair-first, so arterials chain THROUGH same-class
@@ -793,8 +858,9 @@ pub struct ConvertOptions {
     /// mask; touching counts. Accepts a GeoJSON (`.geojson` or `.json`,
     /// lon/lat per RFC 7946) or GeoParquet file.
     /// A GeoParquet mask uses its declared CRS and the same reprojection
-    /// rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857
-    /// input and vice versa, vertex by vertex.
+    /// rules as input. The mask's edges are straight in lon/lat, or in Web
+    /// Mercator for an EPSG:3857 mask; one in another CRS is reprojected to
+    /// lon/lat vertex by vertex.
     /// The mask's bbox skips row groups like [`bbox`](Self::bbox).
     /// Combines with `bbox` and [`filter`](Self::filter) by AND.
     /// A feature also matches when its copy one world width away (±360°)
@@ -804,7 +870,7 @@ pub struct ConvertOptions {
     /// otherwise lon/lat EPSG:4326, including for reprojected input.
     /// Default `None` (no mask).
     #[cfg_attr(feature = "cli", arg(value_parser = super::mask::parse_mask, long, value_name = "PATH", help_heading = "Filtering"))]
-    #[cfg_attr(feature = "cli", arg(help = "Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (.geojson/.json, RFC 7946 lon/lat) or GeoParquet file; touching and copies one ±360° wrap away count. Skips row groups by the mask's bbox, combines with --bbox and --filter by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857 input and vice versa, vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (.geojson/.json, RFC 7946 lon/lat) or GeoParquet file; touching and copies one ±360° wrap away count. Skips row groups by the mask's bbox, combines with --bbox and --filter by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. The mask's edges are straight in lon/lat, or in Web Mercator for an EPSG:3857 mask; one in another CRS is reprojected to lon/lat vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.", long_help = None))]
     pub mask: Option<super::mask::MaskSource>,
     /// Attribute filter (#315): a SQL-WHERE-style predicate over the input's
     /// property columns (`--filter` / `--where`), e.g. `confidence > 0.8`,
@@ -826,7 +892,7 @@ pub struct ConvertOptions {
             help_heading = "Filtering"
         )
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Filter property columns with a SQL `WHERE` predicate, such as `confidence > 0.8`. Skips row groups that cannot match. Grammar: <https://geoparquet-io.github.io/tylertoo/OVERVIEW_TUNING/>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Filter property columns with a SQL `WHERE` predicate, such as `class = 'primary'`. Skips row groups that cannot match. Grammar: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#expression-syntax>", long_help = None))]
     pub filter: Option<String>,
     /// Which property columns the output carries (#386): tippecanoe's
     /// `-x` / `-y` / `-X`. Resolved once against the input schema and applied
@@ -850,42 +916,50 @@ pub struct ConvertOptions {
         feature = "cli",
         arg(long, value_name = "PATH", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Directory for spill files: staged remote input, and on `tiles` the intermediate overview. See <https://geoparquet-io.github.io/tylertoo/guides/scaling/#spill-files>", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Directory for spill files: staged remote input, and on `tiles` the intermediate overview. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     pub spill_dir: Option<PathBuf>,
-    /// Write the **convert plan artifact** to this path once pass 1 and the
-    /// level assignment are done, then carry on with the conversion.
+    /// How a remote input is staged to the local disk spill
+    /// ([`RemoteStaging`]): all at once before the passes (`full`), in
+    /// windows freed as each read moves on (`rolling`), or chosen per run
+    /// (`auto`, the default). Output is identical either way. No effect on
+    /// local input.
+    #[serde(with = "super::config::spelled")]
+    #[cfg_attr(feature = "cli", arg(
+        long,
+        default_value = ConvertOptions::default().remote_staging.as_str(),
+        value_parser = super::config::cli::spelled::<RemoteStaging>(&["auto", "full", "rolling"]),
+        help_heading = "Memory & performance"
+    ))]
+    #[cfg_attr(feature = "cli", arg(help = "How remote input is staged to local disk. `full` stages it all first, `rolling` stages it in windows that need less disk, and `auto` picks `rolling` for a sharded coarse job or when `full` would not fit. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
+    pub remote_staging: RemoteStaging,
+    /// Save the convert plan here and continue converting. Reuse it with
+    /// [`plan`](Self::plan) to skip the first pass and level assignment.
+    /// Sharded builds share the saved plan.
     ///
-    /// The plan holds the complete assignment result — the row-indexed winner
-    /// table, the per-level counts, the cluster / coalesce / carrier side
-    /// tables, the resolved ranking provenance and the dataset-wide tallies —
-    /// plus a fingerprint of the inputs and the thinning-relevant options.
-    /// Feeding it back via [`plan`](Self::plan) skips pass 1 and the
-    /// assignment entirely.
+    /// With `--layer-column`, write a directory holding each layer's rows and
+    /// plan. Allow disk space for a copy of the selected input. Put the directory
+    /// on shared storage for data shards. You can move or rename it;
+    /// `overview` does not read this directory.
     ///
-    /// The assignment is dataset-global (the density budget water-fills a
-    /// super-cell over every candidate of a level; the level walk carries a
-    /// running kept count; the entry-zoom ladder dense-ranks the whole
-    /// column), so a sharded build MUST consume one plan rather than
-    /// recompute the assignment per shard. Mutually exclusive with
-    /// [`plan`](Self::plan). Streaming pipeline only. Default `None`.
+    /// Mutually exclusive with [`plan`](Self::plan). Streaming pipeline only.
+    /// Default `None`.
     #[cfg_attr(
         feature = "cli",
         arg(long, value_name = "PATH", help_heading = "Memory & performance")
     )]
     #[cfg_attr(feature = "cli", arg(help = "Save the convert plan to PATH and continue converting. Reuse it with `--plan`; sharded builds share one plan", long_help = None))]
     pub save_plan: Option<PathBuf>,
-    /// Load a previously saved convert plan from this path instead of running
-    /// pass 1 and the level assignment.
+    /// Reuse a saved convert plan to skip the first pass and level assignment.
+    /// The tylertoo version, thinning options, inputs, and selected row groups
+    /// must match. You can change write settings such as compression and
+    /// row-group sizing.
     ///
-    /// The plan's fingerprint must match this run: the tylertoo version, every
-    /// thinning-relevant option, and each input part's path, size, local mtime
-    /// or remote ETag, and selected row groups. Any mismatch names the offending
-    /// field — a stale plan never silently produces a different pyramid. The
-    /// *write-side* knobs (profile, row-group sizing, in-flight depth,
-    /// compression, spill directory) are deliberately not fingerprinted, so
-    /// one plan can be replayed across them. Mutually exclusive with
-    /// [`save_plan`](Self::save_plan). Streaming pipeline only. Default
-    /// `None`.
+    /// With `--layer-column`, read the directory that
+    /// [`save_plan`](Self::save_plan) writes. You can move or rename it. Data
+    /// shards need it on shared storage; `overview` does not read it.
+    ///
+    /// Mutually exclusive with [`save_plan`](Self::save_plan). Streaming
+    /// pipeline only. Default `None`.
     #[cfg_attr(
         feature = "cli",
         arg(long, value_name = "PATH", help_heading = "Memory & performance")
@@ -968,10 +1042,8 @@ pub struct ConvertOptions {
     /// count, tie-breaks hash global row indices), so a coarse job that
     /// assigned only its own zooms would hand its shards a different pyramid.
     /// What this skips is pass-2 *materialization*: the levels finer than the
-    /// ceiling are never coalesced, assembled, buffered, spilled, encoded or
-    /// written, and the verbatim canonical level — the largest of all, and the
-    /// one the pipelined engine re-reads the whole input for — is not built at
-    /// all. The coarse job's output holds exactly the levels it exports, which
+    /// ceiling are never coalesced, assembled, encoded or
+    /// written. The coarse job's output holds exactly the levels it exports, which
     /// is exactly what [`ExportOptions::zoom_ceiling`] keeps.
     ///
     /// What it does NOT skip: the ladder cascade's *fine* steps. A coarse
@@ -983,8 +1055,8 @@ pub struct ConvertOptions {
     /// Deliberately **not fingerprinted** (absent from the convert plan's
     /// options digest): a capped coarse job and a full run save a
     /// byte-identical plan, which is the invariant every data shard depends
-    /// on. Streaming pipeline and a [`LevelPlan::ZoomRange`] plan only (a GSD
-    /// ladder has no zoom to compare against), duplicating mode only, and never
+    /// on. A [`LevelPlan::ZoomRange`] plan only (a GSD
+    /// ladder has no zoom to compare against), and never
     /// together with [`shard`](Self::shard). Default `None` — every planned
     /// level is built.
     ///
@@ -1007,7 +1079,6 @@ pub struct ConvertOptions {
 }
 
 with_setters!(ConvertOptions {
-    with_mode => mode: Mode,
     with_levels => levels: LevelPlan,
     with_auto_max_zoom => auto_max_zoom: bool,
     with_assign => assign: AssignConfig,
@@ -1019,7 +1090,6 @@ with_setters!(ConvertOptions {
     with_representation => representation: Vec<RepresentationBand>,
     with_density => density: DensityBudgetConfig,
     with_gsd_base => gsd_base: f64,
-    with_cogp_compat_key => cogp_compat_key: bool,
     with_max_row_group_size => max_row_group_size: usize,
     with_row_group_size_policy => row_group_size_policy: RowGroupSizePolicy,
     with_full_column_stats => full_column_stats: bool,
@@ -1034,13 +1104,14 @@ with_setters!(ConvertOptions {
     with_cluster_categories => cluster_categories: Option<String>,
     with_coalesce_lines => coalesce_lines: bool,
     with_coalesce_snap => coalesce_snap: f64,
-    with_coalesce_max_level_rows => coalesce_max_level_rows: usize,
+    with_coalesce_max_level_rows => coalesce_max_level_rows: Option<usize>,
     with_coalesce_junction_angle => coalesce_junction_angle: f64,
     with_bbox => bbox: Option<[f64; 4]>,
     with_mask => mask: Option<super::mask::MaskSource>,
     with_filter => filter: Option<String>,
     with_properties => properties: PropertySelection,
     with_spill_dir => spill_dir: Option<PathBuf>,
+    with_remote_staging => remote_staging: RemoteStaging,
     with_save_plan => save_plan: Option<PathBuf>,
     with_plan => plan: Option<PathBuf>,
     with_shard => shard: Option<TileRange>,
@@ -1050,10 +1121,18 @@ with_setters!(ConvertOptions {
 } internal {
     overview_codec,
     shard_buffer_margin_only,
+    max_zoom_unset,
+    cell_table,
+    thinning_base_zoom,
 });
 
 /// Default rows per read batch for the streaming pipeline (H3).
 pub const DEFAULT_READ_BATCH_SIZE: usize = 8192;
+
+/// Accepted read-batch row bounds, shared by validation and CLI help.
+pub const READ_BATCH_SIZE_MIN: usize = 1;
+/// Maximum accepted rows in a read batch.
+pub const READ_BATCH_SIZE_MAX: usize = 1_048_576;
 
 /// Sentinel value for [`ConvertOptions::in_flight_batches`] requesting automatic sizing.
 ///
@@ -1062,23 +1141,35 @@ pub const DEFAULT_READ_BATCH_SIZE: usize = 8192;
 /// uses the cores it is given without the caller having to know the box.
 pub const IN_FLIGHT_BATCHES_AUTO: usize = 0;
 
-/// Lower clamp for auto-sized in-flight batches. Keeps a few cores fed even
-/// on a small box, and matches the historical hard default (#213).
+/// Lower clamp for auto-sized in-flight batches. Keeps a few cores fed even on
+/// a small box.
 pub const IN_FLIGHT_BATCHES_MIN: usize = 4;
 
-/// Upper clamp for auto-sized in-flight batches.
-///
-/// Re-measured for #648 (`corpus/SWEEPS.md`, Decision 7): on 16 threads,
-/// depths 4 through 64 gave the same wall time and peak RSS on Overture
-/// Germany segments and fieldmaps adm4. At the time in-flight depth was
-/// read-ahead only, because the consumer took one batch at a time. Since
-/// #494 half of it is the consumer's compute window
-/// (`pipe::split_in_flight`), so 16 means 8 batches processed at
-/// once; the cap stands until Decision 7 is re-swept. The ceiling is also a
-/// memory bound for wide machines. Without it a 128-core box would hold 128
-/// resident batches (`in_flight × read_batch_size` rows). Power users can
-/// still pass a larger explicit value.
+/// Upper clamp for auto-sized in-flight batches. It bounds the resident
+/// batches on a machine with many cores. An explicit value can be larger.
 pub const IN_FLIGHT_BATCHES_MAX: usize = 16;
+
+/// Most batches pass 2 computes at once when it sizes itself (#922): a
+/// quarter of the cores up to this, where that is more than half of the
+/// in-flight batches. `bounded` and an explicit `--in-flight-batches` keep
+/// the half.
+const PASS2_WINDOW_MAX: usize = 16;
+
+/// The batches pass 2 computes at once, of `in_flight` resolved from
+/// `requested`.
+pub(super) fn pass2_window(
+    profile: MemoryProfile,
+    requested: usize,
+    in_flight: usize,
+    cores: usize,
+) -> usize {
+    let (_, half) = super::pipe::split_in_flight(in_flight);
+    if requested == IN_FLIGHT_BATCHES_AUTO && profile != MemoryProfile::Bounded {
+        half.max((cores / 4).min(PASS2_WINDOW_MAX))
+    } else {
+        half
+    }
+}
 
 /// Resolve a requested in-flight-batches value to a concrete depth.
 ///
@@ -1115,16 +1206,11 @@ pub(super) fn resolve_in_flight_batches_with_cores(requested: usize, cores: usiz
 
 /// `bounded`'s worker-pool width on a machine with more cores.
 ///
-/// Measured by sweeping `RAYON_NUM_THREADS` (merged perf/memory-batch build,
-/// quiet host, archives byte-identical at every width). At 40 workers wall is
-/// flat on all 16 cells against 64, and RSS is 9-21% lower (Moldova auto
-/// 3103 -> 2747 MiB, 3.36 -> 3.44 s). Under `bounded` on the #876 build,
-/// 64 workers against 40 cost 13-26% more peak memory for 0-4% speed, so
-/// `bounded` keeps the cap; `auto` and `speed` take every core, since each
-/// extra worker costs them only 15-35 MB.
+/// More workers add memory and little speed. `bounded` keeps the cap; `auto`
+/// and `speed` take every core.
 ///
-/// shortcut: measured on one 64-core aarch64 host; re-sweep on other core
-/// counts and architectures before trusting the knee elsewhere.
+/// shortcut: tuned on one 64-core aarch64 host; re-sweep on other core counts
+/// and architectures before trusting the knee elsewhere.
 pub const WORKER_THREADS_MAX: usize = 40;
 
 /// Workers the global Rayon pool gets under `profile`.
@@ -1234,7 +1320,7 @@ pub(super) fn run_cores_with(cores: usize, workers: Option<usize>) -> usize {
 /// CLI and Python do, before any I/O. Nested checks (`check()`) never apply:
 ///
 /// - `memory_limit`, when set, becomes the memory figure every probe reads
-///   ([`super::pipeline::set_memory_limit_option`]); unset leaves the
+///   ([`super::memory_limit::set_memory_limit_option`]); unset leaves the
 ///   figure as it was, so a run's internal options cannot clear it.
 /// - The global pool is built for `profile` and `workers`
 ///   ([`init_worker_pool`]) by the first call off any Rayon pool; a pool a
@@ -1249,7 +1335,7 @@ pub(super) fn apply_run_resources(
     workers: Option<usize>,
     memory_limit: Option<usize>,
 ) {
-    super::pipeline::set_memory_limit_option(memory_limit);
+    super::memory_limit::set_memory_limit_option(memory_limit);
     // `build_global` is itself once-only and synchronised: a concurrent
     // second caller waits for the first build, then keeps that pool.
     if rayon::current_thread_index().is_none() {
@@ -1261,7 +1347,7 @@ pub(super) fn apply_run_resources(
 /// (see [`resolve_read_workers`]). The library default.
 pub const READ_WORKERS_AUTO: usize = 0;
 
-/// Ceiling on auto-sized reader threads (#494; pass 1 too since #717).
+/// Ceiling on auto-sized reader threads.
 ///
 /// A reader worker is a decompress+decode thread, not an I/O-wait thread: it
 /// competes with the rayon compute pool for cores, and the merge that puts its
@@ -1269,6 +1355,15 @@ pub const READ_WORKERS_AUTO: usize = 0;
 /// concurrent streams an `NVMe` queue is saturated anyway, so more workers buy
 /// resident batches rather than throughput.
 pub const READ_WORKERS_MAX: usize = 4;
+
+/// Ceiling on export's auto-sized level readers ([`ReadPass::Level`]).
+///
+/// Twice pass 2's (#870): a feature-once file keeps a level's rows spread
+/// over all of it, so a level read decodes many rows for each it keeps, and
+/// the encode waits for it. On 64 cores, 4 -> 8 readers took 2.8M whole-file
+/// segments from 13.9 to 12.1 s; 16 were no faster and held a fifth more on
+/// other lines. The convert passes gained nothing from 8.
+const LEVEL_READERS_MAX: usize = 2 * READ_WORKERS_MAX;
 
 /// Hard ceiling on an EXPLICIT `read_workers` value (the auto path has its own,
 /// much lower, [`READ_WORKERS_MAX`]).
@@ -1294,7 +1389,7 @@ pub fn read_workers_ceiling() -> usize {
 /// the engine still bounds against the memory budget. Values above the
 /// ceiling are rejected by [`ConvertOptions::validate`].
 ///
-/// Output is byte-identical for every value — see `super::pipeline`'s
+/// Output is byte-identical for every value — see `super::read`'s
 /// in-order merge, and the `--read-workers 1` vs `4` byte comparison in
 /// `crates/cli/tests/thread_count_determinism.rs`.
 pub fn resolve_read_workers(requested: usize) -> usize {
@@ -1308,16 +1403,7 @@ pub fn resolve_read_workers(requested: usize) -> usize {
 ///
 /// Pass 2 keeps the quarter rule. Pass 1's consumer (decode and key
 /// extraction) is light, so its read is the bottleneck. It takes HALF the
-/// cores, at least 2 when there are 2, clamped to `READ_WORKERS_MAX`. Swept
-/// with `taskset` (`.788/PROFILE-LOG.md`, z0-8, 2 runs each), pass 1 times:
-///
-/// | cores | readers | Moldova | NZ parcels |
-/// | --- | --- | --- | --- |
-/// | 2 | 1 → 2 | 0.66 → 0.63 s | 3.0 → 2.8 s |
-/// | 4 | 1 → 2 | 0.66 → 0.36 s | 2.3 → 1.5 s |
-/// | 8 | 2 → 4 | 0.36 → 0.23 s | 1.3-1.5 → 1.0-1.2 s |
-///
-/// Pass 2 was flat or faster at the same counts.
+/// cores, at least 2 when there are 2, clamped to `READ_WORKERS_MAX`.
 pub(super) fn resolve_pass_read_workers(pass: ReadPass, requested: usize) -> usize {
     resolve_read_workers_with_cores(pass, requested, run_cores().unwrap_or(1))
 }
@@ -1335,6 +1421,7 @@ pub(super) fn resolve_read_workers_with_cores(
     match pass {
         ReadPass::Scan => (cores / 2).max(cores.min(2)).clamp(1, READ_WORKERS_MAX),
         ReadPass::Build => (cores / 4).clamp(1, READ_WORKERS_MAX),
+        ReadPass::Level => (cores / 4).clamp(1, LEVEL_READERS_MAX),
     }
 }
 
@@ -1376,7 +1463,7 @@ impl ConvertOptions {
             ("polygon-thinning", self.assign.polygon_thinning),
             ("line-visibility", self.assign.line_visibility),
             ("polygon-visibility", self.assign.polygon_visibility),
-            ("simplify-factor", self.simplify.factor),
+            ("simplify-factor", self.simplify.factor.unwrap_or_default()),
             ("drop-rate", self.density.drop_rate),
             ("drop-gamma", self.density.gamma),
             ("coalesce-snap", self.coalesce_snap),
@@ -1433,10 +1520,34 @@ impl ConvertOptions {
         self.assign.polygon_thinning = 0.0;
         self.assign.line_visibility = 0.0;
         self.assign.polygon_visibility = 0.0;
-        self.simplify.factor = 0.0;
+        self.simplify.factor = Some(0.0);
         self.density.enabled = false;
         self.coalesce_lines = false;
         self
+    }
+
+    /// These options for tiling a cell table as it is.
+    pub(crate) fn for_cell_table(self) -> Self {
+        Self {
+            cell_table: true,
+            ..self.verbatim()
+        }
+    }
+
+    /// [`Self::coalesce_max_level_rows`], or its default for the profile.
+    pub(super) fn coalesce_ceiling(&self) -> usize {
+        self.coalesce_max_level_rows.unwrap_or(match self.profile {
+            MemoryProfile::Bounded => BOUNDED_COALESCE_MAX_LEVEL_ROWS,
+            MemoryProfile::Auto | MemoryProfile::Speed => DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+        })
+    }
+
+    /// The level thinning counts from: [`Self::thinning_base_zoom`]'s, or
+    /// the finest. The levels past it keep every feature.
+    pub(super) fn thinning_level(&self, level_specs: &[(f64, Option<u8>)]) -> usize {
+        self.thinning_base_zoom
+            .and_then(|base| level_specs.iter().position(|&(_, z)| z == Some(base)))
+            .unwrap_or(level_specs.len().saturating_sub(1))
     }
 
     /// Set every generalization knob from the caller's explicit values,
@@ -1457,11 +1568,7 @@ impl ConvertOptions {
     ///
     /// # Errors
     ///
-    /// [`ConvertError::VerbatimPartitioningUnsupported`] when `verbatim` is
-    /// set and [`Self::mode`] is partitioning, whatever the overrides:
-    /// conversion itself rejects only the all-off case, so a partially
-    /// overridden verbatim run would otherwise put every point and line in
-    /// the coarsest level.
+    /// None today: only the preset form refuses a combination.
     pub fn with_generalization(
         self,
         overrides: &GeneralizationOverrides,
@@ -1488,15 +1595,6 @@ impl ConvertOptions {
             )
             .into());
         }
-        if verbatim && matches!(self.mode, Mode::Partitioning) {
-            return Err(ConvertError::VerbatimPartitioningUnsupported);
-        }
-        // Q3: coalescing is on by default and silently inert in partitioning
-        // mode (core logs it), but an EXPLICIT request is an error the
-        // caller should hear about. Formerly a CLI-only check (#779).
-        if overrides.coalesce_lines == Some(true) && matches!(self.mode, Mode::Partitioning) {
-            return Err(super::config::ConfigError::CoalescePartitioningUnsupported.into());
-        }
         let defaults = super::config::Preset::convert(preset, Self::default());
         let tuned = |explicit: Option<f64>, default: f64| {
             explicit.unwrap_or(if verbatim { 0.0 } else { default })
@@ -1518,7 +1616,11 @@ impl ConvertOptions {
             overrides.polygon_visibility,
             defaults.assign.polygon_visibility,
         );
-        self.simplify.factor = tuned(overrides.simplify_factor, defaults.simplify.factor);
+        self.simplify.factor = overrides.simplify_factor.or(if verbatim {
+            Some(0.0)
+        } else {
+            defaults.simplify.factor
+        });
         self.density.enabled = overrides
             .density_drop
             .unwrap_or(!verbatim && defaults.density.enabled);
@@ -1563,17 +1665,14 @@ impl ConvertOptions {
     /// Whether every *generalization* knob is off, ignoring the entry-zoom
     /// ladder.
     ///
-    /// This is the half that governs feature and vertex dropping, and it is
-    /// what the mode guards test: a ladder gives laddered features a level to
-    /// sit at, but unlabelled ones still collapse into the coarsest level
-    /// under partitioning, so the guard has to fire either way.
+    /// This is the half that governs feature and vertex dropping.
     pub(crate) fn generalization_is_off(&self) -> bool {
         self.assign.point_thinning == 0.0
             && self.assign.line_thinning == 0.0
             && self.assign.polygon_thinning == 0.0
             && self.assign.line_visibility == 0.0
             && self.assign.polygon_visibility == 0.0
-            && self.simplify.factor == 0.0
+            && self.simplify.factor == Some(0.0)
             && !self.density.enabled
             && !self.coalesce_lines
     }
@@ -1623,7 +1722,7 @@ mod generalization_override_tests {
     use super::*;
     use crate::overview::assign::CLUSTER_POINT_THINNING_DEFAULT;
 
-    fn knobs(o: &ConvertOptions) -> ([f64; 6], bool, bool) {
+    fn knobs(o: &ConvertOptions) -> ([f64; 7], bool, bool) {
         (
             [
                 o.assign.point_thinning,
@@ -1631,11 +1730,44 @@ mod generalization_override_tests {
                 o.assign.polygon_thinning,
                 o.assign.line_visibility,
                 o.assign.polygon_visibility,
-                o.simplify.factor,
+                o.simplify.factor_for(false),
+                o.simplify.factor_for(true),
             ],
             o.density.enabled,
             o.coalesce_lines,
         )
+    }
+
+    /// #964: the maintainer's picks for points, lines and polygons.
+    #[test]
+    fn the_generalization_defaults_are_the_picks_of_964() {
+        let o = ConvertOptions::default();
+        assert_eq!(
+            (
+                o.assign.point_thinning,
+                o.density.drop_rate,
+                o.density.gamma,
+                o.density.tile_target
+            ),
+            (2.0, 1.75, 1.0, 4000)
+        );
+        assert!(!o.density.kinds.lines && !o.density.kinds.polygons);
+        assert_eq!(
+            (o.assign.line_thinning, o.assign.line_visibility),
+            (0.0, 12.0)
+        );
+        assert_eq!(
+            (
+                o.coalesce_snap,
+                o.coalesce_junction_angle,
+                o.coalesce_ceiling()
+            ),
+            (0.0, 60.0, 10_000_000)
+        );
+        assert_eq!(
+            (o.assign.polygon_thinning, o.assign.polygon_visibility),
+            (0.0, 2.0)
+        );
     }
 
     #[test]
@@ -1668,7 +1800,7 @@ mod generalization_override_tests {
             .with_generalization(&overrides, true)
             .unwrap();
         assert_eq!(o.assign.polygon_thinning, 8.0);
-        assert_eq!(o.simplify.factor, 0.5);
+        assert_eq!(o.simplify.factor, Some(0.5));
         assert!(o.density.enabled);
         assert!(o.coalesce_lines);
         assert_eq!(o.assign.line_thinning, 0.0);
@@ -1729,49 +1861,39 @@ mod generalization_override_tests {
         );
         assert_eq!(o.gsd_base, 512.0);
     }
+}
 
-    /// Verbatim degenerates under partitioning (every feature lands in the
-    /// coarsest level), so the flag is refused there even when an override
-    /// leaves some generalization on — the CLI's `--verbatim` rule, now one
-    /// rule for every caller.
-    #[test]
-    fn verbatim_is_refused_in_partitioning_mode_even_with_overrides() {
-        let partitioning = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..ConvertOptions::default()
-        };
-        for overrides in [
-            GeneralizationOverrides::default(),
-            GeneralizationOverrides {
-                polygon_thinning: Some(8.0),
-                ..GeneralizationOverrides::default()
-            },
-        ] {
-            let err = partitioning
-                .clone()
-                .with_generalization(&overrides, true)
-                .expect_err("verbatim + partitioning must be refused");
-            assert!(
-                matches!(err, ConvertError::VerbatimPartitioningUnsupported),
-                "{err:?}"
-            );
-        }
-        // Partitioning without verbatim is fine.
-        assert!(partitioning
-            .with_generalization(&GeneralizationOverrides::default(), false)
-            .is_ok());
+#[cfg(test)]
+impl ConvertOptions {
+    /// The defaults before #964, which older tests' fixtures and pinned
+    /// digests were worked out for.
+    pub(crate) fn pre_964() -> Self {
+        let mut o = Self::default();
+        o.assign.point_thinning = 4.0;
+        o.assign.line_thinning = 1.0;
+        o.assign.line_visibility = 2.0;
+        o.density.drop_rate = 2.5;
+        o.density.gamma = 1.5;
+        o.density.tile_target = 0;
+        o.simplify.factor = Some(1.0);
+        o.coalesce_snap = 1.0;
+        o.coalesce_junction_angle = 0.0;
+        o.coalesce_max_level_rows = Some(2_000_000);
+        o
     }
 }
 
 impl Default for ConvertOptions {
     fn default() -> Self {
         Self {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 0,
                 max_zoom: 6,
             },
             auto_max_zoom: false,
+            max_zoom_unset: false,
+            cell_table: false,
+            thinning_base_zoom: None,
             assign: AssignConfig::default(),
             entry_zoom: None,
             sort_key: None,
@@ -1781,7 +1903,6 @@ impl Default for ConvertOptions {
             representation: Vec::new(),
             density: DensityBudgetConfig::default(),
             gsd_base: GSD_TILE_BASE,
-            cogp_compat_key: false,
             max_row_group_size: super::writer::DEFAULT_MAX_ROW_GROUP_SIZE,
             row_group_size_policy: RowGroupSizePolicy::default(),
             full_column_stats: false,
@@ -1796,13 +1917,14 @@ impl Default for ConvertOptions {
             cluster_categories: None,
             coalesce_lines: true,
             coalesce_snap: DEFAULT_SNAP_GSD_FACTOR,
-            coalesce_max_level_rows: DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+            coalesce_max_level_rows: None,
             coalesce_junction_angle: DEFAULT_JUNCTION_ANGLE_DEG,
             bbox: None,
             mask: None,
             filter: None,
             properties: PropertySelection::default(),
             spill_dir: None,
+            remote_staging: RemoteStaging::Auto,
             save_plan: None,
             plan: None,
             shard: None,
@@ -1819,25 +1941,27 @@ impl Default for ConvertOptions {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct LevelReport {
-    /// Level index in the output file (0 = coarsest).
+    /// Position among the levels that draw something, 0 being the coarsest. In
+    /// the file, `level` and the children of `levels` name a level by its
+    /// position in the plan instead.
     pub level: usize,
     /// Ground sample distance in meters for this level.
     pub gsd: f64,
     /// Web Mercator zoom, if the level plan supplied one.
     pub zoom: Option<u8>,
-    /// Number of features (rows) written at this level.
+    /// Number of features that draw at this level.
     pub feature_count: usize,
     /// Total geometry vertex (coordinate) count across the level's features.
     pub vertex_count: usize,
-    /// Uncompressed size of the level's row groups (bytes).
+    /// Uncompressed size (bytes) of the level's own columns, its geometry and
+    /// per-level values, over all row groups. The columns all levels share are
+    /// not in it.
     pub uncompressed_bytes: i64,
-    /// Compressed on-disk size of the level's row groups (bytes).
+    /// Compressed size of the same columns (bytes).
     pub compressed_bytes: i64,
 }
 
-/// A planned level omitted from the output because it contained no rows
-/// (#211 auto-clamp; spec §7.3 requires empty levels to be omitted and the
-/// remaining levels renumbered).
+/// A planned level at which no feature draws (#211 auto-clamp; spec §7.3).
 ///
 /// The most common shape is a coarse prefix: e.g. country-scale buildings
 /// where every feature is culled by the visibility gates at world zooms, so
@@ -1846,7 +1970,7 @@ pub struct LevelReport {
 #[non_exhaustive]
 pub struct SkippedLevelReport {
     /// Index of the level in the *planned* (requested) level range
-    /// (0 = requested coarsest). NOT an index into the written file.
+    /// (0 = requested coarsest). NOT an index into [`ConvertReport::levels`].
     pub planned_level: usize,
     /// Planned ground sample distance in meters.
     pub gsd: f64,
@@ -1873,52 +1997,6 @@ pub(super) fn warn_plan_skipped_levels(
     });
 }
 
-/// Fold one [`OverviewWriter::write_level`] outcome into the driver
-/// bookkeeping shared by both pipelines (#211): a written level appends a
-/// [`LevelReport`] renumbered to the written count; an empty level (every
-/// candidate collapsed during simplification) warns and records `planned` in
-/// the skipped list instead.
-///
-/// A data shard does not warn about a level below its pivot (`floor`): it
-/// exports none, and its share of one is routinely empty.
-pub(super) fn record_level_outcome(
-    outcome: LevelWriteOutcome,
-    (planned, floor): (SkippedLevelReport, Option<u8>),
-    counts: (usize, usize, usize),
-    level_reports: &mut Vec<LevelReport>,
-    skipped: &mut Vec<SkippedLevelReport>,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) {
-    let (candidates, rows, vertices) = counts;
-    let owned = planned.zoom.zip(floor).is_none_or(|(z, f)| z >= f);
-    match outcome {
-        LevelWriteOutcome::SkippedEmpty if !owned => skipped.push(planned),
-        LevelWriteOutcome::SkippedEmpty => {
-            diagnostics.warn(format!(
-                "level planned at GSD {:.2} m{} became empty after simplification \
-                 (all {} candidate feature(s) collapsed); omitted from the output pyramid. \
-                 Pass --collapse to keep sub-GSD polygons as representative points at \
-                 coarse levels (see docs/OVERVIEW_TUNING.md)",
-                planned.gsd,
-                planned
-                    .zoom
-                    .map_or_else(String::new, |z| format!(" (zoom {z})")),
-                candidates,
-            ));
-            skipped.push(planned);
-        }
-        LevelWriteOutcome::Written => level_reports.push(LevelReport {
-            level: level_reports.len(),
-            gsd: planned.gsd,
-            zoom: planned.zoom,
-            feature_count: rows,
-            vertex_count: vertices,
-            uncompressed_bytes: 0,
-            compressed_bytes: 0,
-        }),
-    }
-}
-
 /// One planned level of a plan-only run (#560): what the level assignment
 /// decided, before pass 2 has had a chance to collapse anything.
 ///
@@ -1939,7 +2017,7 @@ pub struct PlanLevelReport {
     /// Web Mercator zoom, if the level plan supplied one.
     pub zoom: Option<u8>,
     /// Features the assignment placed at this level (cumulative across
-    /// coarser levels in duplicating mode, matching the level's membership).
+    /// coarser levels, matching the level's membership).
     pub feature_count: usize,
 }
 
@@ -1996,6 +2074,44 @@ pub struct PlanReport {
     pub duration_secs: f64,
     /// Remote-input fetch counters (#210), `None` for local inputs.
     pub remote_fetch: Option<crate::input::FetchStats>,
+    /// Under `--layer-column`, each layer's own plan, in layer name order;
+    /// the other fields add them up, and `ranking` is the first layer's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<super::layer_column::LayerPlanReport>,
+}
+
+impl PlanReport {
+    /// The report over `layers`' plans; `None` when there are none.
+    pub(super) fn of_layers(layers: Vec<super::layer_column::LayerPlanReport>) -> Option<Self> {
+        let mut plans = layers.iter().map(|l| &l.plan);
+        let mut all = plans.next()?.clone();
+        for plan in plans {
+            all.plan_bytes += plan.plan_bytes;
+            all.input_rows += plan.input_rows;
+            all.input_features += plan.input_features;
+            all.points += plan.points;
+            all.lines += plan.lines;
+            all.polygons += plan.polygons;
+            all.row_groups_total += plan.row_groups_total;
+            all.row_groups_read += plan.row_groups_read;
+            all.pass1_secs += plan.pass1_secs;
+            all.assign_secs += plan.assign_secs;
+            for level in &plan.levels {
+                match (all.levels.iter_mut()).find(|l| l.planned_level == level.planned_level) {
+                    Some(l) => l.feature_count += level.feature_count,
+                    None => all.levels.push(level.clone()),
+                }
+            }
+        }
+        all.levels.sort_by_key(|l| l.planned_level);
+        all.skipped_empty_levels.retain(|s| {
+            !all.levels
+                .iter()
+                .any(|l| l.planned_level == s.planned_level)
+        });
+        all.layers = layers;
+        Some(all)
+    }
 }
 
 /// Result of a conversion, `Serialize` for JSON output (benchmark tasks).
@@ -2011,25 +2127,20 @@ pub struct ConvertReport {
     pub source_row_ranges: Vec<(u64, u64)>,
     /// Aggregated diagnostics for this conversion only.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
-    /// Level materialization mode used.
-    pub mode: Mode,
-    /// Per-level statistics, coarse→fine. `level` here is the index in the
-    /// WRITTEN file, which is shifted down from the planned range when empty
-    /// levels were skipped (see
-    /// [`skipped_empty_levels`](Self::skipped_empty_levels)).
+    /// Statistics of each level that draws something, coarse→fine.
     pub levels: Vec<LevelReport>,
-    /// Planned levels omitted because they contained no rows (#211
-    /// auto-clamp), ordered by planned level. Empty when every planned level
-    /// was written. The effective level range of the output is exactly
+    /// Planned levels at which no feature draws (#211 auto-clamp), ordered by
+    /// planned level. The effective level range of the output is exactly
     /// [`levels`](Self::levels).
     pub skipped_empty_levels: Vec<SkippedLevelReport>,
     /// Number of source features read from the input.
     pub input_features: usize,
-    /// Total rows written across all levels.
-    pub total_rows: usize,
-    /// Total vertices written across all levels.
+    /// Features that draw at each level, summed over the levels: a feature
+    /// that draws at five levels counts five times. The file holds it once.
+    pub drawn_features: usize,
+    /// Total vertices of the level geometries, over all levels.
     pub total_vertices: usize,
-    /// Total compressed output size (bytes) across all levels.
+    /// Compressed size (bytes) of all the output's columns.
     pub total_compressed_bytes: i64,
     /// Total row groups in the input file.
     pub row_groups_total: usize,
@@ -2040,13 +2151,13 @@ pub struct ConvertReport {
     pub row_groups_read: usize,
     /// Features whose bbox spans more than 180° of longitude — almost
     /// certainly antimeridian-crossing geometry stored verbatim. Warned
-    /// about (one aggregate `log::warn!`), never mutated; see
-    /// `context/ANTIMERIDIAN.md` (issue #188).
+    /// about (one aggregate `log::warn!`), never mutated
+    /// (issue #188).
     pub antimeridian_suspect_features: usize,
     /// Features whose bounding box falls outside the coordinate range the
-    /// tiler can draw — beyond ±90° latitude or ±540° longitude for
-    /// EPSG:4326, and the same multiples of the Web Mercator world extent for
-    /// EPSG:3857. Longitude past ±180° but within one wrap is not counted:
+    /// tiler can draw: beyond ±90° latitude or ±540° longitude for EPSG:4326,
+    /// and beyond ±44,927,335.43 m in y (89.9° latitude) or three times
+    /// ±20,037,508.34 m in x for EPSG:3857. Longitude past ±180° but within one wrap is not counted:
     /// the export draws it at its wrapped position, as tippecanoe does
     /// (#342). The near-certain cause (when the values are large) is
     /// projected coordinates stored under CRS84 metadata; such features
@@ -2055,8 +2166,9 @@ pub struct ConvertReport {
     /// [`unprojectable_features`](Self::unprojectable_features) for the
     /// companion loss and the shared failure gate (#429).
     pub out_of_range_features: usize,
-    /// Features with valid lon/lat that nonetheless lie outside the Web
-    /// Mercator tiling domain (`|lat| > 85.05°`) — an Arctic or Antarctic
+    /// Features with valid coordinates that nonetheless lie outside the Web
+    /// Mercator tiling domain (`|lat| > 85.05°`, or `|y| > 20,037,508.34 m`
+    /// for EPSG:3857) — an Arctic or Antarctic
     /// extract is legal CRS84 and still tiles to nothing, because the tiler
     /// clamps latitude and the tile-local clipping then discards the
     /// geometry. Disjoint from
@@ -2192,9 +2304,9 @@ pub enum ConvertError {
     /// All but a sliver (≥99%, `ALL_LOST_PERCENT`) of the input cannot be
     /// tiled (#429): the coordinates fall outside the declared CRS's range,
     /// or they are valid lon/lat outside the Web Mercator tiling domain.
-    /// Either way the conversion used to "succeed" into an empty tile
-    /// archive. The threshold is a share rather than 100% so a wrong-CRS file
-    /// carrying a handful of `POINT(0 0)` placeholder rows still fails.
+    /// Either way the conversion would "succeed" into an empty tile archive.
+    /// The threshold is a share rather than 100% so a wrong-CRS file carrying a
+    /// handful of `POINT(0 0)` placeholder rows still fails.
     #[error("{}", all_lost_message(.crs, .out_of_range, .unprojectable, .total, .max_abs))]
     #[non_exhaustive]
     AllFeaturesOutOfRange {
@@ -2285,33 +2397,6 @@ pub enum ConvertError {
     /// schema (unknown column, type mismatch, unsupported column type).
     #[error(transparent)]
     Filter(#[from] super::filter::FilterError),
-    /// `--cluster` was requested in partitioning mode. A partitioning row is
-    /// read at MANY display zooms (prefix reads, §2.3) but exists at exactly
-    /// one level, so a single stored `point_count` cannot reflect "that
-    /// level's grid" for every zoom it is displayed at — and absorbed
-    /// features reappear as their own rows at finer levels while remaining
-    /// counted in coarser winners, double-counting every prefix sum.
-    #[error(
-        "--cluster requires duplicating mode: a partitioning-mode feature has one \
-         row read across many zoom prefixes, so a per-level point_count cannot be \
-         represented without double counting"
-    )]
-    ClusterPartitioningUnsupported,
-    /// Verbatim tiling was requested in partitioning mode, where it degenerates.
-    ///
-    /// Partitioning places each feature at exactly its `min_level` (§2.3), and
-    /// `min_level` is the coarsest level whose thinning grid the feature wins.
-    /// With thinning off every feature wins at level 0, so the entire dataset
-    /// lands in the coarsest level and every finer level is emitted empty —
-    /// the opposite of "every level reproduces the input". Duplicating mode is
-    /// what makes verbatim meaningful, because it writes each feature at every
-    /// level it is visible at.
-    #[error(
-        "verbatim requires duplicating mode: partitioning places each feature at \
-         exactly one level, so with thinning off every feature lands in the coarsest \
-         level and every finer level is empty"
-    )]
-    VerbatimPartitioningUnsupported,
     /// `--accumulate-attribute` was supplied without `--cluster`.
     #[error("--accumulate-attribute requires --cluster")]
     AccumulateWithoutCluster,
@@ -2322,6 +2407,17 @@ pub enum ConvertError {
     #[error("--cluster-categories column {name:?} {problem}")]
     #[non_exhaustive]
     ClusterCategoriesColumn {
+        /// The requested column name.
+        name: String,
+        /// What is wrong with it.
+        problem: String,
+    },
+    /// A `--cell-column` or `--weight-column` a cell band cannot use (#945).
+    #[error("{option} {name:?} {problem}")]
+    #[non_exhaustive]
+    CellTableColumn {
+        /// The option that names the column.
+        option: &'static str,
         /// The requested column name.
         name: String,
         /// What is wrong with it.
@@ -2344,6 +2440,18 @@ pub enum ConvertError {
         /// The requested column name.
         name: String,
         /// The actual Arrow data type found.
+        data_type: String,
+    },
+    /// A cluster's sum is past the 64-bit integers.
+    #[error(
+        "the sum of accumulate-attribute column {name:?} over a cluster is at or past the \
+         limit of {data_type}; cast the column to DOUBLE"
+    )]
+    #[non_exhaustive]
+    AccumulateSumOverflow {
+        /// The requested column name.
+        name: String,
+        /// The Arrow data type of the sum.
         data_type: String,
     },
     /// The input already contains a `point_count` column (clustering enabled).
@@ -2417,32 +2525,28 @@ pub enum ConvertError {
     /// can never trip it.
     #[error("cluster invariant violated (spec §12.1): {0}")]
     ClusterInvariant(String),
-    /// Even after auto-scaling `--row-group-size` up, the projected output
-    /// row-group count cannot be brought under the safety ceiling (#507).
-    /// This only happens when the PLANNED level count itself exceeds the
-    /// ceiling — no cap raise helps there, since every level holding rows
-    /// always contributes at least one row group. In practice unreachable
-    /// (levels are bounded by [`crate::tile::MAX_ZOOM`], far below the
-    /// ceiling), but surfaced as an actionable error rather than silently
-    /// producing a file the parquet writer will reject.
-    #[error(
-        "cannot fit {levels} planned overview level(s) under the {ceiling}-row-group \
-         preflight safety ceiling (parquet's hard limit is 32,768 row groups per file) \
-         even after auto-scaling --row-group-size; reduce the number of overview levels"
-    )]
+    /// The level assignment's row state exceeds a hard cgroup limit.
+    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *cluster_sums, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
     #[non_exhaustive]
-    RowGroupCeilingUnreachable {
-        /// Levels the preflight expects to hold rows. Counted from pass 1's
-        /// pre-simplification winner hints, so a level that ends up empty
-        /// after simplification is still counted here — an upper bound, not
-        /// the written level count.
-        levels: usize,
-        /// The safety ceiling checked against.
-        ceiling: usize,
+    Pass1MemoryExceeded {
+        /// Exact footer row count.
+        rows: u64,
+        /// `rows × bytes_per_row`.
+        estimated_bytes: u64,
+        /// The per-row price of the level assignment path that would run.
+        bytes_per_row: u64,
+        /// Whether that path is the streamed one, not the feature table.
+        streamed: bool,
+        /// What the sums of clusters add to the table path's multiple: one for
+        /// each `--accumulate-attribute`, two for `--cluster-categories`.
+        cluster_sums: u32,
+        /// Probed hard cgroup limit.
+        limit_bytes: u64,
+        /// This run's line-coalescing ceiling, when enabled.
+        coalesce_max_level_rows: Option<usize>,
     },
     /// A phase's required resident state exceeds the available memory.
-    /// Only the pass-1 scan's is the preflight that
-    /// `TYLERTOO_SKIP_MEMORY_PREFLIGHT` downgrades, so only it names that.
+    /// Scan failures name the same escape hatch as the footer preflight.
     #[error("{phase} needs {needed} bytes but only {available} bytes are available; use a bigger machine or reduce the input with --bbox/--filter.{}", skip_preflight_hint(phase))]
     #[non_exhaustive]
     BudgetExceeded {
@@ -2487,7 +2591,7 @@ pub enum InvalidOption {
         value: f64,
     },
     /// `read_batch_size` is outside `1..=1048576`.
-    #[error("read-batch-size must be in 1..=1048576 (a batch is fully resident)")]
+    #[error("read-batch-size must be in {READ_BATCH_SIZE_MIN}..={READ_BATCH_SIZE_MAX} (a batch is fully resident)")]
     ReadBatchSize,
     /// `read_workers` is past twice this machine's cores.
     #[error("read-workers must be auto or 1..={ceiling} (2× this machine's cores)")]
@@ -2513,13 +2617,6 @@ pub enum InvalidOption {
          those coarser than it"
     )]
     CeilingWithShardRange,
-    /// A zoom ceiling in partitioning mode.
-    #[error(
-        "a convert-side zoom ceiling requires duplicating mode: in partitioning \
-         mode each feature lives only at its coarsest level, so capping the levels \
-         would drop features rather than levels"
-    )]
-    CeilingNeedsDuplicating,
     /// A zoom ceiling with an explicit GSD ladder.
     #[error(
         "a convert-side zoom ceiling needs a zoom-range level plan: an \
@@ -2572,13 +2669,6 @@ pub enum InvalidOption {
     /// `--max-zoom auto` with an explicit GSD ladder.
     #[error("--max-zoom auto needs a zoom-range level plan, not an explicit GSD list")]
     AutoMaxZoomNeedsZoomRange,
-    /// Representation bands in partitioning mode.
-    #[error(
-        "representation bands require duplicating mode: partitioning places \
-         each feature exactly once with geometry verbatim (spec §2.3), which \
-         a point or square representation cannot satisfy"
-    )]
-    BandsNeedDuplicating,
     /// Representation bands with an explicit GSD ladder.
     #[error(
         "representation bands require a zoom-range level plan \
@@ -2611,8 +2701,8 @@ pub enum InvalidOption {
     /// A non-geometry representation band reaching the canonical level.
     #[error(
         "representation band {} must end before the plan's \
-         max zoom ({plan_max}): the canonical (finest) level reproduces \
-         source geometry verbatim (spec §2.4)",
+         max zoom ({plan_max}): the finest level draws the source \
+         geometry without simplification or collapse (spec §2.3)",
         band_spec(band)
     )]
     #[non_exhaustive]
@@ -2636,6 +2726,18 @@ pub enum InvalidOption {
          level would still receive the cascaded point"
     )]
     PointBandsNotPrefix,
+    /// An option's column is none of the input's by its exact name, and more
+    /// than one of them by a name that differs only in case.
+    #[error("{option} {column:?} matches the columns {columns:?}; name one in its exact case")]
+    #[non_exhaustive]
+    AmbiguousColumn {
+        /// The option.
+        option: String,
+        /// The column it names.
+        column: String,
+        /// The columns that differ from it only in case.
+        columns: Vec<String>,
+    },
     /// The entry-zoom column is not in the input.
     #[error("entry-zoom column {column:?} not found in the input schema")]
     #[non_exhaustive]
@@ -2712,6 +2814,16 @@ impl From<tylertoo_io::ParquetError> for ConvertError {
     }
 }
 
+impl ConvertError {
+    pub(super) fn cell_table_column(option: &'static str, name: &str, problem: String) -> Self {
+        Self::CellTableColumn {
+            option,
+            name: name.to_string(),
+            problem,
+        }
+    }
+}
+
 impl crate::error::Classify for ConvertError {
     /// [`ErrorKind::Usage`](crate::error::ErrorKind::Usage) is an option
     /// refused before any input was read ([`ConvertOptions::validate`]'s
@@ -2726,22 +2838,24 @@ impl crate::error::Classify for ConvertError {
             | ConvertError::InvalidLevels(_)
             | ConvertError::ZoomAboveCeiling { .. }
             | ConvertError::RankingConflict
-            | ConvertError::ClusterPartitioningUnsupported
-            | ConvertError::VerbatimPartitioningUnsupported
             | ConvertError::AccumulateWithoutCluster
             | ConvertError::ClusterCategoriesWithoutCluster
             | ConvertError::AutoZoomMinAboveCeiling { .. }
             | ConvertError::Filter(super::filter::FilterError::Parse(_)) => ErrorKind::Usage,
             // The box is too small for this input (#543).
-            ConvertError::BudgetExceeded { .. } => ErrorKind::Resource,
+            ConvertError::BudgetExceeded { .. } | ConvertError::Pass1MemoryExceeded { .. } => {
+                ErrorKind::Resource
+            }
             // The input itself is the problem, not the run (#429).
             ConvertError::AllFeaturesOutOfRange { .. }
             | ConvertError::UnsupportedCrs { .. }
             | ConvertError::SortKeyColumnMissing { .. }
             | ConvertError::ClassRankColumnMissing { .. }
             | ConvertError::ClassRankColumnNotString { .. }
+            | ConvertError::CellTableColumn { .. }
             | ConvertError::AccumulateColumnMissing { .. }
             | ConvertError::AccumulateColumnNotNumeric { .. }
+            | ConvertError::AccumulateSumOverflow { .. }
             | ConvertError::ClusterCategoriesColumn { .. }
             | ConvertError::AutoZoomNoSignal { .. }
             | ConvertError::Properties(_) => ErrorKind::Input,
@@ -2765,13 +2879,6 @@ fn validate_zoom_ceiling(options: &ConvertOptions) -> Result<(), ConvertError> {
     // shard range keeps nothing either half would write.
     if options.shard.is_some() {
         return Err(InvalidOption::CeilingWithShardRange.into());
-    }
-    // Partitioning writes each feature once, at its coarsest level, so
-    // truncating the ladder would silently drop every feature whose
-    // coarsest level is finer than the ceiling — not a partial pyramid
-    // but a lossy one. The CLI never pairs the two.
-    if matches!(options.mode, Mode::Partitioning) {
-        return Err(InvalidOption::CeilingNeedsDuplicating.into());
     }
     let LevelPlan::ZoomRange { min_zoom, .. } = options.levels else {
         return Err(InvalidOption::CeilingNeedsZoomRange.into());
@@ -2812,7 +2919,7 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
         }
         Ok(())
     };
-    if !(1..=1_048_576).contains(&options.read_batch_size) {
+    if !(READ_BATCH_SIZE_MIN..=READ_BATCH_SIZE_MAX).contains(&options.read_batch_size) {
         return Err(InvalidOption::ReadBatchSize.into());
     }
     let ceiling = read_workers_ceiling();
@@ -2820,21 +2927,20 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
         return Err(InvalidOption::ReadWorkers { ceiling }.into());
     }
     // #371: the zoom ceiling is checked FIRST, before the input is opened or
-    // any pass runs — `--max-zoom 33` used to be accepted and spin forever.
+    // any pass runs.
     options.levels.check_zoom_ceiling()?;
     // Q1: a numeric sort key and a categorical class ranking would both drive
-    // `AssignFeature::sort_key`. Formerly also checked by the CLI and the
-    // Python bindings (#779); this is the one copy.
+    // `AssignFeature::sort_key`.
     if options.sort_key.is_some() && options.class_ranking.is_some() {
         return Err(ConvertError::RankingConflict);
     }
-    // #428 (b8fa58a): `ClassRanking::new` refuses a NaN rank, but the fields
+    // #428: `ClassRanking::new` refuses a NaN rank, but the fields
     // are public, so a struct literal could still carry one.
     if let Some(ranking) = &options.class_ranking {
         super::config::check_class_ranking(ranking)?;
     }
-    // Option combinations no pipeline can honour (cluster or verbatim in
-    // partitioning mode, accumulation without clustering): checked here, with
+    // Option combinations no pipeline can honour (such as accumulation without
+    // clustering): checked here, with
     // the other option rules, so every entry point refuses them before any
     // input is read (#779).
     check_mode_combinations(options)?;
@@ -2847,8 +2953,11 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
     non_negative("polygon-thinning", options.assign.polygon_thinning)?;
     non_negative("line-visibility", options.assign.line_visibility)?;
     non_negative("polygon-visibility", options.assign.polygon_visibility)?;
-    non_negative("simplify-factor", options.simplify.factor)?;
-    // Below 1 the budget used to clamp silently to 1; refuse it instead.
+    non_negative(
+        "simplify-factor",
+        options.simplify.factor.unwrap_or_default(),
+    )?;
+    // Refuse a gamma below 1 rather than clamp it silently.
     if options.density.enabled && options.density.gamma < 1.0 {
         return Err(InvalidOption::DropGamma {
             gamma: options.density.gamma,
@@ -2879,9 +2988,9 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
     validate_zoom_ceiling(options)?;
     // #513, in the spirit of the #272 spill-dir block below: both plan paths
     // are touched LONG after the expensive work. `--save-plan` is written
-    // only once pass 1 and the assignment are complete, so an unwritable
-    // target used to cost the whole scan and then leave no overview either;
-    // `--plan` is opened after the preflight, which for remote inputs
+    // only once pass 1 and the assignment are complete, so an unwritable target
+    // would cost the whole scan and leave no overview either; `--plan` is
+    // opened after the preflight, which for remote inputs
     // includes pass-0 staging.
     if let Some(path) = &options.plan {
         preflight_plan_readable(path)?;
@@ -2909,14 +3018,6 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
     // Non-fatal by design: a diagnostics-only knob never gates output.
     // Zoom-band representation selector (#317 / #279).
     if !options.representation.is_empty() {
-        if matches!(options.mode, Mode::Partitioning)
-            && options
-                .representation
-                .iter()
-                .any(|b| b.repr != Representation::Geometry)
-        {
-            return Err(InvalidOption::BandsNeedDuplicating.into());
-        }
         let (plan_min, plan_max) = match &options.levels {
             LevelPlan::ZoomRange { min_zoom, max_zoom } => (*min_zoom, *max_zoom),
             LevelPlan::Gsds(_) => {
@@ -3025,10 +3126,8 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
     Ok(())
 }
 
-/// #513: `--save-plan PATH` is written only once pass 1 AND the assignment
-/// are complete — `--save-plan /mnt/scratch/x.plan` onto an unmounted
-/// `/mnt/scratch` used to scan for hours and then die with a bare, pathless
-/// `No such file or directory`, with no overview written either. Probe the
+/// #513: `--save-plan PATH` is written only once pass 1 AND the assignment are
+/// complete, so an unwritable target would cost the whole scan. Probe the
 /// parent directory for real (a `create` + `remove` of a uniquely named
 /// sibling), because "the directory exists" is not "I may write in it".
 ///
@@ -3064,12 +3163,10 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
         ));
     }
     if path.exists() {
-        // #513 follow-up: a writable parent says nothing about an existing
-        // file inside it — `--save-plan` onto a mode-444 (or root-owned)
-        // plan passed this preflight and then died after the whole scan,
-        // which is the exact failure #513 exists to prevent. Probe the file
-        // the way `write_plan_file` will open it, minus `truncate`, so a
-        // preflight that merely observes cannot destroy the old plan.
+        // A writable parent says nothing about an existing file inside it, such as
+        // a mode-444 (or root-owned) plan. Probe the file the way `write_plan_file`
+        // will open it, minus `truncate`, so a preflight that merely observes
+        // cannot destroy the old plan.
         if let Err(e) = std::fs::OpenOptions::new().write(true).open(path) {
             return bad(format!(
                 "--save-plan {} exists and is not writable: {e}",
@@ -3294,7 +3391,7 @@ pub fn parse_class_rank(spec: &str) -> Result<ClassRanking, String> {
 }
 
 /// Parse an `--accumulate-attribute` spec: `COL:OP` with OP one of
-/// `sum`, `max`, `min`, `mean` (case-insensitive).
+/// `sum`, `max`, `min`, `mean`, `pct_cell` (case-insensitive).
 ///
 /// # Errors
 ///
@@ -3315,7 +3412,7 @@ pub fn parse_accumulate(spec: &str) -> Result<crate::overview::cluster::Accumula
     let op = AccumulateOp::parse(op.trim()).ok_or_else(|| {
         format!(
             "invalid --accumulate-attribute '{spec}': unknown op {:?} \
-             (expected sum, max, min, or mean)",
+             (expected sum, max, min, mean, or, for a pyramid's cell tables, pct_cell)",
             op.trim()
         )
     })?;
@@ -3411,8 +3508,16 @@ pub fn write_convert_plan_sources(
     source: &ConvertSource,
     options: &ConvertOptions,
 ) -> Result<PlanReport, ConvertError> {
+    write_convert_plan_recorded(source, options, &crate::diagnostics::Diagnostics::default())
+}
+
+/// [`write_convert_plan_sources`], which reports to `diagnostics`.
+pub(super) fn write_convert_plan_recorded(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<PlanReport, ConvertError> {
     options.validate()?;
-    let diagnostics = &crate::diagnostics::Diagnostics::default();
     source.record_diagnostics(diagnostics);
 
     // The plan IS the output: without a target there is nothing for this run
@@ -3427,15 +3532,7 @@ pub fn write_convert_plan_sources(
     if options.zoom_ceiling.is_some() {
         return Err(InvalidOption::CeilingInPlanOnly.into());
     }
-    let inert_options: ConvertOptions;
-    let options: &ConvertOptions =
-        match normalize_convert_options(source, options, None, diagnostics)? {
-            Some(adjusted) => {
-                inert_options = adjusted;
-                &inert_options
-            }
-            None => options,
-        };
+    let options = &normalize_convert_options(source, options, diagnostics)?;
     // #517's rule, applied to the other run that writes no dump: the profile
     // covers pass 2 and the export, neither of which a plan-only run reaches.
     // Said up front rather than exiting 0 with an empty (or untouched) file.
@@ -3477,11 +3574,11 @@ pub fn convert_to_overviews(
     // downloaded at all.
     options.validate()?;
     let source = ConvertSource::resolve_path(input_path.as_ref())?;
-    convert_to_overviews_source_strategy(
+    convert_to_overviews_source_shape(
         &source,
         output_path.as_ref(),
         options,
-        super::stream::Pass2Strategy::Pipelined,
+        super::stream::FileShape::product(),
     )
 }
 
@@ -3507,11 +3604,11 @@ pub fn convert_to_overviews_sources(
     output_path: &Path,
     options: &ConvertOptions,
 ) -> Result<ConvertReport, ConvertError> {
-    convert_to_overviews_source_strategy(
+    convert_to_overviews_source_shape(
         source,
         output_path,
         options,
-        super::stream::Pass2Strategy::Pipelined,
+        super::stream::FileShape::product(),
     )
 }
 
@@ -3532,21 +3629,32 @@ pub fn convert_to_overviews_source(
     convert_to_overviews_sources(&ConvertSource::single(source.clone()), output_path, options)
 }
 
-/// [`convert_to_overviews`] over a path with an explicit pass-2
-/// [`Pass2Strategy`] — tests pin the serial reference strategy through the
-/// exact production setup.
+/// [`convert_to_overviews`] over a path to a file of any [`FileShape`].
 ///
-/// [`Pass2Strategy`]: super::stream::Pass2Strategy
+/// [`FileShape`]: super::stream::FileShape
 #[cfg(test)]
-pub(crate) fn convert_to_overviews_strategy(
+pub(crate) fn convert_to_overviews_shape(
     input_path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
     options: &ConvertOptions,
-    strategy: super::stream::Pass2Strategy,
+    shape: super::stream::FileShape,
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
     let source = ConvertSource::resolve_path(input_path.as_ref())?;
-    convert_to_overviews_source_strategy(&source, output_path.as_ref(), options, strategy)
+    convert_to_overviews_source_shape(&source, output_path.as_ref(), options, shape)
+}
+
+/// Why the requested line coalescing will not run, or `None` when it will or
+/// was not asked for.
+fn coalescing_inert(options: &ConvertOptions) -> Option<&'static str> {
+    // Q3 / #364: coalescing replaces source lines with merged chains and
+    // re-derives their features, so a chain has no entry zoom to inherit and
+    // the coalescer's own gate would re-drop the lines a ladder promoted.
+    (options.coalesce_lines && options.entry_zoom.is_some()).then_some(
+        "line coalescing is inert with an entry-zoom ladder (a merged chain \
+         has no entry zoom to inherit, and coalescing would re-gate the \
+         lines the ladder promoted); converting without it",
+    )
 }
 
 /// Adjustments both pipelines make before converting, or `None` to use the
@@ -3557,23 +3665,7 @@ pub(crate) fn convert_to_overviews_strategy(
 /// and direct library users included, where the untouched defaults delete the
 /// features a ladder has just promoted.
 pub(crate) fn adjusted_for_ladder_and_mode(options: &ConvertOptions) -> Option<ConvertOptions> {
-    // Q3 / #364: coalescing replaces source lines with merged chains and
-    // re-derives their features, so a chain has no entry zoom to inherit and
-    // the coalescer's own gate would re-drop the lines a ladder promoted.
-    // Partitioning cannot represent a merged chain at all (§2.3).
-    let coalescing_off = options.coalesce_lines
-        && match options.mode {
-            Mode::Partitioning => Some(
-                "line coalescing is inert in partitioning mode (feature-once / \
-                 geometry-verbatim contract); converting without it",
-            ),
-            _ if options.entry_zoom.is_some() => Some(
-                "line coalescing is inert with an entry-zoom ladder (a merged chain \
-                 has no entry zoom to inherit, and coalescing would re-gate the \
-                 lines the ladder promoted); converting without it",
-            ),
-            _ => None,
-        }
+    let coalescing_off = coalescing_inert(options)
         .inspect(|why| log::info!("{why}"))
         .is_some();
 
@@ -3593,19 +3685,6 @@ pub(crate) fn adjusted_for_ladder_and_mode(options: &ConvertOptions) -> Option<C
              there instead of drawn. Coarse levels therefore carry representative \
              POINTS for those features — style them with a circle layer, or ask for \
              --collapse-square to keep polygons."
-        );
-    }
-
-    // #384: partitioning levels are verbatim, so neither the tiny-polygon
-    // accumulator (a carrier is a second appearance of a feature) nor the
-    // write-time dither ever runs there. Say so rather than silently
-    // producing the same file the flag was meant to change.
-    if matches!(options.mode, Mode::Partitioning)
-        && matches!(options.simplify.collapse, CollapseMode::Square)
-    {
-        log::info!(
-            "collapse-square has no effect in partitioning mode (levels are verbatim: \
-             no polygon is dropped or collapsed, so there is nothing to stand in for)"
         );
     }
 
@@ -3659,7 +3738,12 @@ mod sortedness_tests {
         let mut tally = BboxTally::default();
         for (i, &(x, y)) in cells.iter().enumerate() {
             let (x, y) = (x as f64, y as f64);
-            tally.observe(&[x, y, x + 1.0, y + 1.0], Crs::Epsg4326, i);
+            tally.observe(
+                &[x, y, x + 1.0, y + 1.0],
+                &[x, y, x + 1.0, y + 1.0],
+                Crs::Epsg4326,
+                i,
+            );
         }
         tally
             .finish(cells.len(), Crs::Epsg4326, &|i| (None, i))
@@ -3697,7 +3781,7 @@ mod sortedness_tests {
         let mut tally = BboxTally::default();
         for (i, &(x, _)) in line.iter().enumerate() {
             let x = x as f64;
-            tally.observe(&[x, 0.0, x, 0.0], Crs::Epsg4326, i);
+            tally.observe(&[x, 0.0, x, 0.0], &[x, 0.0, x, 0.0], Crs::Epsg4326, i);
         }
         let t = tally
             .finish(line.len(), Crs::Epsg4326, &|i| (None, i))
@@ -3713,8 +3797,18 @@ mod sortedness_tests {
         for i in 0..2000 {
             let x = (i % 40) as f64;
             let y = (i / 40) as f64;
-            a.observe(&[x, y, x + 1.0, y + 1.0], Crs::Epsg4326, i);
-            b.observe(&[x + 100.0, y, x + 101.0, y + 1.0], Crs::Epsg4326, i);
+            a.observe(
+                &[x, y, x + 1.0, y + 1.0],
+                &[x, y, x + 1.0, y + 1.0],
+                Crs::Epsg4326,
+                i,
+            );
+            b.observe(
+                &[x + 100.0, y, x + 101.0, y + 1.0],
+                &[x + 100.0, y, x + 101.0, y + 1.0],
+                Crs::Epsg4326,
+                i,
+            );
         }
         let mut merged = BboxTally::default();
         merged.merge(&a, 0);
@@ -3739,9 +3833,7 @@ mod ladder_adjustment_tests {
     }
 
     /// #364: the implication lives in core, so the CLI is not the only caller
-    /// that gets it. The Python bindings previously lost the whole coarsest
-    /// level to the drop default, taking the features the ladder had just
-    /// promoted with it.
+    /// that gets it.
     #[test]
     fn ladder_implies_collapse_to_point() {
         let adjusted = adjusted_for_ladder_and_mode(&with_ladder())
@@ -3781,18 +3873,8 @@ mod ladder_adjustment_tests {
 /// otherwise produce a structurally valid file that is not what was asked for,
 /// which is harder to notice than an error.
 fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError> {
-    // Q4: a partitioning-mode feature has one row read across many zoom
-    // prefixes, so a per-level point_count cannot be represented.
-    if options.cluster && matches!(options.mode, Mode::Partitioning) {
-        return Err(ConvertError::ClusterPartitioningUnsupported);
-    }
-    // Verbatim degenerates in partitioning mode rather than doing nothing:
-    // every feature wins level 0, and partitioning writes it there and nowhere
-    // else. Rejecting beats emitting a pyramid whose finer levels are all
-    // empty and whose warning blames the visibility gates.
-    if options.generalization_is_off() && matches!(options.mode, Mode::Partitioning) {
-        return Err(ConvertError::VerbatimPartitioningUnsupported);
-    }
+    // A cluster has no area to be a percentage of.
+    super::cells::check_pct_cell(&options.accumulate, None)?;
     // Aggregation is meaningless without clustering.
     if !options.accumulate.is_empty() && !options.cluster {
         return Err(ConvertError::AccumulateWithoutCluster);
@@ -3837,6 +3919,7 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
         // contributes no required columns.
         if let Ok(expr) = super::filter::parse_filter(f) {
             for c in expr.column_names() {
+                let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
                 let c = super::filter::resolve_column(schema, &c)
                     .map_or(c, |i| schema.field(i).name().clone());
                 out.push((c, "--filter".to_string()));
@@ -3844,6 +3927,68 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
         }
     }
     out
+}
+
+/// `options` with the columns of `source`, an overview read as ordinary data,
+/// under the names its file has for them (#840): an earlier convert moved the
+/// data's `level` to `level_`, and an option may name either.
+pub(super) fn with_file_names(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+) -> Result<ConvertOptions, ConvertError> {
+    let schema = source.file_schema()?;
+    // Before the property selection, which may leave only one of them.
+    for (column, option) in knob_columns(options, &schema) {
+        if let Some(columns) = crate::resolved_schema::ambiguous_columns(&schema, &column) {
+            return Err(InvalidOption::AmbiguousColumn {
+                option,
+                column,
+                columns,
+            }
+            .into());
+        }
+    }
+    let mut options = options.clone();
+    rename_columns(
+        &mut options,
+        &|name| crate::resolved_schema::file_name(&schema, name),
+        &|name| crate::resolved_schema::exact_file_name(&schema, name),
+    );
+    Ok(options)
+}
+
+/// [`rename_option_columns`], and the property selection's, which on a source
+/// have to be exact.
+pub(super) fn rename_columns(
+    options: &mut ConvertOptions,
+    new: &dyn Fn(&str) -> Option<String>,
+    new_property: &dyn Fn(&str) -> Option<String>,
+) {
+    rename_option_columns(options, new);
+    let selection = &mut options.properties;
+    for name in (selection.include.iter_mut().flatten()).chain(&mut selection.exclude) {
+        if let Some(new) = new_property(name) {
+            *name = new;
+        }
+    }
+}
+
+/// Rename each column an option of `options` names, where `new` has a name for
+/// it, but for the `--filter` ([`super::filter::BoundFilter::bind`]) and the
+/// property selection.
+fn rename_option_columns(options: &mut ConvertOptions, new: &dyn Fn(&str) -> Option<String>) {
+    let ranking = options.class_ranking.as_mut().map(|r| &mut r.column);
+    let entry = options.entry_zoom.as_mut().map(|e| &mut e.column);
+    for column in (options.sort_key.iter_mut())
+        .chain(ranking)
+        .chain(entry)
+        .chain(options.accumulate.iter_mut().map(|a| &mut a.column))
+        .chain(&mut options.cluster_categories)
+    {
+        if let Some(new) = new(column) {
+            *column = new;
+        }
+    }
 }
 
 /// Every column auto-rank probes (Q1 tier 3, as [`super::stream`]'s rank
@@ -3954,10 +4099,13 @@ pub(super) fn apply_property_selection(
             .into(),
         );
     }
-    if options.properties.is_identity() {
+    let schema = source.file_schema()?;
+    // A feature-once overview read as ordinary data: the columns its format
+    // added are no part of that data (#840).
+    let any_own = (schema.fields().iter()).any(|f| super::levels::is_own_column(f));
+    if options.properties.is_identity() && !any_own {
         return Ok(());
     }
-    let schema = source.file_schema()?;
     let geom_idx = source.resolved_schema()?.geometry_index().ok_or_else(|| {
         ConvertError::NoGeometryColumn {
             input: source.display_name(),
@@ -4301,8 +4449,7 @@ pub(super) fn build_verified_cluster_tables(
     level_gsds: &[f64],
     acc_values: &[Vec<Option<f64>>],
     categories: Option<&[u32]>,
-    crs: Crs,
-    options: &ConvertOptions,
+    (descriptor, options): (&crate::resolved_schema::ResolvedSchema, &ConvertOptions),
 ) -> Result<ClusterTables, ConvertError> {
     let ops: Vec<_> = options.accumulate.iter().map(|s| s.op).collect();
     let tables = build_cluster_tables_summing(
@@ -4310,7 +4457,6 @@ pub(super) fn build_verified_cluster_tables(
         min_levels,
         level_gsds,
         &options.assign,
-        crs,
         ClusterSums {
             values: acc_values,
             ops: &ops,
@@ -4320,81 +4466,202 @@ pub(super) fn build_verified_cluster_tables(
     // Strict §12.1 accounting: Σ point_count per level == source point count,
     // and no clustered level thins its points to zero.
     verify_sum_invariant(features, min_levels, &tables).map_err(ConvertError::ClusterInvariant)?;
+    refuse_sum_overflow(&tables, descriptor, options)?;
     Ok(tables)
+}
+
+/// Refuse a sum that its 64-bit column cannot hold (#974).
+pub(super) fn refuse_sum_overflow(
+    tables: &ClusterTables,
+    descriptor: &crate::resolved_schema::ResolvedSchema,
+    options: &ConvertOptions,
+) -> Result<(), ConvertError> {
+    let specs = &options.accumulate;
+    for (s, spec) in specs.iter().enumerate() {
+        // Of several specs on a column, the last is written.
+        let replaced = specs[s + 1..]
+            .iter()
+            .any(|later| later.column == spec.column);
+        if replaced || spec.op != super::cluster::AccumulateOp::Sum {
+            continue;
+        }
+        let field = descriptor.schema().field_with_name(&spec.column)?;
+        let data_type = spec.op.output_type(field.data_type());
+        // 2^63 or 2^64, as `f64`. A sum that rounds to it may be past the type.
+        let limit = match data_type {
+            DataType::Int64 => i64::MAX as f64,
+            DataType::UInt64 => u64::MAX as f64,
+            _ => continue,
+        };
+        let mut entries = tables.iter().flat_map(ClusterTable::iter);
+        if entries.any(|(_, e)| e.aggregates[s].is_some_and(|v| v.abs() >= limit)) {
+            return Err(ConvertError::AccumulateSumOverflow {
+                name: descriptor.data_name(&spec.column),
+                data_type: data_type.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Set where `source` spills what it stages (#219, #272; no-op for local
+/// inputs, which never spill), before its first read, and an explicit choice
+/// of rolling staging or not. `auto` waits for [`prepare_staging`]: weighing
+/// it reads the footer of every part it covers (#815), so it needs the row
+/// groups first.
+pub(super) fn place_staging(source: &ConvertSource, options: &ConvertOptions) {
+    source.set_spill_dir(options.spill_dir.as_deref());
+    if options.remote_staging != RemoteStaging::Auto {
+        set_staging(source, rolling_stage_window(source, None, options));
+    }
+}
+
+/// [`place_staging`], and `auto` resolved for a read of `row_groups` (`None`
+/// = all). Each read that stages calls it once its row groups, and for the
+/// passes the property projection, are known.
+pub(super) fn prepare_staging(
+    source: &ConvertSource,
+    row_groups: Option<&crate::input_set::RowGroupSelection>,
+    options: &ConvertOptions,
+) {
+    source.set_spill_dir(options.spill_dir.as_deref());
+    set_staging(source, rolling_stage_window(source, row_groups, options));
+}
+
+fn set_staging(source: &ConvertSource, window: Option<u64>) {
+    if window.is_some() && source.rolling_stage_window().is_none() {
+        // Rolling reads free only their own windows, so what an earlier read
+        // staged in full (the auto-zoom sample) goes first.
+        source.release_spills(0..source.parts().len());
+    }
+    source.set_rolling_stage_window(window);
+}
+
+/// The rolling-staging window [`ConvertOptions::remote_staging`] resolves
+/// to for `row_groups` of `source`: `None` for local input or full staging. `auto` stages in
+/// full only when the projected footprint fits the spill volume's free
+/// space (with a 5% margin); an unknown footprint or free space keeps full
+/// staging, the established behaviour. (A sharded coarse job's `auto` was
+/// already made `rolling` by the `tiles` facade.)
+pub(super) fn rolling_stage_window(
+    source: &ConvertSource,
+    row_groups: Option<&crate::input_set::RowGroupSelection>,
+    options: &ConvertOptions,
+) -> Option<u64> {
+    if !source.is_remote() {
+        return None;
+    }
+    match options.remote_staging {
+        RemoteStaging::Full => None,
+        RemoteStaging::Rolling => Some(rolling_window_bytes()),
+        RemoteStaging::Auto => {
+            // What an earlier read staged no longer needs free space.
+            let staged = source.staging_plan(row_groups).ok()?.bytes_to_fetch();
+            let dir = options.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
+            let free = fs4::available_space(&dir).ok()?;
+            #[cfg(test)]
+            let free = TEST_FREE_SPACE.get().unwrap_or(free);
+            (staged.saturating_add(staged / 20) > free).then(|| {
+                log::info!(
+                    "[convert] staging remote input in rolling windows: the full staging \
+                     ({staged} B) would not fit the {free} B free in {}",
+                    dir.display()
+                );
+                rolling_window_bytes()
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a rolling window small enough that a tiny input spans
+    /// several windows.
+    pub(super) static TEST_ROLLING_WINDOW: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+    /// Test seam: the spill volume's free bytes, as `auto` staging sees them.
+    pub(super) static TEST_FREE_SPACE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`ROLLING_STAGE_WINDOW`], or [`ROLLING_WINDOW_ENV`] (bytes) when
+/// set to a positive integer, or the test override.
+pub(super) fn rolling_window_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(w) = TEST_ROLLING_WINDOW.get() {
+        return w;
+    }
+    std::env::var(ROLLING_WINDOW_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&w| w > 0)
+        .unwrap_or(ROLLING_STAGE_WINDOW)
 }
 
 /// The option normalization every conversion entry point runs before any
 /// input is read: knob sanity, the property projection, the spill directory,
 /// the mode-combination checks, and the ladder/mode rewrites.
 ///
-/// Returns `Some(adjusted)` when a rewrite applied, `None` to use the options
-/// as given. Shared by [`convert_to_overviews_source_strategy`] and
+/// Returns the options to convert with. Shared by [`convert_to_overviews_source_shape`] and
 /// [`write_convert_plan_sources`] (#560) so a plan-only run reaches pass 1
 /// through exactly the options a full run would — which is what makes the
 /// plan artifact byte-identical.
-fn normalize_convert_options(
+pub(super) fn normalize_convert_options(
     source: &ConvertSource,
     options: &ConvertOptions,
-    output: Option<&Path>,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Option<ConvertOptions>, ConvertError> {
+) -> Result<ConvertOptions, ConvertError> {
     // Knob sanity (H4), shared by both pipelines.
     validate_options(options)?;
-    // #272: place the remote-input disk spill (#219) where the caller asked
-    // (no-op for local inputs, which never spill). Before the `auto`
-    // estimate, whose staged sample lands in the same spill.
-    source.set_spill_dir(options.spill_dir.as_deref());
+    // Before the `auto` estimate, whose staged sample lands in the same spill.
+    place_staging(source, options);
     // #444: `--max-zoom auto` estimates over this same source, before the
     // property selection narrows it (the estimate reads the covering or the
     // geometry, which the selection may drop).
-    let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options, output)?;
-    let options = resolved.as_ref().unwrap_or(options);
+    let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options)?;
+    let named = with_file_names(source, resolved.as_ref().unwrap_or(options))?;
+    let options = &named;
     // #386: narrow the source to the requested property columns before any
     // schema index is derived, so both pipelines see the projected layout.
     apply_property_selection(source, options, diagnostics)?;
-    // Coalescing is INERT in partitioning mode (Q3, spec §13.5): a merged
-    // chain is a new geometry replacing several source rows, which the
-    // feature-once/verbatim contract of §2.3 cannot represent, and removing
-    // merged members from finer bands would break prefix reads. Coalescing
-    // is on by default, so partitioning conversions silently proceed
-    // without it (no column, no provenance); the CLI rejects an EXPLICIT
-    // request instead.
-    Ok(adjusted_for_ladder_and_mode(options).or(resolved))
+    Ok(adjusted_for_ladder_and_mode(options).unwrap_or(named))
 }
 
-pub(crate) fn convert_to_overviews_source_strategy(
+pub(crate) fn convert_to_overviews_source_shape(
     source: &ConvertSource,
     output_path: &Path,
     options: &ConvertOptions,
-    strategy: super::stream::Pass2Strategy,
+    shape: super::stream::FileShape,
 ) -> Result<ConvertReport, ConvertError> {
     convert_to_overviews_source_diagnostics(
         source,
         output_path,
         options,
-        strategy,
+        shape,
         &crate::diagnostics::Diagnostics::default(),
-        None,
+        (None, None),
     )
 }
 
 /// [`convert_to_overviews`] for a caller that exports the result to `archive`
 /// while the intermediate still exists (a pyramid band), so the disk preflight
-/// prices that archive.
+/// prices that archive, whose tiles have `extent` units. The user warnings
+/// `run` has logged are not repeated.
 pub(crate) fn convert_to_overviews_for_archive(
     input: &Path,
-    output_path: &Path,
+    (output_path, extent): (&Path, u32),
     options: &ConvertOptions,
     archive: &Path,
+    run: &crate::diagnostics::Diagnostics,
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
     convert_to_overviews_source_diagnostics(
         &ConvertSource::resolve_path(input)?,
         output_path,
         options,
-        super::stream::Pass2Strategy::Pipelined,
-        &crate::diagnostics::Diagnostics::default(),
-        Some(archive),
+        super::stream::FileShape::of(false, extent),
+        &crate::diagnostics::Diagnostics::default().logging_with(run),
+        (Some(archive), None),
     )
 }
 
@@ -4402,35 +4669,28 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     source: &ConvertSource,
     output_path: &Path,
     options: &ConvertOptions,
-    strategy: super::stream::Pass2Strategy,
+    shape: super::stream::FileShape,
     diagnostics: &crate::diagnostics::Diagnostics,
-    archive: Option<&Path>,
+    archive: (Option<&Path>, Option<&mut super::export::ScanTally>),
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
-    let adjusted = normalize_convert_options(source, options, Some(output_path), diagnostics)?;
-    let options = adjusted.as_ref().unwrap_or(options);
+    // Before the normalization, which may open the input.
+    crate::atomic_output::check_writable(output_path)?;
+    let options = &normalize_convert_options(source, options, diagnostics)?;
     let validated = options.validate()?;
-    convert_to_overviews_validated(
-        source,
-        output_path,
-        &validated,
-        strategy,
-        diagnostics,
-        archive,
-    )
+    convert_to_overviews_validated(source, output_path, &validated, shape, diagnostics, archive)
 }
 
 fn convert_to_overviews_validated(
     source: &ConvertSource,
     output_path: &Path,
     config: &super::config::ValidatedConfig<'_, ConvertOptions>,
-    strategy: super::stream::Pass2Strategy,
+    shape: super::stream::FileShape,
     diagnostics: &crate::diagnostics::Diagnostics,
-    archive: Option<&Path>,
+    archive: (Option<&Path>, Option<&mut super::export::ScanTally>),
 ) -> Result<ConvertReport, ConvertError> {
     source.record_diagnostics(diagnostics);
-    crate::atomic_output::check_writable(output_path)?;
-    super::stream::run_stages(source, output_path, config, strategy, diagnostics, archive)
+    super::stream::run_stages(source, (output_path, archive), config, shape, diagnostics)
 }
 
 /// Snapshot (and `log::info!`) the remote fetch counters at the end of a
@@ -4592,73 +4852,45 @@ pub fn fuzz_geo_metadata(geo_json: &str) -> Result<Crs, ConvertError> {
 
 use crate::tile::WEBMERC_HALF_M;
 
-/// Reproject one EPSG:4326 point (lon/lat degrees) to EPSG:3857 (meters) —
-/// the exact inverse of the export path's `webmerc_to_lnglat`. Latitude is
-/// clamped to [`crate::tile::MAX_LATITUDE`], the edge of the square
-/// world extent (the projection itself diverges at the poles).
-#[inline]
-pub(crate) fn lnglat_to_webmerc(lng: f64, lat: f64) -> (f64, f64) {
-    use crate::tile::MAX_LATITUDE;
-    use std::f64::consts::{FRAC_PI_4, PI};
-    let x = lng / 180.0 * WEBMERC_HALF_M;
-    let lat = lat.clamp(-MAX_LATITUDE, MAX_LATITUDE);
-    let y = (FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln() / PI * WEBMERC_HALF_M;
-    (x, y)
-}
+/// One world width in Web Mercator meters.
+pub(crate) const WORLD_WIDTH_M: f64 = 2.0 * WEBMERC_HALF_M;
 
-/// Express a `[xmin, ymin, xmax, ymax]` EPSG:4326 bbox in the input file's
-/// coordinate units ([`ConvertOptions::bbox`] is always lon/lat degrees; a
-/// 3857 input stores meters).
-pub(super) fn bbox_to_crs_units(bbox: &[f64; 4], crs: Crs) -> [f64; 4] {
-    match crs {
-        Crs::Epsg4326 => *bbox,
-        Crs::Epsg3857 => {
-            let (xmin, ymin) = lnglat_to_webmerc(bbox[0], bbox[1]);
-            let (xmax, ymax) = lnglat_to_webmerc(bbox[2], bbox[3]);
-            [xmin, ymin, xmax, ymax]
-        }
-    }
-}
+/// A shift by [`WORLD_WIDTH_M`] rounds by some 1e-8 m. A box shifted by it is
+/// wider by this on each side, so that what touches its edge still does.
+pub(crate) const WRAP_SLACK_M: f64 = 1e-6;
 
-/// One world width in `crs` units.
-pub(crate) fn world_width(crs: Crs) -> f64 {
-    match crs {
-        Crs::Epsg4326 => 360.0,
-        // `lnglat_to_webmerc` is linear in x, so one world is exact.
-        Crs::Epsg3857 => 2.0 * WEBMERC_HALF_M,
-    }
-}
-
-/// A [`ConvertOptions::bbox`] query in the input's CRS units, with its copies
+/// A [`ConvertOptions::bbox`] query in Web Mercator meters, with its copies
 /// shifted one world width west and east (#643).
 ///
 /// Export draws a feature within ±540° at its wrapped position (#342), so a
-/// feature matches when it, or its copy shifted ±360° (±2 × `WEBMERC_HALF_M`
-/// for EPSG:3857), intersects the bbox. Shifting the query box instead of
+/// feature matches when it, or its copy shifted ±360°, intersects the bbox. Shifting the query box instead of
 /// each feature is the same test. Export's wave read builds the same three
 /// boxes (`collect_wave`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BboxQuery {
-    /// The bbox as given, then shifted one world width west, then east.
+    /// The bbox as given, then shifted one world width west, then east, those
+    /// two wider by [`WRAP_SLACK_M`].
     boxes: [[f64; 4]; 3],
 }
 
 impl BboxQuery {
-    /// Build the query from a lon/lat-degree bbox for an input in `crs`.
-    pub(crate) fn new(bbox_deg: &[f64; 4], crs: Crs) -> Self {
-        Self::in_crs_units(bbox_to_crs_units(bbox_deg, crs), crs)
+    /// Build the query from a lon/lat-degree bbox.
+    pub(crate) fn new(bbox_deg: &[f64; 4]) -> Self {
+        Self::in_mercator(Crs::Epsg4326.bbox_to_mercator(*bbox_deg))
     }
 
-    /// Build the query from a bbox already in `crs` units (`--mask`, #826).
-    pub(crate) fn in_crs_units(base: [f64; 4], crs: Crs) -> Self {
-        let world = world_width(crs);
-        let shift = |dx: f64| [base[0] + dx, base[1], base[2] + dx, base[3]];
+    /// Build the query from a bbox already in meters (`--mask`, #826).
+    pub(crate) fn in_mercator(base: [f64; 4]) -> Self {
+        let shift = |dx: f64| {
+            let (x0, x1) = (base[0] + dx - WRAP_SLACK_M, base[2] + dx + WRAP_SLACK_M);
+            [x0, base[1], x1, base[3]]
+        };
         Self {
-            boxes: [base, shift(-world), shift(world)],
+            boxes: [base, shift(-WORLD_WIDTH_M), shift(WORLD_WIDTH_M)],
         }
     }
 
-    /// The three boxes to test, in CRS units.
+    /// The three boxes to test, in meters.
     pub(crate) fn boxes(&self) -> &[[f64; 4]; 3] {
         &self.boxes
     }
@@ -4678,7 +4910,7 @@ pub(super) fn bboxes_intersect(a: &[f64; 4], b: &[f64; 4]) -> bool {
 }
 
 /// Row groups of the input whose bbox statistics intersect any of `boxes`
-/// (`[xmin, ymin, xmax, ymax]` in the file's CRS units). A [`BboxQuery`]
+/// (`[xmin, ymin, xmax, ymax]` in Web Mercator meters). A [`BboxQuery`]
 /// passes its bbox and the bbox shifted one world width each way (#643).
 ///
 /// `boxes[0]` is the box as given; the rest are its wrapped copies. A row
@@ -4696,9 +4928,8 @@ pub(super) fn bboxes_intersect(a: &[f64; 4], b: &[f64; 4]) -> bool {
 /// conservatively KEPT (graceful degradation — the exact per-feature bbox
 /// filter downstream guarantees correctness either way).
 ///
-/// The session CRS is re-derived from `metadata` itself
-/// (footer-metadata-only, no I/O — the same detection that already
-/// produced `boxes` via [`bbox_to_crs_units`]) so tier 2 can refuse to
+/// The file's CRS is re-derived from `metadata` itself
+/// (footer-metadata-only, no I/O) so its statistics can be projected and tier 2 can refuse to
 /// prune when the geometry column's declared CRS doesn't agree with it
 /// (never guess). An undetectable CRS here (shouldn't happen — the pipeline
 /// already errored out earlier if so) just skips tier 2, same as any other
@@ -4719,19 +4950,22 @@ pub(crate) fn select_input_row_groups_any(
         .unwrap_or_else(|_| (0..metadata.num_row_groups()).collect())
 }
 
-/// [`select_input_row_groups_any`] for a single box.
+/// [`select_input_row_groups_any`] for a single box in the file's units.
 #[cfg(test)]
 pub(crate) fn select_input_row_groups(
     metadata: &tylertoo_io::ParquetMetaData,
     bbox_units: &[f64; 4],
 ) -> Vec<usize> {
-    select_input_row_groups_any(metadata, std::slice::from_ref(bbox_units))
+    let crs = crate::resolved_schema::ResolvedSchema::from_metadata(metadata)
+        .ok()
+        .and_then(|s| s.crs())
+        .unwrap_or(Crs::Epsg4326);
+    select_input_row_groups_any(metadata, &[crs.bbox_to_mercator(*bbox_units)])
 }
 
 /// A [`RowOrder::ratio`] above this reads as input in no spatial order
 /// (#768). Hilbert-sorted inputs score at most about 1.2 (1 for uniform
 /// points); the banded NZ parcels of #768 score 5.3, shuffled input hundreds.
-/// The calibration table is in `context/ARCHITECTURE.md`.
 pub(super) const UNSORTED_ROW_ORDER: f64 = 2.5;
 
 /// Gaps a [`RowOrder`] needs before it judges the input.
@@ -4797,10 +5031,10 @@ pub(super) fn geometry_bbox(g: &Geometry<f64>) -> [f64; 4] {
 /// Whether a feature bbox is antimeridian-suspect: wider than 180° of
 /// longitude. A real feature that wide is essentially impossible; the near
 /// certain cause is an antimeridian-crossing geometry stored verbatim, whose
-/// min/max bbox inflates to ~360° (see `context/ANTIMERIDIAN.md`, #188).
+/// min/max bbox inflates to ~360° (#188).
 /// Detection only — geometry is never mutated.
 pub(super) fn bbox_antimeridian_suspect(bbox: &[f64; 4], crs: Crs) -> bool {
-    bbox[2] - bbox[0] > crs.meters_to_units(180.0 * METERS_PER_DEGREE)
+    bbox[2] - bbox[0] > crs_coordinate_range(crs).max_x
 }
 
 /// The coordinate range a [`Crs`] admits, plus the words a message needs for
@@ -4809,13 +5043,18 @@ pub(super) fn bbox_antimeridian_suspect(bbox: &[f64; 4], crs: Crs) -> bool {
 pub(crate) struct CrsRange {
     /// Largest legal `|x|` (longitude degrees, or Web Mercator meters).
     pub max_x: f64,
-    /// Largest legal `|y|` (latitude degrees, or Web Mercator meters).
+    /// Largest legal `|y|` (latitude degrees, or Web Mercator meters: what
+    /// 89.9° latitude projects to, so polar data past the square world is
+    /// unprojectable, as in lon/lat, not out of range).
     pub max_y: f64,
     /// The CRS as the file's own metadata declares it.
     pub label: &'static str,
     /// The legal range, spelled out for a user-facing message.
     pub text: &'static str,
 }
+
+/// [`crate::world::lnglat_to_metres`] of 89.9° latitude, rounded up.
+pub(crate) const MERCATOR_MAX_Y_M: f64 = 44_927_335.43;
 
 /// The coordinate range `crs` admits (#429).
 pub(crate) fn crs_coordinate_range(crs: Crs) -> CrsRange {
@@ -4828,9 +5067,9 @@ pub(crate) fn crs_coordinate_range(crs: Crs) -> CrsRange {
         },
         Crs::Epsg3857 => CrsRange {
             max_x: WEBMERC_HALF_M,
-            max_y: WEBMERC_HALF_M,
+            max_y: MERCATOR_MAX_Y_M,
             label: "EPSG:3857",
-            text: "±20037508.34 m",
+            text: "±20037508.34 m in x, ±44927335.43 m (89.9° latitude) in y",
         },
     }
 }
@@ -4845,8 +5084,8 @@ fn wrapped_max_x(r: &CrsRange) -> f64 {
 
 /// Whether a feature bbox lies (even partly) outside the coordinate range the
 /// tiler can draw for its CRS (#429): beyond ±90° latitude or ±540° longitude
-/// for EPSG:4326, and the same multiples of the Web Mercator world extent for
-/// EPSG:3857.
+/// for EPSG:4326, and beyond 89.9° latitude or three times the world's half
+/// width for EPSG:3857 ([`crs_coordinate_range`]).
 ///
 /// Longitude gets one world width of slack on each side because the export
 /// wraps it (#342): an a5 dateline cell stored as `x: 178 … 181`, or a whole
@@ -4909,15 +5148,12 @@ fn wrapped_coordinate(bbox: &[f64; 4], crs: Crs) -> (&'static str, f64) {
 /// the count never overstates: a feature in that 0.001° sliver is clamped to
 /// the world's top edge, not counted as lost.
 ///
-/// A 3857 input is already expressed in the tiling domain's own units, so
-/// anything inside the world extent projects by construction and the range
-/// check above covers the rest.
 pub(super) fn bbox_unprojectable(bbox: &[f64; 4], crs: Crs) -> bool {
-    use crate::tile::MAX_LATITUDE;
-    match crs {
-        Crs::Epsg3857 => false,
-        Crs::Epsg4326 => bbox[1] > MAX_LATITUDE || bbox[3] < -MAX_LATITUDE,
-    }
+    let edge = match crs {
+        Crs::Epsg3857 => WEBMERC_HALF_M,
+        Crs::Epsg4326 => crate::tile::MAX_LATITUDE,
+    };
+    bbox[1] > edge || bbox[3] < -edge
 }
 
 /// Largest `|coordinate|` in a bbox. Distinguishes a stray 0–360°-convention
@@ -4969,11 +5205,8 @@ pub(crate) fn reprojection_advice(crs: Crs, max_abs: f64) -> String {
 
 /// One #429 out-of-range feature's row and offending coordinate (#553).
 ///
-/// This is the exemplar a summary points investigators at instead of a bare count.
-/// Root-causing a real out-of-range case used to require a separate DuckDB
-/// query against the input; this is what lets the message name the answer up
-/// front. (#553's own case, a5 grid cells 0.6° past ±180°, is no longer out
-/// of range: the export wraps it, #342.)
+/// This is the exemplar a summary points investigators at instead of a bare
+/// count.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct OutOfRangeExemplar {
@@ -5149,7 +5382,7 @@ fn all_lost_message(
     }
     if unprojectable > 0 {
         causes.push(format!(
-            "{unprojectable} have valid lon/lat but lie outside the Web Mercator tiling \
+            "{unprojectable} have valid coordinates but lie outside the Web Mercator tiling \
              domain (|lat| > 85.05°)"
         ));
     }
@@ -5180,12 +5413,8 @@ pub(super) fn all_lost_error(t: &BboxTallies, total: usize, crs: Crs) -> Option<
 /// suspects plus the #429 losses, folded one kept feature at a time as the
 /// scan produces it.
 ///
-/// Before #543 this was `tally_feature_bboxes`, one serial pass over the
-/// retained `Vec<AssignFeature>` after the scan. The pass-1 table is now
-/// column-major and keeps only what assignment needs
-/// ([`super::assign::FeatureTable`]) — the raw `[f64; 4]` bbox is gone by
-/// then, so the tally moved to where the bbox still exists. Same predicates,
-/// same warnings, same all-lost verdict; only the traversal changed.
+/// It runs in the scan because [`super::assign::FeatureTable`] does not keep
+/// the raw bbox.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct BboxTally {
     antimeridian_suspect: usize,
@@ -5229,7 +5458,7 @@ impl RowOrder {
     fn observe(&mut self, b: &[f64; 4]) {
         let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
         if let Some(p) = self.prev {
-            self.gap_sum += (c[0] - p[0]).hypot(c[1] - p[1]);
+            self.gap_sum += libm::hypot(c[0] - p[0], c[1] - p[1]);
             self.gaps += 1;
         }
         self.prev = Some(c);
@@ -5266,10 +5495,11 @@ impl RowOrder {
 
 impl BboxTally {
     /// Fold one kept feature's bbox in. Called **while the bbox is in hand**,
-    /// during the scan (#543): the pass-1 feature table no longer retains
-    /// bboxes, so there is nothing to make a second pass over afterwards.
-    pub(super) fn observe(&mut self, bbox: &[f64; 4], crs: Crs, index: usize) {
-        self.order.observe(bbox);
+    /// during the scan (#543): the pass-1 feature table does not retain bboxes.
+    /// `bbox` is in the input's own units, which the ranges and exemplars
+    /// speak; `mercator` is the same box as convert uses it.
+    pub(super) fn observe(&mut self, bbox: &[f64; 4], mercator: &[f64; 4], crs: Crs, index: usize) {
+        self.order.observe(mercator);
         if bbox_antimeridian_suspect(bbox, crs) {
             self.antimeridian_suspect += 1;
         }
@@ -5329,7 +5559,7 @@ impl BboxTally {
     /// DIVERGENCE FROM THE TICKET'S WORDING: the all-lost check fires at the
     /// end of pass 1 rather than "at the end of convert". Pass 1 already knows
     /// the answer, and failing here costs no second pass and leaves no
-    /// half-written overview behind (see `context/ARCHITECTURE.md`).
+    /// half-written overview behind.
     pub(super) fn finish(
         self,
         total: usize,
@@ -5441,25 +5671,13 @@ pub(super) fn warn_full_file_remote(
 /// Equal to [`FeatureTable::MAX_BYTES_PER_ROW`], pinned by the
 /// `pass1_bytes_per_row_matches_the_feature_table` test below (which reads it
 /// back off the allocated capacity of a table filled the way the streaming
-/// engine fills one): `index` (8 bytes) + `center_x` + `center_y` + `diag_sq`
-/// (8 each) + `kind` (1) + `sort_key` (8) + `entry_level` (1). It is the
-/// **worst case** on purpose: the last two columns are allocated only when the
-/// job actually has a sort key (`--sort-key`/`--class-rank`, or a ranking
-/// auto-detected from the schema) or an entry-zoom ladder (`--entry-zoom`), so
-/// a convert with neither carries 33 B/row and one with only a sort key 41 —
-/// but a preflight that under-estimates is worse than useless, so this warns
-/// against the figure a job *could* reach.
-///
-/// #543 item 2 cut this from 64. The array-of-`AssignFeature` table it
-/// replaced stored the raw `[f64; 4]` bbox (assignment wants only its center
-/// and squared diagonal), paid 16 bytes for an `Option<f64>` sort key (`f64`
-/// has no spare bit pattern to steal a niche from, so the discriminant cost a
-/// full 8-byte-aligned word) and 2 for an `Option<u8>`, and then rounded the
-/// whole struct up to a 64-byte, 8-byte-aligned record. Columns pay no
-/// per-row padding, sentinels replace both discriminants, and the two derived
-/// geometry values are computed once at scan time instead of on every level's
-/// pass. Every assignment is bit-identical; see [`FeatureTable`] for the
-/// precision argument and for what was deliberately left at `f64`.
+/// engine fills one): `center_x` + `center_y` + `diag_sq` (8 bytes each) +
+/// `kind` (1) + `index` (8) + `sort_key` (8) + `entry_level` (1). It is the
+/// **worst case** on purpose: the last three columns are allocated only when
+/// a row is skipped, when the job has a sort key (`--sort-key`/`--class-rank`,
+/// or a ranking auto-detected from the schema) or an entry-zoom ladder
+/// (`--entry-zoom`), none of which the footers tell. A convert with none
+/// carries 25 B/row, which is what may refuse a run ([`Pass1Price::TABLE`]).
 ///
 /// This is a **lower bound** on the scan-time peak, not the whole of it:
 /// other per-row vectors coexist with the table during the scan — the
@@ -5470,63 +5688,122 @@ pub(super) fn warn_full_file_remote(
 /// coarse job logged `[rss] pass1 scan: 96836 MiB` right after the pass-1
 /// scan (the OOM kill came later, during the winner-grid wave build):
 /// `96,836 MiB × 1,048,576 B/MiB ÷ 1,580,000,000 rows ≈ 64.3 B/row`, i.e.
-/// the table dominated there, but the whole job needed well over 2× that —
-/// see [`PASS1_RECOMMENDED_FACTOR`]. That same table is 61.8 GiB at today's
-/// 42 B/row (48.5 GiB carrying neither optional column): 32–46 GiB less.
+/// the table dominated there. That same table is 61.8 GiB at today's
+/// 42 B/row (36.8 GiB with no optional column).
 ///
 /// **Line coalescing is not in this estimate** (nor in the ×
 /// [`PASS1_RECOMMENDED_FACTOR`] total): with coalescing on (the default), a
-/// line input inside the #449 ceiling additionally holds its line geometry
-/// in the pass-1 scratch — up to `coalesce_max_level_rows ×`
-/// [`COALESCE_NOMINAL_BYTES_PER_LINE`] modelled (≈1 GB, ≈1.2 GiB resident at
-/// the defaults) — and the chain stage then peaks at a large multiple of
-/// that on top (#570). The preflight does not fold this in: the scratch
+/// line input within the coalescing limits also holds its line geometry
+/// in the pass-1 scratch, up to the resolved candidate limit times
+/// [`COALESCE_NOMINAL_BYTES_PER_LINE`] modelled (5.12 GB, ≈4.77 GiB at
+/// the default ceiling, with higher resident memory). Above 2,000,000 lines
+/// or 1.024 GB modelled, the default guard also checks the chain-stage need
+/// against the run's memory allowance. A user-set limit or `--profile speed`
+/// skips that check. The chain stage can peak at a large multiple of the
+/// retained geometry (#570). The preflight does not include this: the scratch
 /// size depends on the line count and vertex counts, which the footers do
 /// not carry, and a row-count-derived upper bound would warn on every small
-/// line input. `docs/guides/scaling.md` gives the sizing
-/// figure to add by hand.
+/// line input. The preflight message prints the sizing calculation;
+/// <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>
+/// explains the remedies.
 pub(super) const PASS1_BYTES_PER_ROW: u64 = FeatureTable::MAX_BYTES_PER_ROW;
+
+/// The most level assignment holds beside the table, per row (#930): one level
+/// byte, then one level's winner grid (up to 21) or the density budget's tags
+/// (up to 40).
+pub(super) const ASSIGN_BYTES_PER_ROW: u64 = 40;
 
 /// The realistic whole-job need as a multiple of the pass-1 feature-table
 /// floor (`rows ×` [`PASS1_BYTES_PER_ROW`]): the table plus the transient
-/// per-row scan vectors, the level-assignment winner grids (#306) and pass
-/// 2's buffered output. Crossing it warns; it never fails a run.
+/// per-row scan vectors, the level assignment and pass 2's buffered output.
+/// Crossing it warns; it never fails a run.
 ///
-/// The calibration is an **absolute** figure, expressed as a multiple. The
-/// #543 incident is the only billion-row evidence there is: 1.58B rows OOM'd
-/// at 192 GiB and ran at 360 GiB, which brackets the whole job's need between
-/// ≈130 and ≈245 B/row. `2.5 × 64 B/row` = 160 B/row sat inside that bracket
-/// and is what the original factor encoded.
+/// `2.5 × 42` = 105 B/row covers the table at its worst case,
+/// [`ASSIGN_BYTES_PER_ROW`], and a quarter on top.
 ///
-/// **Re-derived by #543 item 2, because the denominator moved.** Shrinking the
-/// feature table takes at least 22 B/row out of the whole-job need (64 → 42;
-/// 31 for a job with neither optional column, 64 → 33) and leaves every other
-/// term of it untouched — the winner grids, the per-row scan vectors and pass
-/// 2's buffers do not care how the table is laid out. Which optional columns
-/// the incident job carried is not recorded, so the saving it would see is
-/// only known to be in that 22–31 B/row range. Taking the smallest saving
-/// gives the largest, i.e. most conservative, *absolute* recommendation:
-/// ≈138 B/row (160 − 22). The multiple must RISE to keep saying the same
-/// thing: `138 / 42 ≈ 3.3`. Leaving it at 2.5 would have quietly cut the
-/// recommendation from 160 to 105 B/row and stopped warning about the very
-/// job that motivated the ticket (1.58B rows under 192 GiB:
-/// `61.8 GiB × 2.5 = 155 GiB`, which "fits"). At 3.3 that job warns again —
-/// `61.8 × 3.3 = 204 GiB` > 192 — and the 360 GiB box that worked still
-/// passes quietly, which is the behaviour #543 asked for and the behaviour
-/// `pass1_memory_verdict_warns_for_the_field_incident` pins.
-///
-/// (#565's removal of the density budget's 40 B/feature `Vec<Priority>` is
-/// *not* folded in here for the same reason it was not folded in then: it
-/// makes the figure more conservative, not less, and moving a number that
-/// warns needs a fresh billion-row run, not arithmetic.)
-const PASS1_RECOMMENDED_FACTOR: f64 = 3.3;
+/// The factor was 3.3 while the assignment held every level's grid, 138 B/row
+/// taken from the one billion-row run there is (#543: 1.58B rows died at
+/// 192 GiB and ran at 360). No run of that size has checked the new figure.
+const PASS1_RECOMMENDED_FACTOR: f64 = 2.5;
+
+/// What the #543 preflight prices an input row at: the per-row floor the
+/// level assignment path keeps resident, the whole-job multiple over it, and
+/// what the floor holds (for the messages).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Pass1Price {
+    pub(super) bytes_per_row: u64,
+    /// The part of `bytes_per_row` the path cannot run without. Only this
+    /// refuses a run; the rest is an estimate, which only warns.
+    pub(super) required_per_row: u64,
+    pub(super) factor: f64,
+    /// What [`clustered`](Self::clustered) added to `factor`.
+    cluster_sums: u32,
+    pub(super) holds: &'static str,
+}
+
+impl Pass1Price {
+    /// The table path: the pass-1 feature table, × [`PASS1_RECOMMENDED_FACTOR`].
+    pub(super) const TABLE: Self = Self {
+        bytes_per_row: PASS1_BYTES_PER_ROW,
+        required_per_row: FeatureTable::BASE_BYTES_PER_ROW,
+        factor: PASS1_RECOMMENDED_FACTOR,
+        cluster_sums: 0,
+        holds: "the first-pass feature table at its largest",
+    };
+
+    /// The table path when clusters sum attributes or count categories: the
+    /// multiple grows by one, 42 B/row, for each attribute and by two for
+    /// the categories. Points at shared places can cost more (#980).
+    pub(super) fn clustered(sums: u32) -> Self {
+        Self {
+            factor: PASS1_RECOMMENDED_FACTOR + f64::from(sums),
+            cluster_sums: sums,
+            ..Self::TABLE
+        }
+    }
+
+    /// The streamed path (#928) at its per-row floor
+    /// (`assign_stream::streamed_bytes_per_row`). The table path's multiple
+    /// covers the winner grids and the per-row scan vectors on top of the
+    /// table; the streamed path keeps neither, and pass 2's buffers are
+    /// bounded by the memory budget rather than by the row count. Its
+    /// multiple is headroom only: no billion-row run has calibrated it.
+    /// `required_per_row` is its row tables alone.
+    pub(super) fn streamed(bytes_per_row: u64, required_per_row: u64) -> Self {
+        Self {
+            bytes_per_row,
+            required_per_row,
+            factor: 1.5,
+            cluster_sums: 0,
+            holds: "the streamed level assignment's row tables and working maps",
+        }
+    }
+
+    /// The price a [`ConvertError::Pass1MemoryExceeded`] was refused at.
+    fn of(streamed: bool, cluster_sums: u32, bytes_per_row: u64) -> Self {
+        if streamed {
+            Self::streamed(bytes_per_row, bytes_per_row)
+        } else {
+            Self::clustered(cluster_sums)
+        }
+    }
+
+    fn floor(self, rows: u64) -> u64 {
+        rows.saturating_mul(self.bytes_per_row)
+    }
+
+    /// The realistic whole-job need: the floor × the multiple.
+    fn recommended_total_bytes(self, estimated_bytes: u64) -> u64 {
+        (estimated_bytes as f64 * self.factor) as u64
+    }
+}
 
 /// Escape hatch (#543): downgrades the pass-1 memory-floor hard error to a
 /// warning, for setups where the estimate or the probe is known to be wrong
 /// for this box. On for `1`, `true`, `yes` or `on` (trimmed,
 /// case-insensitive); anything else — including empty, `0` and `false` —
 /// leaves the check on.
-pub(super) const SKIP_MEMORY_PREFLIGHT_ENV: &str = "TYLERTOO_SKIP_MEMORY_PREFLIGHT";
+pub(crate) const SKIP_MEMORY_PREFLIGHT_ENV: &str = "TYLERTOO_SKIP_MEMORY_PREFLIGHT";
 
 fn env_flag_enabled(value: &str) -> bool {
     matches!(
@@ -5536,7 +5813,8 @@ fn env_flag_enabled(value: &str) -> bool {
 }
 
 /// Sizing-guidance doc named in both the warning and the hard error.
-const MEMORY_SIZING_DOC: &str = "docs/guides/scaling.md";
+pub(crate) const MEMORY_SIZING_DOC: &str =
+    "https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory";
 
 /// What the #543 preflight concluded, for the `TYLERTOO_PROFILE_JSON` record
 /// (#626 item 4).
@@ -5575,34 +5853,23 @@ pub(super) struct Pass1MemoryReport {
     pub(super) outcome: Pass1MemoryOutcome,
     /// Footer-counted input rows the verdict was formed from.
     pub(super) rows: u64,
-    /// `rows ×` [`PASS1_BYTES_PER_ROW`].
+    /// `rows × bytes_per_row`.
     pub(super) estimated_bytes: u64,
+    /// The per-row price of the level assignment path that runs (#928):
+    /// [`PASS1_BYTES_PER_ROW`] on the table path.
+    pub(super) bytes_per_row: u64,
     /// The probed figure and which term supplied it; `None` when nothing
     /// could be probed.
     pub(super) limit_bytes: Option<u64>,
     pub(super) limit_source: Option<&'static str>,
 }
 
-/// Why a sharded build is not the fix — shared by the warning and the error.
-const PASS1_MEMORY_REMEDIATION: &str = "A sharded build does not avoid this: its coarse job \
-     runs this same full pass 1. Only a `--plan` replay skips pass 1, and that plan must first \
-     be cut on a big-enough machine.";
-
-/// The realistic "this input needs ≳X GiB" total: the floor ×
-/// [`PASS1_RECOMMENDED_FACTOR`].
-fn recommended_total_gib(rows: u64) -> f64 {
-    gib(super::memory::MemoryBudget::with_available(None).estimate(
-        super::memory::MemoryPhase::Scan,
-        rows,
-        None,
-    )) * PASS1_RECOMMENDED_FACTOR
-}
-
 /// #543 decision (pure). `limit = None` (nothing could be probed, e.g.
 /// non-Linux without the override) always fits: a preflight must never turn
 /// "unknown" into a wrong failure.
 ///
-/// - `Exceeds` (hard error): the floor alone is over a **hard** cgroup limit
+/// - `Exceeds` (hard error): [`Pass1Price::required_per_row`] alone is over a
+///   **hard** cgroup limit
 ///   and the row count is exact (no per-feature `--bbox`/`--filter`, which can
 ///   drop most of the footer-counted rows at scan time).
 /// - `Warn`: the realistic need (floor × [`PASS1_RECOMMENDED_FACTOR`]) is
@@ -5621,6 +5888,7 @@ enum Pass1MemoryVerdict {
 }
 
 fn pass1_memory_verdict(
+    price: Pass1Price,
     rows: u64,
     limit: Option<MemoryLimit>,
     per_feature_filter_active: bool,
@@ -5628,17 +5896,14 @@ fn pass1_memory_verdict(
     let Some(limit) = limit else {
         return Pass1MemoryVerdict::Fits;
     };
-    let estimated_bytes = super::memory::MemoryBudget::with_available(None).estimate(
-        super::memory::MemoryPhase::Scan,
-        rows,
-        None,
-    );
-    if estimated_bytes > limit.bytes && limit.source.is_hard() && !per_feature_filter_active {
+    let estimated_bytes = price.floor(rows);
+    let required_bytes = rows.saturating_mul(price.required_per_row);
+    if required_bytes > limit.bytes && limit.source.is_hard() && !per_feature_filter_active {
         Pass1MemoryVerdict::Exceeds {
             estimated_bytes,
             limit_bytes: limit.bytes,
         }
-    } else if estimated_bytes as f64 * PASS1_RECOMMENDED_FACTOR > limit.bytes as f64 {
+    } else if price.recommended_total_bytes(estimated_bytes) > limit.bytes {
         Pass1MemoryVerdict::Warn {
             estimated_bytes,
             limit,
@@ -5650,66 +5915,137 @@ fn pass1_memory_verdict(
 
 /// The #543 warning body (pure, so its wording is unit-testable).
 fn pass1_memory_warn_message(
+    price: Pass1Price,
     rows: u64,
     estimated_bytes: u64,
     limit: MemoryLimit,
     per_feature_filter_active: bool,
+    coalesce_max_level_rows: Option<usize>,
 ) -> String {
     let floor_over = if estimated_bytes > limit.bytes {
-        " The feature table alone is over it."
+        format!(" By itself, memory for {} may be over it.", price.holds)
     } else {
-        ""
+        String::new()
     };
     let upper_bound = if per_feature_filter_active {
-        " The row count is an unpruned upper bound: --bbox/--filter drop rows at scan time, so \
-         the real need may be far smaller."
+        " The row count is an upper bound: --bbox or --filter can drop rows during the scan."
     } else {
-        ""
+        " The row count is exact."
     };
     format!(
-        "[convert] {rows} input row(s) need an estimated {:.1} GiB for the pass-1 feature table \
-         alone ({PASS1_BYTES_PER_ROW} bytes/row, a lower bound) and ≳{:.1} GiB for the whole \
-         job (×{PASS1_RECOMMENDED_FACTOR}) — more than the {:.1} GiB {}; the run may be \
-         OOM-killed.{floor_over}{upper_bound} Remedy: a bigger box (≳{:.1} GiB). \
-         {PASS1_MEMORY_REMEDIATION} See {MEMORY_SIZING_DOC}.",
-        gib(estimated_bytes),
-        recommended_total_gib(rows),
-        gib(limit.bytes),
-        limit.source.describe(),
-        recommended_total_gib(rows),
+        "[convert] Memory warning. The recommended total exceeds the limit. \
+         The run will continue but may run out of memory.{floor_over}{upper_bound} {}",
+        pass1_memory_calculation(price, rows, estimated_bytes, limit, coalesce_max_level_rows),
     )
 }
 
-/// The escape hatch [`ConvertError::BudgetExceeded`] names: the pass-1
-/// scan's floor is the one budget check [`SKIP_MEMORY_PREFLIGHT_ENV`]
-/// downgrades ([`preflight_pass1_memory`]); every other phase's has none.
-fn skip_preflight_hint(phase: &str) -> &'static str {
+/// Shared arithmetic and remedies for both preflight outcomes. Keep the
+/// values unrounded so even a small input's estimate can be checked.
+fn pass1_memory_calculation(
+    price: Pass1Price,
+    rows: u64,
+    estimated_bytes: u64,
+    limit: MemoryLimit,
+    coalesce_max_level_rows: Option<usize>,
+) -> String {
+    let coalescing = coalesce_max_level_rows.map_or_else(String::new, |ceiling| {
+        let bytes = (ceiling as u64).saturating_mul(COALESCE_NOMINAL_BYTES_PER_LINE);
+        format!(
+            " For line inputs, coalescing is excluded from this estimate and can add up to \
+             --coalesce-max-level-rows ({ceiling}) × {COALESCE_NOMINAL_BYTES_PER_LINE} \
+             bytes/line = {} of modeled line scratch. Chaining can use more. \
+             Use --no-coalesce-lines to turn it off.",
+            human_bytes(bytes)
+        )
+    });
+    format!(
+        "{rows} rows × {} bytes/row = {} for {}; × {} = {} recommended for the whole job. \
+         Limit: {} ({}). Use a bigger machine, or replay with --plan to skip the first \
+         pass. Create the plan on a machine with enough memory: a sharded build does not \
+         help, because its coarse job runs the same first pass. If the detected limit is \
+         wrong, set --memory-limit. Set {SKIP_MEMORY_PREFLIGHT_ENV}=true to downgrade a \
+         preflight failure to a warning.{coalescing} See {MEMORY_SIZING_DOC}.",
+        price.bytes_per_row,
+        human_bytes(estimated_bytes),
+        price.holds,
+        price.factor,
+        human_bytes(price.recommended_total_bytes(estimated_bytes)),
+        human_bytes(limit.bytes),
+        limit.source.describe(),
+    )
+}
+
+/// Name the escape hatch only for a scan budget failure. The footer
+/// preflight itself uses [`ConvertError::Pass1MemoryExceeded`].
+fn skip_preflight_hint(phase: &str) -> String {
     if phase == super::memory::MemoryPhase::Scan.name() {
-        " Set TYLERTOO_SKIP_MEMORY_PREFLIGHT=1 to attempt the scan anyway."
+        format!(" Set {SKIP_MEMORY_PREFLIGHT_ENV}=true to attempt the scan anyway.")
     } else {
-        ""
+        String::new()
     }
 }
 
-/// The message body of [`ConvertError::BudgetExceeded`].
-fn pass1_memory_floor_message(rows: &u64, estimated_bytes: &u64, limit_bytes: &u64) -> String {
+/// The message body of [`ConvertError::Pass1MemoryExceeded`].
+fn pass1_memory_floor_message(
+    price: Pass1Price,
+    rows: u64,
+    estimated_bytes: u64,
+    limit_bytes: u64,
+    coalesce_max_level_rows: Option<usize>,
+) -> String {
     format!(
-        "{rows} input row(s) need an estimated {:.1} GiB for the pass-1 feature table alone \
-         ({PASS1_BYTES_PER_ROW} bytes/row) — over the {:.1} GiB {}, so the run would be \
-         OOM-killed. This input needs ≳{:.1} GiB: use a bigger box. {PASS1_MEMORY_REMEDIATION} \
-         See {MEMORY_SIZING_DOC}. Set {SKIP_MEMORY_PREFLIGHT_ENV}=1 to downgrade this to a \
-         warning and attempt the run anyway.",
-        gib(*estimated_bytes),
-        gib(*limit_bytes),
-        MemoryLimitSource::CgroupMax.describe(),
-        recommended_total_gib(*rows),
+        "Memory preflight failed. The row count is exact. By itself, memory for {} \
+         exceeds the hard cgroup limit, so this run cannot fit. {}",
+        price.holds,
+        pass1_memory_calculation(
+            price,
+            rows,
+            estimated_bytes,
+            MemoryLimit {
+                bytes: limit_bytes,
+                source: MemoryLimitSource::CgroupMax,
+            },
+            coalesce_max_level_rows
+        ),
     )
+}
+
+/// Render the preflight advice for frontend documentation checks.
+#[doc(hidden)]
+pub fn pass1_memory_messages_for_docs() -> [String; 2] {
+    let rows = 1_000;
+    let estimated_bytes = super::memory::MemoryBudget::with_available(None).estimate(
+        super::memory::MemoryPhase::Scan,
+        rows,
+        None,
+    );
+    let limit = MemoryLimit {
+        bytes: 1,
+        source: MemoryLimitSource::CgroupMax,
+    };
+    [
+        pass1_memory_warn_message(
+            Pass1Price::TABLE,
+            rows,
+            estimated_bytes,
+            limit,
+            true,
+            Some(DEFAULT_COALESCE_MAX_LEVEL_ROWS),
+        ),
+        pass1_memory_floor_message(
+            Pass1Price::TABLE,
+            rows,
+            estimated_bytes,
+            limit.bytes,
+            Some(DEFAULT_COALESCE_MAX_LEVEL_ROWS),
+        ),
+    ]
 }
 
 /// #543 preflight: warn or fail fast when the pass-1 feature table (and the
 /// job around it) cannot fit. Everything is a parameter so tests never read
 /// the environment or a real probe; production passes
-/// [`super::pipeline::probe_preflight_memory_limit`] and
+/// [`super::memory_limit::probe_preflight_memory_limit`] and
 /// [`skip_memory_preflight_from_env`] through the shared preflight.
 ///
 /// Returns the verdict on the paths that survive it (#626 item 4): the
@@ -5717,37 +6053,35 @@ fn pass1_memory_floor_message(rows: &u64, estimated_bytes: &u64, limit_bytes: &u
 /// that was warned about and then OOM-killed anyway leaves the warning in the
 /// machine-readable record and not only in a log nobody kept.
 pub(super) fn preflight_pass1_memory(
+    price: Pass1Price,
     rows: u64,
     limit: Option<MemoryLimit>,
     skip_on_exceed: bool,
     per_feature_filter_active: bool,
+    coalesce_max_level_rows: Option<usize>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Pass1MemoryReport, ConvertError> {
     let report = |outcome, estimated_bytes| Pass1MemoryReport {
         outcome,
         rows,
         estimated_bytes,
+        bytes_per_row: price.bytes_per_row,
         limit_bytes: limit.map(|l| l.bytes),
         limit_source: limit.map(|l| l.source.describe()),
     };
-    match pass1_memory_verdict(rows, limit, per_feature_filter_active) {
-        Pass1MemoryVerdict::Fits => Ok(report(
-            Pass1MemoryOutcome::Fits,
-            super::memory::MemoryBudget::with_available(None).estimate(
-                super::memory::MemoryPhase::Scan,
-                rows,
-                None,
-            ),
-        )),
+    match pass1_memory_verdict(price, rows, limit, per_feature_filter_active) {
+        Pass1MemoryVerdict::Fits => Ok(report(Pass1MemoryOutcome::Fits, price.floor(rows))),
         Pass1MemoryVerdict::Warn {
             estimated_bytes,
             limit,
         } => {
             diagnostics.warn(pass1_memory_warn_message(
+                price,
                 rows,
                 estimated_bytes,
                 limit,
                 per_feature_filter_active,
+                coalesce_max_level_rows,
             ));
             Ok(report(Pass1MemoryOutcome::Warned, estimated_bytes))
         }
@@ -5757,18 +6091,30 @@ pub(super) fn preflight_pass1_memory(
         } => {
             if skip_on_exceed {
                 diagnostics.warn(format!(
-                    "[convert] {SKIP_MEMORY_PREFLIGHT_ENV} set: downgrading the pass-1 \
-                     memory-floor error to a warning — {}",
-                    pass1_memory_floor_message(&rows, &estimated_bytes, &limit_bytes),
+                    "[convert] {SKIP_MEMORY_PREFLIGHT_ENV} set: downgrading the memory \
+                     preflight failure to a warning. {}",
+                    pass1_memory_floor_message(
+                        price,
+                        rows,
+                        estimated_bytes,
+                        limit_bytes,
+                        coalesce_max_level_rows
+                    ),
                 ));
                 Ok(report(
                     Pass1MemoryOutcome::ExceededButForced,
                     estimated_bytes,
                 ))
             } else {
-                super::memory::MemoryBudget::with_available(Some(limit_bytes))
-                    .require(super::memory::MemoryPhase::Scan, estimated_bytes)?;
-                unreachable!("the memory verdict already proved the floor exceeds the limit")
+                Err(ConvertError::Pass1MemoryExceeded {
+                    rows,
+                    estimated_bytes,
+                    bytes_per_row: price.bytes_per_row,
+                    streamed: price.holds != Pass1Price::TABLE.holds,
+                    cluster_sums: price.cluster_sums,
+                    limit_bytes,
+                    coalesce_max_level_rows,
+                })
             }
         }
     }
@@ -5949,7 +6295,7 @@ pub(crate) fn scan_feature(g: &Geometry<f64>) -> Option<(FeatureKind, [f64; 4])>
 /// from its bytes instead of being copied into an owned `geo::Geometry` first.
 ///
 /// It returns, bit for bit, what `g.try_to_geometry().and_then(|g|
-/// scan_feature(&g))` returns. Three things keep that true:
+/// scan_feature(&g))` returns, and the vertices it read. Three things keep that true:
 ///
 /// - `try_to_geometry` gives `None` when an empty point sits anywhere in the
 ///   geometry: on its own, in a MultiPoint, or in a GeometryCollection. The
@@ -5966,7 +6312,7 @@ pub(crate) fn scan_feature(g: &Geometry<f64>) -> Option<(FeatureKind, [f64; 4])>
 /// any of the three.
 pub(crate) fn scan_feature_traits<G: GeometryTrait<T = f64>>(
     g: &G,
-) -> Option<(FeatureKind, [f64; 4])> {
+) -> Option<(FeatureKind, [f64; 4], u64)> {
     // `feature_kind`'s mapping, on the top-level type.
     let kind = match g.as_type() {
         TraitGeometryType::Point(_) | TraitGeometryType::MultiPoint(_) => FeatureKind::Point,
@@ -5979,70 +6325,69 @@ pub(crate) fn scan_feature_traits<G: GeometryTrait<T = f64>>(
         TraitGeometryType::Rect(_)
         | TraitGeometryType::Triangle(_)
         | TraitGeometryType::Line(_) => {
-            return g.try_to_geometry().and_then(|g| scan_feature(&g));
+            let g = g.try_to_geometry()?;
+            return scan_feature(&g).map(|(kind, bbox)| (kind, bbox, count_vertices(&g) as u64));
         }
     };
     let mut scan = FeatureScan::new();
-    scan_traits_into(g, &mut scan)?;
+    let vertices = scan_traits_into(g, &mut scan)?;
     if !scan.finite || !scan.any_coord {
         return None;
     }
-    Some((kind, scan.bbox()))
+    Some((kind, scan.bbox(), vertices))
 }
 
-/// [`scan_geometry_into`] over `geo_traits`. `None` means an empty point was
+/// [`scan_geometry_into`] over `geo_traits`, and the vertices it read. `None` means an empty point was
 /// found, so `try_to_geometry` would have given no geometry at all.
-fn scan_traits_into<G: GeometryTrait<T = f64>>(g: &G, scan: &mut FeatureScan) -> Option<()> {
-    fn line<L: LineStringTrait<T = f64>>(ls: &L, scan: &mut FeatureScan) {
+fn scan_traits_into<G: GeometryTrait<T = f64>>(g: &G, scan: &mut FeatureScan) -> Option<u64> {
+    fn line<L: LineStringTrait<T = f64>>(ls: &L, scan: &mut FeatureScan) -> u64 {
         for c in ls.coords() {
             scan.note_bbox(c.x(), c.y());
         }
+        ls.num_coords() as u64
     }
-    fn polygon<P: PolygonTrait<T = f64>>(p: &P, scan: &mut FeatureScan) {
-        if let Some(ext) = p.exterior() {
-            line(&ext, scan);
-        }
+    fn polygon<P: PolygonTrait<T = f64>>(p: &P, scan: &mut FeatureScan) -> u64 {
+        let mut vertices = p.exterior().map_or(0, |ext| line(&ext, scan));
         for ring in p.interiors() {
+            vertices += ring.num_coords() as u64;
             for c in ring.coords() {
                 scan.note_finite_only(c.x(), c.y());
             }
         }
+        vertices
     }
-    match g.as_type() {
+    Some(match g.as_type() {
         TraitGeometryType::Point(p) => {
             let c = p.coord()?;
             scan.note_bbox(c.x(), c.y());
+            1
         }
         TraitGeometryType::MultiPoint(mp) => {
             for p in mp.points() {
                 let c = p.coord()?;
                 scan.note_bbox(c.x(), c.y());
             }
+            mp.num_points() as u64
         }
         TraitGeometryType::LineString(ls) => line(ls, scan),
-        TraitGeometryType::MultiLineString(ml) => {
-            for ls in ml.line_strings() {
-                line(&ls, scan);
-            }
-        }
+        TraitGeometryType::MultiLineString(ml) => ml.line_strings().map(|ls| line(&ls, scan)).sum(),
         TraitGeometryType::Polygon(p) => polygon(p, scan),
-        TraitGeometryType::MultiPolygon(mp) => {
-            for p in mp.polygons() {
-                polygon(&p, scan);
-            }
-        }
+        TraitGeometryType::MultiPolygon(mp) => mp.polygons().map(|p| polygon(&p, scan)).sum(),
         TraitGeometryType::GeometryCollection(gc) => {
+            let mut vertices = 0;
             for child in gc.geometries() {
-                scan_traits_into(&child, scan)?;
+                vertices += scan_traits_into(&child, scan)?;
             }
+            vertices
         }
         TraitGeometryType::Rect(_)
         | TraitGeometryType::Triangle(_)
         | TraitGeometryType::Line(_) => {
-            scan_geometry_into(&g.try_to_geometry()?, scan);
+            let g = g.try_to_geometry()?;
+            scan_geometry_into(&g, scan);
+            count_vertices(&g) as u64
         }
-    }
-    Some(())
+    })
 }
 
 /// Count coordinates (vertices) in a geometry.
@@ -6059,8 +6404,7 @@ pub(super) fn count_vertices(g: &Geometry<f64>) -> usize {
 /// answers "does not beat" in BOTH directions for one, which is not a strict
 /// weak order — the incumbent of a cell then keeps it whatever the keys say
 /// (inverting the documented "larger key wins" rule), and `sort_by` is
-/// entitled to permute or panic on it, which would break byte-identity
-/// between the two engines. Infinities are ordered, but they are nodata in
+/// entitled to permute or panic on it. Infinities are ordered, but they are nodata in
 /// this position just as much as a NaN is, and a rank of "larger than every
 /// real value" is not something an attribute column means to say.
 ///
@@ -6140,110 +6484,271 @@ fn extract_numeric(col: &dyn Array, finite_only: bool) -> Vec<Option<f64>> {
     }
 }
 
-/// The CRS to stamp on the OUTPUT geometry field, as geoarrow extension
-/// metadata.
+/// The CRS the geometry column `index` declares, when it is PROJJSON: in its
+/// field's extension metadata, or else in the `geo` key.
+fn declared_projjson(schema: &Schema, index: usize) -> Option<serde_json::Value> {
+    if let Ok(md) = geoarrow::datatypes::Metadata::try_from(schema.field(index)) {
+        if let Some(v @ serde_json::Value::Object(_)) = md.crs().crs_value() {
+            return Some(v.clone());
+        }
+    }
+    match geo_column(schema, index)?.get("crs")? {
+        o @ serde_json::Value::Object(_) => Some(o.clone()),
+        _ => None,
+    }
+}
+
+/// What the `geo` key says of the column `index`.
+fn geo_column(schema: &Schema, index: usize) -> Option<serde_json::Value> {
+    // Case-insensitive, like every other reader of this key (#519).
+    let (_, json) = schema
+        .metadata()
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("geo"))?;
+    let geo: serde_json::Value = serde_json::from_str(json).ok()?;
+    geo.get("columns")?.get(schema.field(index).name()).cloned()
+}
+
+/// The input's columns for a file that keeps its geometries as they are
+/// (#840). Often only the `geo` key, or the name, says that a column is one.
+/// The primary's field says so here, and declares `crs`, the one its rows are
+/// delivered in: a part of another CRS is reprojected as it is read (#670).
 ///
-/// This is the ONLY thing that tells the overview file what coordinate system
-/// its numbers are in: the writer regenerates the file-level `geo` JSON from
-/// the schema it is handed, so a geometry field built with
-/// `Default::default()` metadata produces an overview with no `crs` key —
-/// which GeoParquet *defines* to mean OGC:CRS84 (#519). For an EPSG:3857
-/// input that is a silent lie: the export reads metres as degrees, every
-/// feature falls outside the lon/lat world, and a *successful, empty* archive
-/// comes out. Carrying the declaration through is what makes the export's
-/// 3857 reprojection reachable at all.
-///
-/// The result is always PROJJSON or nothing, because
-/// `geoparquet`'s `DefaultCrsTransform` **silently drops** any other CRS
-/// representation on write (it does no conversion). So:
-///
-/// 1. an input `crs` that is already PROJJSON is carried verbatim — from the
-///    geometry field's own geoarrow extension metadata (a natively
-///    GeoArrow-typed input) or, far more commonly, from the file-level `geo`
-///    JSON's `columns[<name>].crs` (a WKB GeoParquet input, whose Arrow
-///    geometry field is a plain binary field);
-/// 2. anything else — an `"EPSG:3857"` string, an explicit `null`, an absent
-///    key, a CRS the field never carried — is re-expressed from `crs`, the
-///    CRS this conversion actually ran in. EPSG:3857 gets canonical PROJJSON;
-///    EPSG:4326 gets nothing, because an absent `crs` key already *means*
-///    OGC:CRS84 and inventing a declaration adds no information.
-///
-/// `edges` is deliberately NOT carried: every generalization step (simplify,
-/// clip, coalesce, cluster) is planar, so the geometry this writes has planar
-/// edges whatever the input declared.
-pub(super) fn geometry_field_metadata(
+/// Any other geometry is copied, never read: its bytes are a plain column's
+/// here, and [`other_geometries`] has what the footer says of it. One that is
+/// not stored as bytes is encoded, so its field is marked.
+pub(super) fn source_geometry_schema(
     schema: &Schema,
     geom_idx: usize,
     crs: Crs,
-) -> Arc<geoarrow::datatypes::Metadata> {
-    use geoarrow::datatypes::{Crs as GeoCrs, Metadata};
+) -> Result<Schema, ConvertError> {
+    use crate::quality::{classify_crs_projjson, CrsKind};
 
-    let field = schema.field(geom_idx);
-    let declared_projjson = || -> Option<serde_json::Value> {
-        if let Ok(md) = Metadata::try_from(field) {
-            if let Some(v @ serde_json::Value::Object(_)) = md.crs().crs_value() {
-                return Some(v.clone());
-            }
-        }
-        // Case-insensitive, like every other reader of this key (#519).
-        let geo_json = schema
-            .metadata()
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("geo"))
-            .map(|(_, v)| v)?;
-        let v: serde_json::Value = serde_json::from_str(geo_json).ok()?;
-        match v.get("columns")?.get(field.name())?.get("crs")? {
-            o @ serde_json::Value::Object(_) => Some(o.clone()),
-            _ => None,
-        }
+    // GeoParquet takes a column without a CRS for OGC:CRS84.
+    let (kind, canonical) = match crs {
+        Crs::Epsg4326 => (CrsKind::Wgs84, None),
+        Crs::Epsg3857 => (CrsKind::WebMercator, Some(web_mercator_projjson())),
     };
-
-    // A declaration of the CRS the input was reprojected from (#670) is dropped.
-    let projjson = declared_projjson()
-        .filter(|v| {
-            crate::quality::classify_crs_projjson(v)
-                == match crs {
-                    Crs::Epsg4326 => crate::quality::CrsKind::Wgs84,
-                    Crs::Epsg3857 => crate::quality::CrsKind::WebMercator,
-                }
-        })
-        .or_else(|| canonical_projjson(crs));
-    let geo_crs = projjson.map(GeoCrs::from_projjson).unwrap_or_default();
-    Arc::new(Metadata::new(geo_crs, None))
+    let projjson = declared_projjson(schema, geom_idx)
+        .filter(|v| classify_crs_projjson(v) == kind)
+        .or(canonical);
+    let fields = schema.fields().iter().enumerate().map(|(i, field)| {
+        if i == geom_idx {
+            return geometry_field(schema, i, projjson.clone());
+        }
+        if !is_other_geometry(schema, i) || is_geoarrow(field) && !is_bytes(field) {
+            return Ok(field.clone());
+        }
+        if is_bytes(field) {
+            let mut plain = field.metadata().clone();
+            plain.retain(|key, _| !key.starts_with("ARROW:extension:"));
+            return Ok(Arc::new(field.as_ref().clone().with_metadata(plain)));
+        }
+        geometry_field(schema, i, None)
+    });
+    Ok(Schema::new(
+        fields.collect::<Result<Vec<_>, ConvertError>>()?,
+    ))
 }
 
-/// Canonical PROJJSON for a [`Crs`], or `None` where a declaration adds
-/// nothing (EPSG:4326: an absent GeoParquet `crs` key already means
-/// OGC:CRS84).
+fn is_geoarrow(field: &Field) -> bool {
+    let name = field.metadata().get("ARROW:extension:name");
+    name.is_some_and(|n| n.starts_with("geoarrow"))
+}
+
+fn is_bytes(field: &Field) -> bool {
+    matches!(
+        field.data_type(),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
+/// Whether the column `index`, not the primary, is a geometry. Its field or
+/// the `geo` key says so. Text only its field can: the key may be wrong, and
+/// then it is data, like a column of no geometry type.
+fn is_other_geometry(schema: &Schema, index: usize) -> bool {
+    let field = schema.field(index);
+    is_geoarrow(field)
+        || geo_column(schema, index).is_some()
+            && !field.data_type().is_string()
+            && geometry_field(schema, index, None).is_ok()
+}
+
+/// The geometries besides the primary, each with what the footer's `geo` key
+/// says of it: the source's own words, but for what only its values could
+/// confirm, and its covering, which is a column of its own.
+pub(super) fn other_geometries(
+    schema: &Schema,
+    geom_idx: usize,
+) -> Vec<(String, serde_json::Value)> {
+    use geoarrow::datatypes::{Edges, Metadata};
+
+    (0..schema.fields().len())
+        .filter(|&i| i != geom_idx && is_other_geometry(schema, i))
+        .map(|i| {
+            let mut entry = match geo_column(schema, i) {
+                Some(serde_json::Value::Object(entry)) => entry,
+                _ => serde_json::Map::new(),
+            };
+            let field = Metadata::try_from(schema.field(i)).unwrap_or_default();
+            entry.remove("bbox");
+            entry.remove("covering");
+            entry.insert("encoding".into(), "WKB".into());
+            entry.insert("geometry_types".into(), serde_json::json!([]));
+            if let Some(crs) = field.crs().crs_value() {
+                // A CRS that is no PROJJSON cannot be declared: it is unknown,
+                // where saying nothing would claim lon/lat.
+                let crs = Some(crs).filter(|c| c.is_object()).cloned();
+                match crs {
+                    Some(crs) => drop(entry.insert("crs".into(), crs)),
+                    None => drop(entry.entry("crs").or_insert(serde_json::Value::Null)),
+                }
+            }
+            if field.edges() == Some(Edges::Spherical) {
+                entry.insert("edges".into(), "spherical".into());
+            }
+            (schema.field(i).name().clone(), entry.into())
+        })
+        .collect()
+}
+
+/// Leave in `declared`, the first part's [`other_geometries`] under their names
+/// in the file of `schema`, only what every part of `source` says: one
+/// declaration stands for the rows of all. A part that does not call the column
+/// a geometry says nothing of it. `renames` has the (input, file) names that
+/// differ.
+///
+/// # Errors
+/// Edges that differ: a file cannot say that they are unknown.
+pub(super) fn settle_other_geometries(
+    source: &ConvertSource,
+    (schema, renames): (&Schema, &[(String, String)]),
+    declared: &mut Vec<(String, serde_json::Value)>,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<(), ConvertError> {
+    let parts = source.resolved_schemas()?;
+    let said = parts.iter().map(|part| {
+        let primary = part.geometry_name();
+        let primary = primary.and_then(|n| part.schema().index_of(n).ok());
+        other_geometries(part.schema(), primary.unwrap_or(usize::MAX))
+    });
+    let said: Vec<Vec<_>> = said.collect();
+    // The first part may be the one that says nothing.
+    for (input, entry) in said.iter().skip(1).flatten() {
+        let name = renames.iter().find(|(from, _)| from == input);
+        let name = name.map_or(input, |(_, to)| to);
+        if declared.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        match schema.field_with_name(name) {
+            Ok(field) if is_bytes(field) => declared.push((name.clone(), entry.clone())),
+            Ok(_) => diagnostics.warn(format!(
+                "[convert] only some input files declare column {input:?} a geometry, and the \
+                 first does not: the overview file keeps it as plain data"
+            )),
+            Err(_) => {}
+        }
+    }
+    for (name, entry) in declared {
+        let input = renames.iter().find(|(_, to)| to == name);
+        let input = input.map_or(&*name, |(from, _)| from);
+        let of = |part: &[(String, serde_json::Value)]| {
+            let entry = part.iter().find(|(n, _)| n == input);
+            entry.map(|(_, e)| e.clone())
+        };
+        let entries: Vec<_> = said.iter().map(|part| of(part)).collect();
+        let spherical = |e: &Option<serde_json::Value>| {
+            e.as_ref()
+                .is_some_and(|e| e["edges"].as_str() == Some("spherical"))
+        };
+        let differs = |e| spherical(e) != spherical(&entries[0]);
+        if let Some(i) = entries.iter().position(differs) {
+            return Err(crate::input::InputError::IncompatiblePartition {
+                first: source.parts()[0].display_name(),
+                offender: source.parts()[i].display_name(),
+                detail: format!(
+                    "geometry column {input:?} has different `edges` in its geo metadata \
+                     (an overview file declares one kind of edges for all rows)"
+                ),
+            }
+            .into());
+        }
+        let mut unknown = false;
+        for other in &entries {
+            let get = |key| other.as_ref().and_then(|o| o.get(key));
+            unknown |= other.is_none()
+                || !same_crs(entry.get("crs"), get("crs"))
+                || entry.get("epoch") != get("epoch");
+            if entry.get("orientation") != get("orientation") {
+                entry.as_object_mut().map(|e| e.remove("orientation"));
+            }
+        }
+        if unknown {
+            diagnostics.warn(format!(
+                "[convert] the input files do not declare one CRS and epoch for geometry column \
+                 {input:?}: the overview file declares its CRS as unknown (`\"crs\": null`). Its \
+                 values are copied as they are"
+            ));
+            entry["crs"] = serde_json::Value::Null;
+            entry.as_object_mut().map(|e| e.remove("epoch"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether two `crs` values of a `geo` key declare the same one. None is
+/// OGC:CRS84, and `null` an unknown one.
+fn same_crs(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) -> bool {
+    use crate::quality::{classify_crs_projjson, CrsKind};
+
+    let kind = |v: Option<&serde_json::Value>| v.map_or(CrsKind::Wgs84, classify_crs_projjson);
+    let id = |v: Option<&serde_json::Value>| v.and_then(|v| v.get("id")).cloned();
+    a == b || kind(a) == kind(b) && kind(a) != CrsKind::Unknown || id(a).is_some() && id(a) == id(b)
+}
+
+/// The field `index`, marked as a geometry in the CRS `projjson`, with the
+/// edges it or the `geo` key declares.
+fn geometry_field(
+    schema: &Schema,
+    index: usize,
+    projjson: Option<serde_json::Value>,
+) -> Result<Arc<Field>, ConvertError> {
+    use geoarrow::datatypes::{Crs as GeoCrs, Edges, GeoArrowType, Metadata};
+
+    let field = schema.field(index);
+    let typ = GeoArrowType::from_arrow_field(field)
+        .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
+    let spherical = geo_column(schema, index)
+        .is_some_and(|c| c.get("edges").and_then(|e| e.as_str()) == Some("spherical"));
+    let edges = typ
+        .metadata()
+        .edges()
+        .or(spherical.then_some(Edges::Spherical));
+    let declared = Metadata::new(
+        projjson.map_or_else(GeoCrs::default, GeoCrs::from_projjson),
+        edges,
+    );
+    let marked = typ
+        .with_metadata(Arc::new(declared))
+        .to_field(field.name(), field.is_nullable());
+    Ok(Arc::new(
+        field.clone().with_metadata(marked.metadata().clone()),
+    ))
+}
+
+/// PROJJSON for EPSG:3857.
 ///
 /// Identification only — authority, code and name — not a full datum /
 /// conversion / axis definition. That is what every consumer needs to know
 /// which CRS this is, and it is what round-trips through
 /// [`crate::quality::classify_crs_projjson`].
-fn canonical_projjson(crs: Crs) -> Option<serde_json::Value> {
-    match crs {
-        Crs::Epsg4326 => None,
-        Crs::Epsg3857 => Some(serde_json::json!({
-            "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
-            "type": "ProjectedCRS",
-            "name": "WGS 84 / Pseudo-Mercator",
-            "id": { "authority": "EPSG", "code": 3857 }
-        })),
-    }
-}
-
-/// A mixed-`Geometry` GeoArrow field carrying the geoarrow extension metadata
-/// (`metadata`: the input geometry field's own CRS/edges, see
-/// [`geometry_field_metadata`] — never `Default::default()` for a real
-/// conversion).
-pub(super) fn mixed_geometry_field(
-    name: &str,
-    metadata: Arc<geoarrow::datatypes::Metadata>,
-) -> Arc<Field> {
-    use geoarrow_array::GeoArrowArray;
-    let typ = GeometryType::new(metadata);
-    let empty = GeometryBuilder::new(typ).with_prefer_multi(false).finish();
-    Arc::new(empty.data_type().to_field(name, true))
+fn web_mercator_projjson() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+        "type": "ProjectedCRS",
+        "name": "WGS 84 / Pseudo-Mercator",
+        "id": { "authority": "EPSG", "code": 3857 }
+    })
 }
 
 /// Build the writer source schema: original fields, geometry field replaced by
@@ -6273,187 +6778,12 @@ pub(super) fn build_source_schema(
     Schema::new(fields)
 }
 
-/// Assemble one level's record batch: non-geometry columns via `take` on the
-/// selected indices (preserving input order), geometry rebuilt from `geoms`.
-///
-/// `geoms` is `Arc<Geometry<f64>>` rather than an owned `Geometry<f64>`
-/// (#499): the pipelined cascade fold ([`super::stream::process_batch_cascade`])
-/// shares one allocation across every ladder level a feature survives
-/// unchanged, and this assembly step only ever needs a `&Geometry<f64>` to
-/// feed the Arrow builder — taking ownership here would force a clone right
-/// back out of the very allocation the fold shared to avoid.
-pub(super) fn build_level_batch(
-    source_schema: &Schema,
-    full: &RecordBatch,
-    non_geom_cols: &[usize],
-    geom_idx: usize,
-    indices: &[usize],
-    geoms: &[impl std::borrow::Borrow<Geometry<f64>>],
-) -> Result<RecordBatch, ConvertError> {
-    let take_idx = UInt32Array::from(indices.iter().map(|&i| i as u32).collect::<Vec<_>>());
-
-    // Build columns in the source schema order (geometry field kept in place).
-    let mut columns: Vec<Arc<dyn Array>> = Vec::with_capacity(source_schema.fields().len());
-    let mut non_geom_iter = non_geom_cols.iter();
-    for i in 0..source_schema.fields().len() {
-        if i == geom_idx {
-            columns.push(build_geometry_column(source_schema, geom_idx, geoms)?);
-        } else {
-            let src_col = *non_geom_iter.next().expect("non-geom column index");
-            let taken = take(full.column(src_col).as_ref(), &take_idx, None)?;
-            columns.push(taken);
-        }
-    }
-    Ok(RecordBatch::try_new(
-        Arc::new(source_schema.clone()),
-        columns,
-    )?)
-}
-
-/// One level batch's geometry column, typed as `source_schema`'s geometry
-/// field.
-pub(super) fn build_geometry_column(
-    source_schema: &Schema,
-    geom_idx: usize,
-    geoms: &[impl std::borrow::Borrow<Geometry<f64>>],
-) -> Result<Arc<dyn Array>, ConvertError> {
-    // Same extension metadata as the field it fills (which
-    // `mixed_geometry_field` already stamped), so the array and the
-    // schema can never disagree about the CRS (#519).
-    let typ = GeometryType::new(Arc::new(
-        geoarrow::datatypes::Metadata::try_from(source_schema.field(geom_idx)).unwrap_or_default(),
-    ));
-    let invalid =
-        |e: &dyn std::fmt::Display| arrow_schema::ArrowError::InvalidArgumentError(e.to_string());
-    // Sized up front, so the coordinate buffers never grow by doubling: this
-    // runs once per level batch and per shared geometry pool (#852). A nested
-    // collection is flattened once per pass and dropped after its row, so a
-    // batch of them never holds a second copy of its coordinates.
-    let mut capacity = GeometryCapacity::new_empty();
-    for g in geoms {
-        with_member(g.borrow(), |m| capacity.add_geometry(Some(m))).map_err(|e| invalid(&e))?;
-    }
-    let mut b = GeometryBuilder::with_capacity(typ, capacity).with_prefer_multi(false);
-    for g in geoms {
-        with_member(g.borrow(), |m| b.push_geometry(Some(m))).map_err(|e| invalid(&e))?;
-    }
-    Ok(b.finish().to_array_ref())
-}
-
 /// `f` over `g` as the geometry column holds it: a nested collection
 /// flattened ([`flatten_nested_collections`]) for the call only.
-fn with_member<R>(g: &Geometry<f64>, f: impl FnOnce(&Geometry<f64>) -> R) -> R {
+pub(super) fn with_member<R>(g: &Geometry<f64>, f: impl FnOnce(&Geometry<f64>) -> R) -> R {
     match flatten_nested_collections(g) {
-        Some(flat) => {
-            #[cfg(test)]
-            let _live = geometry_column_tests::LiveFlat::enter();
-            f(&flat)
-        }
+        Some(flat) => f(&flat),
         None => f(g),
-    }
-}
-
-#[cfg(test)]
-mod geometry_column_tests {
-    use super::*;
-    use std::cell::Cell;
-
-    thread_local! {
-        /// Flattened collections alive now, and the most at once.
-        static LIVE_FLAT: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-    }
-
-    /// Counts one flattened collection alive while it is held.
-    pub(super) struct LiveFlat;
-
-    impl LiveFlat {
-        pub(super) fn enter() -> Self {
-            LIVE_FLAT.with(|c| {
-                let (live, peak) = c.get();
-                c.set((live + 1, peak.max(live + 1)));
-            });
-            Self
-        }
-    }
-
-    impl Drop for LiveFlat {
-        fn drop(&mut self) {
-            LIVE_FLAT.with(|c| {
-                let (live, peak) = c.get();
-                c.set((live - 1, peak));
-            });
-        }
-    }
-
-    /// Codex review C1: a batch of nested collections is flattened one row
-    /// at a time, not held flattened while the whole column fills.
-    #[test]
-    fn a_batch_of_nested_collections_holds_one_flattened_row_at_a_time() {
-        let schema = Schema::new(vec![mixed_geometry_field("geometry", Default::default())]);
-        let p = |x: f64| Geometry::Point(geo::Point::new(x, 0.0));
-        let gc = |members| Geometry::GeometryCollection(geo::GeometryCollection::new_from(members));
-        let geoms: Vec<Geometry<f64>> = (0..100)
-            .map(|i| gc(vec![p(f64::from(i)), gc(vec![p(1.0), p(2.0)])]))
-            .collect();
-        LIVE_FLAT.with(|c| c.set((0, 0)));
-        build_geometry_column(&schema, 0, &geoms).unwrap();
-        assert_eq!(LIVE_FLAT.with(Cell::get), (0, 1));
-    }
-
-    /// The geometry column is sized from its geometries up front, so its
-    /// buffers never grow by doubling. A
-    /// level batch and the shared geometry pool (#852) both build here, once
-    /// per batch, and doubling was 4-30% of pass 2's allocation churn.
-    #[test]
-    fn the_geometry_column_holds_no_spare_capacity() {
-        let schema = Schema::new(vec![mixed_geometry_field("geometry", Default::default())]);
-        let geoms: Vec<Geometry<f64>> = (0..1000)
-            .map(|i| {
-                let x = f64::from(i);
-                match i % 3 {
-                    0 => Geometry::Point(geo::Point::new(x, 1.0)),
-                    1 => Geometry::LineString(geo::LineString::from(vec![
-                        (x, 0.0),
-                        (x + 1.0, 1.0),
-                        (x + 2.0, 0.5),
-                    ])),
-                    _ => Geometry::Polygon(geo::Polygon::new(
-                        geo::LineString::from(vec![
-                            (x, 0.0),
-                            (x + 1.0, 0.0),
-                            (x + 1.0, 1.0),
-                            (x, 0.0),
-                        ]),
-                        vec![],
-                    )),
-                }
-            })
-            .collect();
-        // A nested collection among them is flattened in place.
-        let mut geoms = geoms;
-        geoms[500] = Geometry::GeometryCollection(geo::GeometryCollection::new_from(vec![
-            Geometry::GeometryCollection(geo::GeometryCollection::new_from(vec![
-                Geometry::Point(geo::Point::new(1.0, 2.0)),
-                Geometry::Point(geo::Point::new(3.0, 4.0)),
-            ])),
-            Geometry::Point(geo::Point::new(5.0, 6.0)),
-        ]));
-        let column = build_geometry_column(&schema, 0, &geoms).unwrap();
-        let flat: Vec<Geometry<f64>> = geoms
-            .iter()
-            .map(|g| flatten_nested_collections(g).unwrap_or_else(|| g.clone()))
-            .collect();
-        let typ = GeometryType::new(Default::default());
-        let capacity = GeometryCapacity::from_geometries(flat.iter().map(Some)).unwrap();
-        let mut exact = GeometryBuilder::with_capacity(typ, capacity).with_prefer_multi(false);
-        exact.extend_from_iter(flat.iter().map(Some));
-        let exact = exact.finish().to_array_ref();
-        assert_eq!(column.as_ref(), exact.as_ref(), "the same geometries");
-        assert_eq!(
-            column.get_buffer_memory_size(),
-            exact.get_buffer_memory_size(),
-            "bytes held by the built column against one sized up front"
-        );
     }
 }
 
@@ -6523,7 +6853,7 @@ pub(super) fn validate_cluster_schema(
     {
         return Err(ConvertError::PointCountColumnPresent);
     }
-    validate_rollup_columns(schema, options, true)
+    validate_rollup_columns(descriptor, options, true)
 }
 
 /// The rollup half of [`validate_cluster_schema`], which a pyramid cell band
@@ -6533,10 +6863,11 @@ pub(super) fn validate_cluster_schema(
 /// must not already be taken; a cell table drops them and skips that check.
 /// Returns the accumulate columns' indices.
 pub(super) fn validate_rollup_columns(
-    schema: &Schema,
+    descriptor: &crate::resolved_schema::ResolvedSchema,
     options: &ConvertOptions,
     keeps_source_columns: bool,
 ) -> Result<Vec<usize>, ConvertError> {
+    let schema = descriptor.schema();
     let mut indices = Vec::with_capacity(options.accumulate.len());
     for spec in &options.accumulate {
         let idx =
@@ -6548,7 +6879,7 @@ pub(super) fn validate_rollup_columns(
         let dt = schema.field(idx).data_type();
         if !is_numeric_type(dt) {
             return Err(ConvertError::AccumulateColumnNotNumeric {
-                name: spec.column.clone(),
+                name: descriptor.data_name(&spec.column),
                 data_type: format!("{dt:?}"),
             });
         }
@@ -6556,7 +6887,7 @@ pub(super) fn validate_rollup_columns(
     }
     if let Some(name) = &options.cluster_categories {
         let problem = |problem: String| ConvertError::ClusterCategoriesColumn {
-            name: name.clone(),
+            name: descriptor.data_name(name),
             problem,
         };
         let idx = schema
@@ -6609,15 +6940,26 @@ fn is_numeric_type(dt: &DataType) -> bool {
 }
 
 /// The writer source schema with the trailing `point_count` INT64 NOT NULL
-/// column appended (clustering enabled).
+/// column appended (clustering enabled), and each accumulate column in the
+/// type of its aggregate ([`AccumulateOp::output_type`]).
+///
+/// [`AccumulateOp::output_type`]: super::cluster::AccumulateOp::output_type
 ///
 /// With `--cluster-categories` (#827), one nullable INT64 count column per
 /// category slot follows it, in slot order.
 pub(super) fn append_point_count_field(
     schema: &Schema,
+    options: &ConvertOptions,
     categories: Option<&ClusterCategories>,
 ) -> Schema {
     let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    // The last of several specs on a column is the one written.
+    for spec in &options.accumulate {
+        if let Some((i, source)) = schema.column_with_name(&spec.column) {
+            let data_type = spec.op.output_type(source.data_type());
+            fields[i] = Arc::new(source.clone().with_data_type(data_type));
+        }
+    }
     fields.push(Arc::new(Field::new(
         POINT_COUNT_COLUMN,
         DataType::Int64,
@@ -6636,18 +6978,19 @@ pub(super) fn append_point_count_field(
 /// Append the `point_count` column to a level batch and overwrite the
 /// accumulate columns for clustered rows (Q4).
 ///
-/// - `batch`: the level batch built by [`build_level_batch`] (base schema).
-/// - `out_schema`: base schema + trailing `point_count` field.
+/// - `batch`: the rows of one read batch (base schema).
+/// - `out_schema`: base schema, its accumulate columns in the type of their
+///   aggregates, + trailing `point_count` field.
 /// - `global_indices`: per batch row, the source-row index used as the
 ///   cluster-table key.
 /// - `table`: the level's cluster table; `None` at the canonical level (all
-///   singletons — every column passes through verbatim, count = 1).
+///   singletons — every value passes through verbatim, count = 1).
 /// - `acc_cols`: schema indices of the accumulate columns (parallel to the
 ///   aggregates in each [`ClusterEntry`]).
 ///
 /// Singleton rows (absent from the table) keep every source value; only
 /// non-singleton winners have `point_count > 1` and rewritten aggregates.
-/// Aggregates are computed in `f64`; written back in the column's original
+/// Aggregates are computed in `f64`; written in the column's `out_schema`
 /// type (integer columns round to nearest — relevant for `mean`).
 ///
 /// `category_col` is the `--cluster-categories` source column (#827): the
@@ -6658,7 +7001,7 @@ pub(super) fn apply_cluster_columns(
     batch: RecordBatch,
     out_schema: &Schema,
     global_indices: &[usize],
-    table: Option<&HashMap<usize, ClusterEntry>>,
+    table: Option<&ClusterTable>,
     (acc_cols, category_col): (&[usize], Option<usize>),
 ) -> Result<RecordBatch, ConvertError> {
     use arrow_array::Int64Array;
@@ -6666,23 +7009,32 @@ pub(super) fn apply_cluster_columns(
     debug_assert_eq!(batch.num_rows(), global_indices.len());
     let mut columns: Vec<Arc<dyn Array>> = batch.columns().to_vec();
 
+    for &col_idx in acc_cols {
+        columns[col_idx] =
+            arrow_cast::cast(&columns[col_idx], out_schema.field(col_idx).data_type())?;
+    }
+
+    let mut cursor = 0;
+    let clusters: Vec<Option<ClusterEntry<'_>>> = global_indices
+        .iter()
+        .map(|&g| table.and_then(|t| t.find(g, &mut cursor).map(|slot| t.entry(slot))))
+        .collect();
+
     // Overwrite accumulate columns for clustered rows.
-    if let Some(table) = table {
-        for (s, &col_idx) in acc_cols.iter().enumerate() {
-            let overrides: Vec<Option<f64>> = global_indices
-                .iter()
-                .map(|g| table.get(g).and_then(|e| e.aggregates[s]))
-                .collect();
-            if overrides.iter().any(|o| o.is_some()) {
-                columns[col_idx] = overwrite_numeric_column(&columns[col_idx], &overrides)?;
-            }
+    for (s, &col_idx) in acc_cols.iter().enumerate() {
+        let overrides: Vec<Option<f64>> = clusters
+            .iter()
+            .map(|c| c.and_then(|e| e.aggregates[s]))
+            .collect();
+        if overrides.iter().any(|o| o.is_some()) {
+            columns[col_idx] = overwrite_numeric_column(&columns[col_idx], &overrides)?;
         }
     }
 
     // Append point_count (1 for singletons / non-points / canonical rows).
-    let counts: Vec<i64> = global_indices
+    let counts: Vec<i64> = clusters
         .iter()
-        .map(|g| table.and_then(|t| t.get(g)).map_or(1, |e| e.point_count))
+        .map(|c| c.map_or(1, |e| e.point_count))
         .collect();
     columns.push(Arc::new(Int64Array::from(counts)));
     if let Some(col) = category_col {
@@ -6690,8 +7042,7 @@ pub(super) fn apply_cluster_columns(
             &batch,
             &out_schema.fields()[columns.len()..],
             col,
-            global_indices,
-            table,
+            &clusters,
         );
         columns.extend(slots);
     }
@@ -6705,8 +7056,7 @@ fn category_count_columns(
     batch: &RecordBatch,
     slot_fields: &[Arc<Field>],
     col: usize,
-    global_indices: &[usize],
-    table: Option<&HashMap<usize, ClusterEntry>>,
+    clusters: &[Option<ClusterEntry<'_>>],
 ) -> Vec<Arc<dyn Array>> {
     use arrow_array::builder::Int64Builder;
     use arrow_array::cast::AsArray;
@@ -6734,12 +7084,12 @@ fn category_count_columns(
     // copy of every column (review: 16 B/row/slot on top of the arrays).
     let mut builders: Vec<Int64Builder> = slot_fields
         .iter()
-        .map(|_| Int64Builder::with_capacity(global_indices.len()))
+        .map(|_| Int64Builder::with_capacity(clusters.len()))
         .collect();
     let mut singleton = [(0u32, 1i64)];
-    for (row, g) in global_indices.iter().enumerate() {
-        let counts: &[(u32, i64)] = match table.and_then(|t| t.get(g)) {
-            Some(e) if !e.categories.as_slice().is_empty() => e.categories.as_slice(),
+    for (row, cluster) in clusters.iter().enumerate() {
+        let counts: &[(u32, i64)] = match cluster {
+            Some(e) if !e.categories.is_empty() => e.categories,
             _ => match value_at(row)
                 .and_then(|v| slot_of.get(v).copied())
                 .or(other)
@@ -6881,24 +7231,164 @@ pub(super) fn validate_coalesce_schema(
 /// appended only when clustering / coalescing are enabled, so they are reserved
 /// only in those modes — mirroring [`validate_cluster_schema`] /
 /// [`validate_coalesce_schema`].
-fn reserved_output_columns(options: &ConvertOptions) -> Vec<&'static str> {
-    let mut names = vec![LEVEL_COLUMN, super::writer::INPUT_ROW_COLUMN];
-    if options.cluster {
-        names.push(POINT_COUNT_COLUMN);
+/// Whether `name` is a property column the convert writes itself rather
+/// than reads from the input: `point_count` and the `COL:value` category
+/// counts under clustering, `coalesced_count` under line coalescing. The
+/// property selection picks input columns, so it does not decide these.
+pub(crate) fn writes_property(options: &ConvertOptions, name: &str) -> bool {
+    (options.cluster && name == POINT_COUNT_COLUMN)
+        || writes_category_count(options, name)
+        || (options.coalesce_lines && name == COALESCED_COUNT_COLUMN)
+}
+
+/// Whether `name` is a `COL:value` count column of `--cluster-categories
+/// COL` (#827). Which values exist is known only from the data.
+pub(crate) fn writes_category_count(options: &ConvertOptions, name: &str) -> bool {
+    options.cluster
+        && options
+            .cluster_categories
+            .as_deref()
+            .is_some_and(|column| is_category_count(column, name))
+}
+
+/// Whether `name` is spelled `COL:value` for `column`.
+pub(crate) fn is_category_count(column: &str, name: &str) -> bool {
+    name.strip_prefix(column)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// The columns and renames of the overview that converting `source` under
+/// `options` will write, from its footer alone, with the options as the
+/// convert ends up using them (#949). The steps are the convert's own, in its
+/// order: selection, coalescing, reserved-name renames, appended columns.
+///
+/// The `--cluster-categories` counts are missing, as their labels come from
+/// the data ([`writes_category_count`]). `None` when the input has no
+/// geometry column, which the convert reports itself.
+pub(crate) fn predicted_overview(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+) -> Result<Option<(crate::resolved_schema::ResolvedSchema, ConvertOptions)>, ConvertError> {
+    let file_schema = source.file_schema()?;
+    let resolved = source.resolved_schema()?;
+    let Some(geom_idx) = resolved.geometry_index() else {
+        return Ok(None);
+    };
+    let options = &with_file_names(source, options)?;
+    let any_own = (file_schema.fields().iter()).any(|f| super::levels::is_own_column(f));
+    let input_schema = if options.properties.is_identity() && !any_own {
+        file_schema
+    } else {
+        let knobs = knob_columns(options, &file_schema);
+        let keep = options
+            .properties
+            .resolve(&file_schema, geom_idx, &knobs, &mut |_| {})?;
+        Arc::new(file_schema.project(&keep)?)
+    };
+    let mut options = options.clone();
+    options.coalesce_lines &= coalescing_inert(&options).is_none();
+    let input = resolved.transformed(input_schema, &[]);
+    let (schema, renames) = resolve_reserved_column_collisions(&input, &mut options);
+    let renamed = input.transformed(schema, &renames);
+    let Some(geom_idx) = renamed.geometry_index() else {
+        return Ok(None);
+    };
+    let geom_field = Arc::new(renamed.schema().field(geom_idx).clone());
+    let (_, _, out) = level_schemas(&renamed, geom_field, &options, None);
+    Ok(Some((input.transformed(Arc::new(out), &renames), options)))
+}
+
+/// The three writer schemas: `source` (base), `cluster` (+ `point_count` when
+/// clustering, Q4), and `out` (+ `coalesced_count` when coalescing, Q3).
+pub(super) fn level_schemas(
+    descriptor: &crate::resolved_schema::ResolvedSchema,
+    geom_out_field: Arc<Field>,
+    options: &ConvertOptions,
+    categories: Option<&ClusterCategories>,
+) -> (Schema, Schema, Schema) {
+    let source_schema = build_source_schema(descriptor, geom_out_field);
+    let cluster_schema = if options.cluster {
+        append_point_count_field(&source_schema, options, categories)
+    } else {
+        source_schema.clone()
+    };
+    let out_schema = if options.coalesce_lines {
+        append_coalesced_count_field(&cluster_schema)
+    } else {
+        cluster_schema.clone()
+    };
+    (source_schema, cluster_schema, out_schema)
+}
+
+/// The name an output of `options` takes that a source column `name` would
+/// collide with, whatever its case.
+fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
+    let counts = [
+        (options.cluster, POINT_COUNT_COLUMN),
+        (options.coalesce_lines, COALESCED_COUNT_COLUMN),
+    ];
+    let counts = || counts.into_iter().filter(|c| c.0).map(|c| c.1);
+    if let Some(name) = [
+        LEVEL_COLUMN,
+        super::levels::INPUT_ROW_COLUMN,
+        super::levels::EXTENT_COLUMN,
+        super::levels::LEVELS_COLUMN,
+    ]
+    .into_iter()
+    .chain(counts())
+    .find(|r| name.eq_ignore_ascii_case(r))
+    {
+        return Some(name);
     }
-    if options.coalesce_lines {
-        names.push(COALESCED_COUNT_COLUMN);
+    fn after<'n>(name: &'n str, prefix: &str) -> Option<&'n str> {
+        let (head, rest) = name.split_at_checked(prefix.len())?;
+        head.eq_ignore_ascii_case(prefix).then_some(rest)
     }
-    names
+    let attribute = after(name, super::levels::ATTRIBUTE_PREFIX)?;
+    let of = |column: &str| after(attribute, column).map(|rest| rest.trim_start_matches('_'));
+    let taken = counts().any(|c| attribute.eq_ignore_ascii_case(c))
+        || options.cluster
+            && ((options.accumulate.iter()).any(|a| of(&a.column) == Some(""))
+                || (options.cluster_categories.as_deref())
+                    .is_some_and(|c| of(c).is_some_and(|rest| rest.starts_with(':'))));
+    taken.then_some("levels_*")
+}
+
+/// Warn of each of the `renames` that the run's output shows. The overview of
+/// a `temporary` run is gone at its end, and its tiles name a column as the
+/// input does, unless a count of ours or a second column has that name.
+pub(super) fn warn_renames(
+    renames: &[(String, String)],
+    options: &ConvertOptions,
+    temporary: bool,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) {
+    for (old, new) in renames {
+        let Some(reserved) = reserved_as(options, old) else {
+            continue;
+        };
+        let shared = || renames.iter().filter(|(o, _)| o.eq_ignore_ascii_case(old));
+        let shown = [POINT_COUNT_COLUMN, COALESCED_COUNT_COLUMN].contains(&reserved)
+            || shared().count() > 1;
+        if temporary && !shown {
+            continue;
+        }
+        diagnostics.warn(format!(
+            "input column {old:?} collides with the reserved overview column \
+             {reserved:?}; renaming the input column to {new:?} in \
+             the output (the reserved {reserved:?} column is authoritative)"
+        ));
+    }
 }
 
 /// Rename any input column that collides (case-insensitively) with a reserved
 /// overview output column, so real-world data whose properties happen to be
 /// named `level` (Overture buildings' floor number), `LEVEL` (admin data),
 /// `point_count`, etc. converts instead of being rejected (#288). Each
-/// colliding column is renamed by appending `_`, looping until the name is
-/// unique against both the existing columns and the reserved names. The
-/// reserved output column stays authoritative.
+/// colliding column is renamed by appending `_` (a `levels_*` one by
+/// prepending it), looping until the name is unique against both the existing
+/// columns and the reserved names ([`reserved_as`]). The reserved output
+/// column stays authoritative.
 ///
 /// The rename is metadata-only and **order-preserving** — type, nullability,
 /// and field metadata are kept, and columns are not reordered — so every
@@ -6906,22 +7396,16 @@ fn reserved_output_columns(options: &ConvertOptions) -> Vec<&'static str> {
 /// positionally) stays valid against the raw input. Any by-name option that
 /// referenced a renamed column (`sort_key`, `class_ranking.column`,
 /// `accumulate[].column`) is rewritten in `options` to the new name so it still
-/// resolves. Each rename is recorded in the diagnostics sink.
+/// resolves.
 ///
 /// Returns the rewritten schema and the applied `(old, new)` renames.
+/// [`warn_renames`] reports them.
 pub(super) fn resolve_reserved_column_collisions(
     descriptor: &crate::resolved_schema::ResolvedSchema,
     options: &mut ConvertOptions,
-    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (SchemaRef, Vec<(String, String)>) {
     let input_schema = descriptor.schema();
-    let reserved = reserved_output_columns(options);
-    let match_reserved = |name: &str| -> Option<&'static str> {
-        reserved
-            .iter()
-            .copied()
-            .find(|r| name.eq_ignore_ascii_case(r))
-    };
+    let match_reserved = |name: &str| reserved_as(options, name);
 
     let mut taken: HashSet<String> = input_schema
         .fields()
@@ -6939,19 +7423,19 @@ pub(super) fn resolve_reserved_column_collisions(
         };
         // Append `_` until the candidate collides with no existing column and
         // no reserved name. `_` can never introduce a `geom`/`geometry`
-        // substring, so geometry detection stays unaffected.
-        let mut candidate = format!("{name}_");
+        // substring, so geometry detection stays unaffected. A leading one
+        // takes a name out of `levels_*`, where the category labels, and so
+        // the names, are not known yet.
+        let mut candidate = match reserved_name {
+            "levels_*" => format!("_{name}"),
+            _ => format!("{name}_"),
+        };
         while taken.contains(&candidate.to_ascii_lowercase())
             || match_reserved(&candidate).is_some()
         {
             candidate.push('_');
         }
         taken.insert(candidate.to_ascii_lowercase());
-        diagnostics.warn(format!(
-            "input column {name:?} collides with the reserved overview column \
-             {reserved_name:?}; renaming the input column to {candidate:?} in \
-             the output (the reserved {reserved_name:?} column is authoritative)"
-        ));
         renames.push((name.to_string(), candidate.clone()));
         new_fields.push(Arc::new(
             Field::new(candidate, field.data_type().clone(), field.is_nullable())
@@ -6966,42 +7450,53 @@ pub(super) fn resolve_reserved_column_collisions(
     // A by-name option that pointed at a renamed column must follow the rename,
     // or a supported invocation (`--sort-key level`) would fail with
     // `*ColumnMissing` (or, for coalesce grouping, panic) downstream.
-    let remap = |col: &str| -> Option<String> {
-        renames
-            .iter()
-            .find(|(old, _)| col.eq_ignore_ascii_case(old))
-            .map(|(_, new)| new.clone())
-    };
-    if let Some(new) = options.sort_key.as_deref().and_then(remap) {
-        options.sort_key = Some(new);
-    }
-    if let Some(cr) = options.class_ranking.as_mut() {
-        if let Some(new) = remap(&cr.column) {
-            cr.column = new;
-        }
-    }
-    for spec in &mut options.accumulate {
-        if let Some(new) = remap(&spec.column) {
-            spec.column = new;
-        }
-    }
-    if let Some(new) = options.cluster_categories.as_deref().and_then(remap) {
-        options.cluster_categories = Some(new);
-    }
+    let remap =
+        |col: &str| -> Option<String> { rename_of(&renames, col).map(|(_, new)| new.clone()) };
     // #364: the motivating ladder column is literally named `level` (#359's
     // reporter and #364's are the same dataset), so a ladder is the
     // single most likely option to name a reserved column.
-    if let Some(spec) = options.entry_zoom.as_mut() {
-        if let Some(new) = remap(&spec.column) {
-            spec.column = new;
+    rename_option_columns(options, &remap);
+
+    let mut metadata = input_schema.metadata().clone();
+    for (_, json) in (metadata.iter_mut()).filter(|(key, _)| key.eq_ignore_ascii_case("geo")) {
+        if let Some(renamed) = rename_geo_columns(json, &renames) {
+            *json = renamed;
         }
     }
-
-    let schema = Arc::new(Schema::new_with_metadata(
-        new_fields,
-        input_schema.metadata().clone(),
-    ));
+    let schema = Arc::new(Schema::new_with_metadata(new_fields, metadata));
     (schema, renames)
+}
+
+/// The entry of `renames` that an option's `name` means: its own, else the one
+/// that differs only in case.
+pub(super) fn rename_of<'a>(
+    renames: &'a [(String, String)],
+    name: &str,
+) -> Option<&'a (String, String)> {
+    let any_case = || {
+        let mut found = (renames.iter()).filter(|(old, _)| name.eq_ignore_ascii_case(old));
+        found.next().filter(|_| found.next().is_none())
+    };
+    (renames.iter())
+        .find(|(old, _)| name == old)
+        .or_else(any_case)
+}
+
+/// The `geo` key `json` with its columns under their new names, so that what
+/// it says of one is still found. `None`: it is not a GeoParquet key.
+fn rename_geo_columns(json: &str, renames: &[(String, String)]) -> Option<String> {
+    let mut geo: serde_json::Value = serde_json::from_str(json).ok()?;
+    let columns = geo.get_mut("columns")?.as_object_mut()?;
+    for (old, new) in renames {
+        if let Some(entry) = columns.remove(old) {
+            columns.insert(new.clone(), entry);
+        }
+    }
+    let primary = geo["primary_column"].as_str();
+    if let Some((_, new)) = renames.iter().find(|(old, _)| primary == Some(old)) {
+        geo["primary_column"] = new.as_str().into();
+    }
+    Some(geo.to_string())
 }
 
 /// The writer schema with the trailing `coalesced_count` INT32 NOT NULL
@@ -7014,21 +7509,6 @@ pub(super) fn append_coalesced_count_field(schema: &Schema) -> Schema {
         false,
     )));
     Schema::new(fields)
-}
-
-/// Append the `coalesced_count` column to a level batch: chain reps take
-/// their member count from `table`; every other row (non-lines, unmerged
-/// lines, canonical rows — `table` is `None` there) carries `1`.
-pub(super) fn apply_coalesced_count(
-    batch: RecordBatch,
-    out_schema: &Schema,
-    global_indices: &[usize],
-    table: Option<&CoalesceTable>,
-) -> Result<RecordBatch, ConvertError> {
-    debug_assert_eq!(batch.num_rows(), global_indices.len());
-    let mut columns: Vec<Arc<dyn Array>> = batch.columns().to_vec();
-    columns.push(coalesced_count_column(global_indices, table));
-    Ok(RecordBatch::try_new(Arc::new(out_schema.clone()), columns)?)
 }
 
 /// The `coalesced_count` column for rows `global_indices`: a chain rep's
@@ -7130,7 +7610,8 @@ impl GroupInterner {
 /// candidate count — `budget(L) = num_lines / drop_rate^(finest − L)`, with
 /// the same [`MIN_DENSITY_LEVEL_FEATURES`](super::assign) floor and
 /// spatial-fairness gamma — so coalescing does not bypass the mid-zoom cap
-/// the budget was calibrated for. Deterministic; shared verbatim by both
+/// the budget was calibrated for. `finest` is the level thinning counts from
+/// ([`ConvertOptions::thinning_level`]). Deterministic; shared verbatim by both
 /// pipelines (and the streaming counting pass) so their outputs and hints
 /// stay identical.
 pub(super) fn coalesce_level_chains<'e>(
@@ -7138,7 +7619,6 @@ pub(super) fn coalesce_level_chains<'e>(
     level: usize,
     finest: usize,
     gsd_m: f64,
-    crs: Crs,
     options: &ConvertOptions,
 ) -> Vec<super::coalesce::CoalescedLine<'e>> {
     // #745: the chain budget thins lines, so it follows the budget's line
@@ -7159,7 +7639,6 @@ pub(super) fn coalesce_level_chains<'e>(
     coalesce_level_lines_with(
         lines,
         gsd_m,
-        crs,
         &options.assign,
         &CoalesceParams {
             snap_gsd_factor: options.coalesce_snap,
@@ -7176,26 +7655,20 @@ pub(super) fn coalesce_level_chains<'e>(
 /// drop gate). Also returns the level's PRE-simplification chain count — the
 /// streaming engine's `level_row_hint` for the level.
 ///
-/// The two used to come from two separate runs of the whole chain stage: the
-/// hint from a count-only pass in `resolve_winner_tables` (which needs it
-/// before it can plan the levels at all), the table from a second pass in
-/// `build_pass2_coalesce_tables`. On a 1.5M-line fixture the counting pass
-/// alone was 53 s of a 79 s run (#570). Returning both from one run keeps the
-/// hint bit-for-bit what the count-only pass produced — `chains.len()`,
-/// counted BEFORE the simplify drops the table applies.
+/// Both come from one run of the chain stage (#570). The hint is
+/// `chains.len()`, counted BEFORE the simplify drops the table applies.
 pub(super) fn build_level_coalesce_table_and_hint(
     lines: &ExactChains<'_>,
     level: usize,
     finest: usize,
     gsd_m: f64,
-    crs: Crs,
     options: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (CoalesceTable, usize) {
     use rayon::prelude::*;
 
     let t_chains = Instant::now();
-    let chains = coalesce_level_chains(lines, level, finest, gsd_m, crs, options);
+    let chains = coalesce_level_chains(lines, level, finest, gsd_m, options);
     let chain_secs = t_chains.elapsed().as_secs_f64();
     let hint = chains.len();
     let t_simplify = Instant::now();
@@ -7215,7 +7688,7 @@ pub(super) fn build_level_coalesce_table_and_hint(
     let table: CoalesceTable = chains
         .into_par_iter()
         .filter_map(|chain| {
-            match simplify_for_level(&chain.geom, gsd_m, crs, &options.simplify, diagnostics) {
+            match simplify_for_level(&chain.geom, gsd_m, &options.simplify, diagnostics) {
                 Simplified::Keep(g) => Some((
                     chain.rep,
                     (ChainGeometry::new(Some(Box::new(g))), chain.count),
@@ -7237,39 +7710,65 @@ pub(super) fn build_level_coalesce_table_and_hint(
     (table, hint)
 }
 
-/// The retained-geometry limb of the coalescing memory guard (#449), in
-/// bytes: `coalesce_max_level_rows ×`
-/// [`COALESCE_NOMINAL_BYTES_PER_LINE`]. Saturating, so
-/// `coalesce_max_level_rows: usize::MAX` ("never guard") does not wrap into
-/// a ceiling of zero.
-pub(super) fn coalesce_max_geom_bytes(options: &ConvertOptions) -> u64 {
-    (options.coalesce_max_level_rows as u64).saturating_mul(COALESCE_NOMINAL_BYTES_PER_LINE)
+/// The coalescing memory guard (#449): what the candidate lines may reach
+/// before joining is skipped.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CoalesceGuard {
+    /// Lines: [`ConvertOptions::coalesce_ceiling`], never above what one
+    /// level's chaining can index ([`super::coalesce::MAX_CHAIN_LINES`]), so
+    /// `usize::MAX` ("never guard") skips coalescing on a larger input
+    /// instead of panicking in the join.
+    max_rows: usize,
+    /// The geometry those lines retain: the ceiling ×
+    /// [`COALESCE_NOMINAL_BYTES_PER_LINE`], saturating.
+    max_bytes: u64,
+    /// The memory the join must fit once the lines pass
+    /// [`BOUNDED_COALESCE_MAX_LEVEL_ROWS`]; `None` when the caller named the
+    /// ceiling (#964).
+    memory: Option<u64>,
 }
 
-/// The line-count limb of the coalescing memory guard:
-/// `coalesce_max_level_rows`, never above what one level's chaining can index
-/// ([`super::coalesce::MAX_CHAIN_LINES`]), so `usize::MAX` ("never guard")
-/// skips coalescing on a larger input instead of panicking in the join.
-pub(super) fn coalesce_max_rows(options: &ConvertOptions) -> usize {
-    options
-        .coalesce_max_level_rows
-        .min(super::coalesce::MAX_CHAIN_LINES)
+impl CoalesceGuard {
+    pub(super) fn new(options: &ConvertOptions, budget: &super::memory::MemoryBudget) -> Self {
+        let ceiling = options.coalesce_ceiling();
+        Self {
+            max_rows: ceiling.min(super::coalesce::MAX_CHAIN_LINES),
+            max_bytes: (ceiling as u64).saturating_mul(COALESCE_NOMINAL_BYTES_PER_LINE),
+            memory: options
+                .coalesce_max_level_rows
+                .is_none()
+                .then(|| budget.allowance(options.profile)),
+        }
+    }
+
+    /// The memory limb alone: `(needed, held)` when the join does not fit.
+    fn short_of_memory(&self, lines: usize, bytes: u64) -> Option<(u64, u64)> {
+        let floor = BOUNDED_COALESCE_MAX_LEVEL_ROWS;
+        let small = lines <= floor && bytes <= floor as u64 * COALESCE_NOMINAL_BYTES_PER_LINE;
+        let needed = super::coalesce::chain_stage_price(lines, bytes);
+        self.memory
+            .filter(|&held| !small && needed > held)
+            .map(|held| (needed, held))
+    }
+
+    /// Whether these totals skip coalescing. Every limb only grows with the
+    /// totals, so a scan may stop collecting at the first trip.
+    pub(super) fn trips(&self, lines: usize, bytes: u64) -> bool {
+        lines > self.max_rows
+            || bytes > self.max_bytes
+            || self.short_of_memory(lines, bytes).is_some()
+    }
 }
 
 /// Whether coalescing is effectively active for this conversion: enabled,
-/// and the candidate lines fit the memory guard — **both** limbs of it, the
-/// row count and the geometry bytes those rows retain
-/// ([`coalesce_max_geom_bytes`], #449). Logs when the guard trips (the file
+/// and the candidate lines fit the memory guard — **every** limb of it, the
+/// row count and the geometry bytes those rows retain, and the run's memory
+/// when the ceiling is the default ([`CoalesceGuard`], #449). Logs when the guard trips (the file
 /// still carries the `coalesced_count` column, all 1, and the coalescing
 /// provenance).
-///
-/// Pure in its inputs: both engines evaluate it over the same two totals
-/// (the streaming engine additionally stops *collecting* as soon as the
-/// running totals cross, which is why its totals are still exact — see
-/// [`super::stream`]), so the verdict — and therefore the output — is
-/// identical between them and across read-batch sizes.
 pub(super) fn coalesce_effective(
     options: &ConvertOptions,
+    budget: &super::memory::MemoryBudget,
     num_lines: usize,
     line_bytes: u64,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -7277,17 +7776,27 @@ pub(super) fn coalesce_effective(
     if !options.coalesce_lines {
         return false;
     }
-    let max_bytes = coalesce_max_geom_bytes(options);
-    let max_rows = coalesce_max_rows(options);
-    let rows_over = num_lines > max_rows;
-    let bytes_over = line_bytes > max_bytes;
-    if rows_over || bytes_over {
-        diagnostics.warn(coalesce_skipped_message(
-            num_lines, line_bytes, max_rows, max_bytes,
-        ));
-        return false;
+    let guard = CoalesceGuard::new(options, budget);
+    if !guard.trips(num_lines, line_bytes) {
+        return true;
     }
-    true
+    let (max_rows, max_bytes) = (guard.max_rows, guard.max_bytes);
+    diagnostics.warn(if num_lines > max_rows || line_bytes > max_bytes {
+        coalesce_skipped_message(num_lines, line_bytes, max_rows, max_bytes)
+    } else {
+        let (needed, held) = guard
+            .short_of_memory(num_lines, line_bytes)
+            .unwrap_or_default();
+        format!(
+            "coalescing skipped: joining {num_lines} candidate line(s) needs about {} and this \
+             run may hold {}. Coarse levels keep the lines unjoined. To join them anyway, set \
+             --coalesce-max-level-rows {DEFAULT_COALESCE_MAX_LEVEL_ROWS}, or give the run more \
+             memory (--memory-limit). Output keeps the coalesced_count column (all 1).",
+            human_bytes(needed),
+            human_bytes(held),
+        )
+    });
+    false
 }
 
 /// The "coalescing skipped" warning (pure, so its wording is unit-testable):
@@ -7367,8 +7876,11 @@ pub(super) struct ResolvedEntryZoom {
 /// column is looked up by name (following any #288 rename, since `options` is
 /// already rewritten by then), its values extracted with the same numeric
 /// coercion `--sort-key` uses, and the rungs mapped onto the level plan.
+///
+/// Messages name the column `data_name`.
 pub(super) fn resolve_entry_levels(
     options: &ConvertOptions,
+    data_name: &str,
     column_values: &[Option<f64>],
     level_specs: &[(f64, Option<u8>)],
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -7377,7 +7889,11 @@ pub(super) fn resolve_entry_levels(
         return Ok(None);
     };
     let level_zooms: Vec<Option<u8>> = level_specs.iter().map(|(_, z)| *z).collect();
-    let ladder = build_ladder(spec, column_values, &level_zooms).map_err(|e| {
+    let named = super::ladder::EntryZoomSpec {
+        column: data_name.into(),
+        ..spec.clone()
+    };
+    let ladder = build_ladder(&named, column_values, &level_zooms).map_err(|e| {
         InvalidOption::EntryZoomLadder {
             message: e.to_string(),
         }
@@ -7386,7 +7902,7 @@ pub(super) fn resolve_entry_levels(
     let placed = levels.iter().filter(|l| l.is_some()).count();
     log::info!(
         "[assign] entry-zoom ladder on {:?}: {} rung(s) {:?}; {placed} of {} feature(s) placed",
-        spec.column,
+        data_name,
         ladder.len(),
         ladder.to_map(),
         column_values.len(),
@@ -7398,7 +7914,9 @@ pub(super) fn resolve_entry_levels(
     // the whole premise is that the strongest signal is the smallest geometry.
     // Orthogonal mechanisms, so this warns rather than overriding; the CLI
     // composes them by defaulting `--collapse` on alongside a ladder.
-    if matches!(options.simplify.collapse, CollapseMode::Drop) && options.simplify.factor > 0.0 {
+    if matches!(options.simplify.collapse, CollapseMode::Drop)
+        && options.simplify.factor_for(true) > 0.0
+    {
         diagnostics.warn(
             "[assign] entry-zoom ladder with --collapse off: a laddered feature \
              admitted to a coarse level is still DROPPED there if its geometry \
@@ -7462,7 +7980,6 @@ fn entry_zoom_provenance(
 /// Build informative generalization provenance (§3.5) from the emitted gsds.
 pub(super) fn build_generalization(
     gsds: &[f64],
-    _crs: Crs,
     options: &ConvertOptions,
     ranking: RankingProvenance,
     renames: &[(String, String)],
@@ -7470,10 +7987,8 @@ pub(super) fn build_generalization(
     let levels = gsds
         .iter()
         .map(|&gsd_m| GeneralizationLevel {
-            simplify_tolerance_m: match options.mode {
-                Mode::Duplicating => options.simplify.factor * gsd_m,
-                Mode::Partitioning => 0.0,
-            },
+            // The coarser of the two defaults, which bounds both.
+            simplify_tolerance_m: options.simplify.factor_for(false) * gsd_m,
             thinning_factor: options.assign.polygon_thinning,
             visibility_gate_m: options.assign.polygon_visibility * gsd_m,
             geometry_types: Vec::new(),
@@ -7481,25 +7996,21 @@ pub(super) fn build_generalization(
         .collect();
     Generalization {
         engine: format!("tylertoo {}", env!("CARGO_PKG_VERSION")),
-        // Only when it differs from the default, as `gsd_base`: a default
-        // footer stays byte-identical (#803 refuses a non-default one).
-        line_thinning: (options.assign.line_thinning
-            != super::assign::AssignConfig::default().line_thinning)
+        line_thinning: (options.assign.line_thinning != super::level::UNRECORDED_LINE_THINNING)
             .then_some(options.assign.line_thinning),
         // Only record the base when it deviates from the default: a default run
         // then produces a byte-identical footer to before this knob existed
-        // (the levels[].gsd already imply the default base, §5.2 / Q6).
+        // (the levels[].gsd already imply the default base, §5.2).
         gsd_base: if options.gsd_base == GSD_TILE_BASE {
             None
         } else {
             Some(options.gsd_base)
         },
         levels,
-        // Recorded only when cascading applied (#218, duplicating default):
+        // Recorded only when cascading applied (#218):
         // a --no-cascade run omits the member so its footer stays
-        // byte-identical to pre-cascade output. Partitioning never
-        // simplifies, so it never cascades.
-        cascade: if matches!(options.mode, Mode::Duplicating) && options.simplify.cascade {
+        // byte-identical to pre-cascade output.
+        cascade: if options.simplify.cascade {
             Some(true)
         } else {
             None
@@ -7548,6 +8059,8 @@ pub(super) fn build_generalization(
                 drop_lines: options.density.kinds.lines,
                 drop_polygons: options.density.kinds.polygons,
                 gamma: options.density.gamma,
+                // A setting, like the rest; absent when the options turn it off.
+                tile_target: options.density.active_tile_target(),
                 supercell_gsd_factor: SUPERCELL_GSD_FACTOR,
             })
         } else {
@@ -7559,16 +8072,21 @@ pub(super) fn build_generalization(
             Some(CoalescingProvenance {
                 enabled: true,
                 snap_tolerance_gsd_factor: options.coalesce_snap,
-                // §13.4 (v0.2.0): the junction-continuation threshold and the
+                // §13.4: the junction-continuation threshold and the
                 // per-level candidate ceiling are REQUIRED provenance so the
                 // generalization is reproducible from the file alone.
                 junction_angle: Some(options.coalesce_junction_angle),
-                max_level_rows: Some(options.coalesce_max_level_rows as u64),
+                // The default, not the profile's share of it: the output of a
+                // line set that joins either way is the same under both.
+                max_level_rows: Some(
+                    options
+                        .coalesce_max_level_rows
+                        .unwrap_or(DEFAULT_COALESCE_MAX_LEVEL_ROWS) as u64,
+                ),
                 coalesced_count_column: COALESCED_COUNT_COLUMN.to_string(),
                 // Known only once the chain tables are built, which happens
                 // after the writer (and so this block) exists: pass 2 fills
-                // it in via `record_coalesce_merged` before the footer is
-                // written.
+                // it in before the footer is written.
                 merged: None,
             })
         } else {
@@ -7576,24 +8094,7 @@ pub(super) fn build_generalization(
         },
         // Recorded only when clustering was applied; a non-clustered run emits
         // a byte-identical footer to before this feature existed.
-        clustering: if options.cluster {
-            Some(ClusteringProvenance {
-                enabled: true,
-                point_count_column: POINT_COUNT_COLUMN.to_string(),
-                accumulated: options
-                    .accumulate
-                    .iter()
-                    .map(|s| AccumulatedColumn {
-                        column: s.column.clone(),
-                        op: s.op.as_str().to_string(),
-                    })
-                    .collect(),
-                // Known only after pass 1; `create_level_writer` fills it in.
-                categories: None,
-            })
-        } else {
-            None
-        },
+        clustering: clustering_provenance(options),
         // #359: record which source columns were moved aside for a reserved
         // overview column, so the export can publish them under the name the
         // caller's data actually had. Absent when nothing collided, keeping
@@ -7611,20 +8112,31 @@ pub(super) fn build_generalization(
         // #541: set by the streaming pipeline only when a zoom ceiling
         // actually truncated the level plan (see `Generalization::zoom_ceiling`).
         zoom_ceiling: None,
+        source_subset: options.shard.is_some(),
     }
+}
+
+/// The footer's clustering block; `None` when clustering is off.
+pub(crate) fn clustering_provenance(options: &ConvertOptions) -> Option<ClusteringProvenance> {
+    options.cluster.then(|| ClusteringProvenance {
+        enabled: true,
+        point_count_column: POINT_COUNT_COLUMN.to_string(),
+        accumulated: options
+            .accumulate
+            .iter()
+            .map(|s| AccumulatedColumn {
+                column: s.column.clone(),
+                op: s.op.as_str().to_string(),
+            })
+            .collect(),
+        // Known only after pass 1; `create_level_writer` fills it in.
+        categories: None,
+    })
 }
 
 /// Whether any chain table joined two or more segments (#379 / #541 review).
 pub(super) fn coalesce_table_merged(table: &CoalesceTable) -> bool {
     table.values().any(|&(_, count)| count > 1)
-}
-
-/// Record the #541-review `merged` flag on a generalization block's
-/// coalescing provenance, when that block is present.
-pub(super) fn record_coalesce_merged(generalization: Option<&mut Generalization>, merged: bool) {
-    if let Some(c) = generalization.and_then(|g| g.coalescing.as_mut()) {
-        c.merged = Some(merged);
-    }
 }
 
 /// Provenance for a categorical class ranking, echoing the map when small.
@@ -7710,33 +8222,6 @@ fn find_confidence_column(
         }
     }
     None
-}
-
-/// Fill each level report's byte sizes by summing its row-group band from the
-/// output file's Parquet footer.
-pub(super) fn fill_level_bytes(
-    output_path: &Path,
-    meta: &super::level::OverviewsMeta,
-    reports: &mut [LevelReport],
-) -> Result<(), ConvertError> {
-    let file = std::fs::File::open(output_path)?;
-    let pmeta = tylertoo_io::read_parquet_metadata(&file)?;
-
-    let mut start = 0usize;
-    for (level, report) in meta.levels.iter().zip(reports.iter_mut()) {
-        let end = level.row_group_end as usize;
-        let mut uncompressed = 0i64;
-        let mut compressed = 0i64;
-        for rg in start..=end {
-            let rgm = pmeta.row_group(rg);
-            uncompressed += rgm.total_byte_size();
-            compressed += rgm.compressed_size();
-        }
-        report.uncompressed_bytes = uncompressed;
-        report.compressed_bytes = compressed;
-        start = end + 1;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -7873,7 +8358,7 @@ mod tests {
         }
         let mut tally = BboxTally::default();
         for f in &features {
-            tally.observe(&f.bbox, Crs::Epsg4326, f.index);
+            tally.observe(&f.bbox, &f.bbox, Crs::Epsg4326, f.index);
         }
         let tallies = tally
             .finish(features.len(), Crs::Epsg4326, &|i| (None, i))
@@ -7906,7 +8391,7 @@ mod tests {
         features.push(point_feature(6, 600.0, 10.0)); // lost, not wrapped
         let mut tally = BboxTally::default();
         for f in &features {
-            tally.observe(&f.bbox, Crs::Epsg4326, f.index);
+            tally.observe(&f.bbox, &f.bbox, Crs::Epsg4326, f.index);
         }
         let t = tally
             .clone()
@@ -7925,7 +8410,12 @@ mod tests {
 
         // Merged chunks keep file order and the cap.
         let mut first = BboxTally::default();
-        first.observe(&[-181.5, 0.0, -181.5, 0.0], Crs::Epsg4326, 0);
+        first.observe(
+            &[-181.5, 0.0, -181.5, 0.0],
+            &[-181.5, 0.0, -181.5, 0.0],
+            Crs::Epsg4326,
+            0,
+        );
         let mut merged = BboxTally::default();
         merged.merge(&first, 0);
         merged.merge(&tally, 10);
@@ -8025,11 +8515,10 @@ mod tests {
     }
 
     /// #650: pass 1 scans each geometry where it lies (`geo_traits` over the
-    /// GeoArrow scalar) instead of building a `geo::Geometry` first. The
-    /// in-place scan must give, bit for bit, what the old path gave: convert
-    /// with `try_to_geometry`, then `scan_feature`.
+    /// GeoArrow scalar). The scan must give, bit for bit, what converting with
+    /// `try_to_geometry` and then calling `scan_feature` gives.
     mod scan_feature_traits_props {
-        use super::super::{scan_feature, scan_feature_traits, FeatureKind};
+        use super::super::{count_vertices, scan_feature, scan_feature_traits, FeatureKind};
         use crate::batch_processor::{visit_geoarrow_array, GeoArrowVisitor};
         use geo::{Geometry, GeometryCollection, LineString, Polygon};
         use geo_traits::to_geo::ToGeoGeometry;
@@ -8054,8 +8543,13 @@ mod tests {
                 WkbType::default(),
             ));
             let item = array.value(0).expect("test WKB parses");
-            let old = item.try_to_geometry().and_then(|g| scan_feature(&g));
-            (bits(old), bits(scan_feature_traits(&item)))
+            let converted = item.try_to_geometry();
+            let new = scan_feature_traits(&item);
+            if let (Some(g), Some((.., vertices))) = (&converted, new) {
+                assert_eq!(vertices, count_vertices(g) as u64);
+            }
+            let old = converted.and_then(|g| scan_feature(&g));
+            (bits(old), bits(new.map(|(k, b, _)| (k, b))))
         }
 
         /// geozero, not `crate::wkb`: the strategies generate polygons with an
@@ -8203,7 +8697,10 @@ mod tests {
                         message: e.to_string(),
                     })?;
                     let old = g.try_to_geometry().and_then(|g| scan_feature(&g));
-                    out.push((bits(old), bits(scan_feature_traits(&g))));
+                    out.push((
+                        bits(old),
+                        bits(scan_feature_traits(&g).map(|(k, b, _)| (k, b))),
+                    ));
                 }
                 Ok(out)
             }
@@ -8500,7 +8997,7 @@ mod tests {
 
     use crate::overview::check::validate_file;
     use crate::overview::level::gsd;
-    use crate::overview::reader::OverviewReader;
+    use crate::overview::levels_support::{near, published_names, Levels};
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use geo::{Geometry, LineString, Point, Polygon};
@@ -8574,14 +9071,14 @@ mod tests {
     /// from the element widths. So capacity slack in that fill — a column
     /// grown by doubling instead of reserved or allocated exactly — fails
     /// here. If it fails, either the fill regressed or the table's columns
-    /// changed and the #543 estimate (its incident cross-check, the preflight
-    /// wording and `docs/guides/scaling.md`) needs
-    /// recalibrating against the new figure.
+    /// changed and the #543 estimate needs recalibrating against the new
+    /// figure.
     #[test]
     fn pass1_bytes_per_row_matches_the_feature_table() {
         const ROWS: usize = 4_096;
         const CHUNK: usize = 1_000; // deliberately not a divisor of ROWS
-        let fill = |sort_key: bool, entry_level: bool| {
+                                    // `skipped` rows precede the first kept one.
+        let fill = |skipped: usize, sort_key: bool, entry_level: bool| {
             let mut table = FeatureTable::new();
             table.try_reserve_exact(ROWS).expect("reserve");
             let mut base = 0;
@@ -8597,7 +9094,7 @@ mod tests {
                         entry_level: None,
                     });
                 }
-                table.append_rebased(&chunk, base);
+                table.append_rebased(&chunk, skipped + base);
                 base += n;
             }
             for pos in 0..ROWS {
@@ -8611,22 +9108,22 @@ mod tests {
             assert_eq!(table.len(), ROWS);
             table.allocated_bytes() as f64 / ROWS as f64
         };
-        let worst = fill(true, true);
+        let worst = fill(1, true, true);
         assert_eq!(
             worst, PASS1_BYTES_PER_ROW as f64,
-            "a table with both optional columns must allocate PASS1_BYTES_PER_ROW"
+            "a table with every optional column must allocate PASS1_BYTES_PER_ROW"
         );
         assert_eq!(PASS1_BYTES_PER_ROW, 42, "the documented #543 figure");
         assert_eq!(
-            fill(true, false),
-            41.0,
+            fill(0, true, false),
+            33.0,
             "a sort key (explicit or auto-detected), no ladder"
         );
-        assert_eq!(fill(false, false), 33.0, "no sort key, no ladder");
+        assert_eq!(fill(0, false, false), 25.0, "no optional column");
         // The preflight must never under-estimate: no fill can cost more.
         for (k, e) in [(false, false), (true, false), (false, true), (true, true)] {
             assert!(
-                fill(k, e) <= PASS1_BYTES_PER_ROW as f64,
+                fill(1, k, e) <= PASS1_BYTES_PER_ROW as f64,
                 "sort_key={k} entry_level={e}"
             );
         }
@@ -8659,9 +9156,179 @@ mod tests {
         Some(MemoryLimit { bytes, source })
     }
 
+    fn message_numbers(text: &str) -> Vec<f64> {
+        text.split(|c: char| !c.is_ascii_digit() && c != '.')
+            .filter_map(|word| word.trim_matches('.').parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn pass1_memory_messages_calculation_matches_verdict() {
+        for (price, rows, source, filtered, coalesce_ceiling) in [
+            (
+                Pass1Price::TABLE,
+                10,
+                MemoryLimitSource::CgroupMax,
+                false,
+                Some(7),
+            ),
+            (
+                Pass1Price::streamed(7, 7),
+                1_000,
+                MemoryLimitSource::CgroupMax,
+                false,
+                None,
+            ),
+            (
+                Pass1Price::TABLE,
+                1_580_000_000,
+                MemoryLimitSource::MemAvailable,
+                true,
+                Some(DEFAULT_COALESCE_MAX_LEVEL_ROWS),
+            ),
+            (
+                Pass1Price::TABLE,
+                u64::MAX / PASS1_BYTES_PER_ROW,
+                MemoryLimitSource::Override,
+                false,
+                None,
+            ),
+            (
+                Pass1Price::TABLE,
+                1_580_000_000,
+                MemoryLimitSource::CgroupHigh,
+                false,
+                Some(123_456),
+            ),
+        ] {
+            let estimate = price.floor(rows);
+            let limit = MemoryLimit {
+                bytes: rows * price.required_per_row / 2,
+                source,
+            };
+            let verdict = pass1_memory_verdict(price, rows, Some(limit), filtered);
+            assert!(
+                matches!(verdict, Pass1MemoryVerdict::Warn { estimated_bytes, .. }
+                | Pass1MemoryVerdict::Exceeds { estimated_bytes, .. } if estimated_bytes == estimate)
+            );
+            let warning =
+                pass1_memory_warn_message(price, rows, estimate, limit, filtered, coalesce_ceiling);
+            let error =
+                pass1_memory_floor_message(price, rows, estimate, limit.bytes, coalesce_ceiling);
+            let sized = |bytes: u64| message_numbers(&human_bytes(bytes));
+            let mut expected = vec![rows as f64, price.bytes_per_row as f64];
+            expected.extend(sized(estimate));
+            expected.push(price.factor);
+            expected.extend(sized(price.recommended_total_bytes(estimate)));
+            expected.extend(sized(limit.bytes));
+            if let Some(ceiling) = coalesce_ceiling {
+                expected.extend([ceiling as f64, COALESCE_NOMINAL_BYTES_PER_LINE as f64]);
+                expected.extend(sized(
+                    (ceiling as u64).saturating_mul(COALESCE_NOMINAL_BYTES_PER_LINE),
+                ));
+            }
+            for message in [&warning, &error] {
+                assert_eq!(message_numbers(message), expected, "{message}");
+                assert_eq!(
+                    message
+                        .split_whitespace()
+                        .find_map(|word| word.parse::<u64>().ok()),
+                    Some(rows),
+                    "the row count must retain integer precision: {message}"
+                );
+                assert!(message.contains(MEMORY_SIZING_DOC), "{message}");
+                assert!(
+                    message.contains(&format!("{SKIP_MEMORY_PREFLIGHT_ENV}=true")),
+                    "{message}"
+                );
+                assert!(!message.contains('—'), "{message}");
+                assert_eq!(
+                    message.contains("--no-coalesce-lines"),
+                    coalesce_ceiling.is_some()
+                );
+            }
+            assert!(warning.contains(limit.source.describe()), "{warning}");
+            assert_eq!(warning.contains("upper bound"), filtered);
+            assert!(
+                error.contains(MemoryLimitSource::CgroupMax.describe()),
+                "{error}"
+            );
+            assert!(error.contains("row count is exact"), "{error}");
+        }
+    }
+
+    #[test]
+    fn pass1_memory_hard_error_renders_calculation() {
+        use crate::error::Classify;
+        let rows = 1_000;
+        let limit = mem_limit(1, MemoryLimitSource::CgroupMax);
+        // #928: the refusal names the price of the path that would have run.
+        for price in [Pass1Price::TABLE, Pass1Price::streamed(7, 1)] {
+            let error = preflight_pass1_memory(
+                price,
+                rows,
+                limit,
+                false,
+                false,
+                None,
+                &crate::diagnostics::Diagnostics::default(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), crate::error::ErrorKind::Resource);
+            let message = error.to_string();
+            for want in [
+                format!("{rows} rows × {} bytes/row =", price.bytes_per_row),
+                format!("for {}; × {} =", price.holds, price.factor),
+            ] {
+                assert!(message.contains(&want), "missing {want:?}: {message}");
+            }
+        }
+    }
+
+    /// #928: a planet buildings plan (2.54B polygon rows, bounded row groups,
+    /// `--save-plan`, the accumulator on) on the streamed path fits a 32 GiB
+    /// host; the table path does not.
+    #[test]
+    fn streamed_planet_buildings_pass_the_preflight_at_32_gib() {
+        use super::super::assign_stream::streamed_bytes_per_row;
+        let rows = 2_540_000_000u64;
+        // `min_levels` 1 + kinds 1 + carriers 4, no line cells, evicted patches.
+        let streamed = Pass1Price::streamed(streamed_bytes_per_row(6, 0, true, true), 2);
+        for source in [
+            MemoryLimitSource::CgroupMax,
+            MemoryLimitSource::MemAvailable,
+        ] {
+            let limit = mem_limit(32 << 30, source);
+            assert_eq!(
+                pass1_memory_verdict(streamed, rows, limit, false),
+                Pass1MemoryVerdict::Fits
+            );
+        }
+        // The table path warns on an advisory figure and refuses a hard one.
+        assert!(matches!(
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                rows,
+                mem_limit(32 << 30, MemoryLimitSource::MemAvailable),
+                false
+            ),
+            Pass1MemoryVerdict::Warn { .. }
+        ));
+        assert!(matches!(
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                rows,
+                mem_limit(32 << 30, MemoryLimitSource::CgroupMax),
+                false
+            ),
+            Pass1MemoryVerdict::Exceeds { .. }
+        ));
+    }
+
     /// #543: the verdict's boundaries — the realistic need
-    /// (floor × [`PASS1_RECOMMENDED_FACTOR`]) over the figure warns; the floor
-    /// strictly over a HARD limit errors; an unknown limit never fails.
+    /// (floor × [`PASS1_RECOMMENDED_FACTOR`]) over the figure warns; the least
+    /// the path can run in strictly over a HARD limit errors; an unknown limit
+    /// never fails.
     #[test]
     fn pass1_memory_verdict_thresholds() {
         let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
@@ -8671,34 +9338,36 @@ mod tests {
         let floor = 10 * PASS1_BYTES_PER_ROW;
         let need = (floor as f64 * PASS1_RECOMMENDED_FACTOR).ceil() as u64;
         assert_eq!(
-            pass1_memory_verdict(10, hard(need), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(need), false),
             Pass1MemoryVerdict::Fits
         );
         assert_eq!(
-            pass1_memory_verdict(10, hard(need - 1), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(need - 1), false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: floor,
                 limit: hard(need - 1).unwrap(),
             }
         );
-        // Floor exactly at the hard limit: still only warns.
+        // The table without its optional columns is what may refuse a run.
+        let required = 10 * FeatureTable::BASE_BYTES_PER_ROW;
+        // Exactly at the hard limit: still only warns.
         assert_eq!(
-            pass1_memory_verdict(10, hard(floor), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(required), false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: floor,
-                limit: hard(floor).unwrap(),
+                limit: hard(required).unwrap(),
             }
         );
         // Strictly over the hard limit: errors.
         assert_eq!(
-            pass1_memory_verdict(10, hard(floor - 1), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(required - 1), false),
             Pass1MemoryVerdict::Exceeds {
                 estimated_bytes: floor,
-                limit_bytes: floor - 1,
+                limit_bytes: required - 1,
             }
         );
         assert_eq!(
-            pass1_memory_verdict(u64::MAX, None, false),
+            pass1_memory_verdict(Pass1Price::TABLE, u64::MAX, None, false),
             Pass1MemoryVerdict::Fits
         );
     }
@@ -8714,7 +9383,7 @@ mod tests {
             MemoryLimitSource::CgroupHigh,
         ] {
             assert_eq!(
-                pass1_memory_verdict(1_000, mem_limit(1, source), false),
+                pass1_memory_verdict(Pass1Price::TABLE, 1_000, mem_limit(1, source), false),
                 Pass1MemoryVerdict::Warn {
                     estimated_bytes: 1_000 * PASS1_BYTES_PER_ROW,
                     limit: mem_limit(1, source).unwrap(),
@@ -8723,7 +9392,28 @@ mod tests {
             );
         }
         assert!(matches!(
-            pass1_memory_verdict(1_000, mem_limit(1, MemoryLimitSource::CgroupMax), false),
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                1_000,
+                mem_limit(1, MemoryLimitSource::CgroupMax),
+                false
+            ),
+            Pass1MemoryVerdict::Exceeds { .. }
+        ));
+    }
+
+    /// #928 review: the streamed price includes maps and carriers the footers
+    /// only estimate, so it warns over a hard limit the row tables fit.
+    #[test]
+    fn pass1_memory_verdict_refuses_streamed_runs_on_row_tables_alone() {
+        let price = Pass1Price::streamed(8, 2);
+        let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
+        assert!(matches!(
+            pass1_memory_verdict(price, 1_000, hard(2_000), false),
+            Pass1MemoryVerdict::Warn { .. }
+        ));
+        assert!(matches!(
+            pass1_memory_verdict(price, 1_000, hard(1_999), false),
             Pass1MemoryVerdict::Exceeds { .. }
         ));
     }
@@ -8734,60 +9424,57 @@ mod tests {
     fn pass1_memory_verdict_never_hard_errors_under_a_per_feature_filter() {
         let limit = mem_limit(1, MemoryLimitSource::CgroupMax);
         assert!(matches!(
-            pass1_memory_verdict(1_000, limit, true),
+            pass1_memory_verdict(Pass1Price::TABLE, 1_000, limit, true),
             Pass1MemoryVerdict::Warn { .. }
         ));
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             limit,
             false,
             true,
+            None,
             &crate::diagnostics::Diagnostics::default()
         )
         .is_ok());
     }
 
-    /// #543 review (S2-2): the motivating incident — 1.58B rows OOM'd under a
-    /// 192 GiB hard limit — must warn (its realistic need, a 61.8 GiB table
-    /// floor × [`PASS1_RECOMMENDED_FACTOR`] ≈ 204 GiB, is over 192 GiB)
-    /// without hard-erroring (the floor fits), and the 360 GiB box that
-    /// worked must pass quietly.
-    ///
-    /// This is the test that keeps #543 item 2 honest: shrinking the table
-    /// without re-deriving [`PASS1_RECOMMENDED_FACTOR`] would silence the
-    /// warning on the exact job the ticket exists for.
+    /// #543 review (S2-2): 1.58B rows need 154.5 GiB (a 61.8 GiB table ×
+    /// [`PASS1_RECOMMENDED_FACTOR`]), so a 128 GiB box must warn without
+    /// hard-erroring (the table fits), and a 192 GiB one must pass quietly.
     #[test]
-    fn pass1_memory_verdict_warns_for_the_field_incident() {
+    fn pass1_memory_verdict_for_the_field_incident() {
         let rows = 1_580_000_000u64;
-        let limit = mem_limit(192 << 30, MemoryLimitSource::CgroupMax);
+        let limit = mem_limit(128 << 30, MemoryLimitSource::CgroupMax);
         assert_eq!(
-            pass1_memory_verdict(rows, limit, false),
+            pass1_memory_verdict(Pass1Price::TABLE, rows, limit, false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: rows * PASS1_BYTES_PER_ROW,
                 limit: limit.unwrap(),
             }
         );
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             rows,
             limit,
             false,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default()
         )
         .is_ok());
         assert_eq!(
             pass1_memory_verdict(
+                Pass1Price::TABLE,
                 rows,
-                mem_limit(360 << 30, MemoryLimitSource::CgroupMax),
+                mem_limit(192 << 30, MemoryLimitSource::CgroupMax),
                 false
             ),
             Pass1MemoryVerdict::Fits
         );
     }
 
-    /// #543: the warning names the concrete numbers, the source of the
-    /// figure it was judged against, the ×[`PASS1_RECOMMENDED_FACTOR`] need,
-    /// the right remediation and the sizing doc.
+    /// The warning describes the source and whether filtering can lower the count.
     #[test]
     fn pass1_memory_warn_message_names_numbers_source_and_doc() {
         let rows = 1_580_000_000u64;
@@ -8795,23 +9482,30 @@ mod tests {
             bytes: 192 << 30,
             source: MemoryLimitSource::MemAvailable,
         };
-        let msg = pass1_memory_warn_message(rows, rows * PASS1_BYTES_PER_ROW, limit, false);
+        let msg = pass1_memory_warn_message(
+            Pass1Price::TABLE,
+            rows,
+            rows * PASS1_BYTES_PER_ROW,
+            limit,
+            false,
+            None,
+        );
         for want in [
-            "1580000000 input row(s)",
-            "61.8 GiB",
-            "≳203.9 GiB",
-            "192.0 GiB available memory (MemAvailable)",
-            "bigger box",
-            "does not avoid this",
+            "available memory (MemAvailable)",
+            "run will continue",
+            "bigger machine",
+            "sharded build does not help",
+            "--memory-limit",
             "--plan",
-            "docs/guides/scaling.md",
+            MEMORY_SIZING_DOC,
         ] {
             assert!(msg.contains(want), "missing {want:?}: {msg}");
         }
         assert!(!msg.contains("upper bound"), "{msg}");
-        assert!(!msg.contains("alone is over it"), "{msg}");
+        assert!(!msg.contains("By itself, memory"), "{msg}");
 
         let filtered = pass1_memory_warn_message(
+            Pass1Price::TABLE,
             rows,
             rows * PASS1_BYTES_PER_ROW,
             MemoryLimit {
@@ -8819,36 +9513,51 @@ mod tests {
                 source: MemoryLimitSource::Override,
             },
             true,
+            None,
         );
         for want in [
             "TYLERTOO_AUTO_MEM_LIMIT_BYTES override",
-            "unpruned upper bound",
-            "alone is over it",
+            "upper bound",
+            "By itself, memory",
         ] {
             assert!(filtered.contains(want), "missing {want:?}: {filtered}");
         }
     }
 
-    /// #543: the hard-error message names the concrete numbers, the hard
-    /// limit, the ×[`PASS1_RECOMMENDED_FACTOR`] need, the right remediation,
-    /// and the escape hatch verbatim.
+    /// The hard error explains why it fails and names the available remedies.
     #[test]
     fn pass1_memory_floor_message_names_numbers_doc_and_escape_hatch() {
         let rows = 1_580_000_000u64;
-        let msg = pass1_memory_floor_message(&rows, &(rows * PASS1_BYTES_PER_ROW), &(64 << 30));
+        let msg = pass1_memory_floor_message(
+            Pass1Price::TABLE,
+            rows,
+            rows * PASS1_BYTES_PER_ROW,
+            64 << 30,
+            None,
+        );
         for want in [
-            "1580000000 input row(s)",
-            "61.8 GiB",
-            "64.0 GiB cgroup hard memory limit (memory.max)",
-            "≳203.9 GiB: use a bigger box",
-            "does not avoid this",
+            "cgroup hard memory limit (memory.max)",
+            "row count is exact",
+            "run cannot fit",
+            "bigger machine",
+            "sharded build does not help",
+            "--memory-limit",
             "--plan",
-            "docs/guides/scaling.md",
-            "TYLERTOO_SKIP_MEMORY_PREFLIGHT=1",
+            MEMORY_SIZING_DOC,
         ] {
             assert!(msg.contains(want), "missing {want:?}: {msg}");
         }
-        assert!(!msg.contains("a sharded build, or"), "{msg}");
+        assert!(
+            msg.contains(&format!("{SKIP_MEMORY_PREFLIGHT_ENV}=true")),
+            "{msg}"
+        );
+        let hint = skip_preflight_hint(super::super::memory::MemoryPhase::Scan.name());
+        assert!(
+            hint.contains(&format!("{SKIP_MEMORY_PREFLIGHT_ENV}=true")),
+            "{hint}"
+        );
+        assert!(message_numbers(&hint).is_empty());
+        assert!(skip_preflight_hint(super::super::memory::MemoryPhase::Assign.name()).is_empty());
     }
 
     /// #543: the action fn fits quietly under a generous limit and
@@ -8858,27 +9567,30 @@ mod tests {
     fn preflight_pass1_memory_fits_and_fails() {
         let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             hard(1 << 30),
             false,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default()
         )
         .is_ok());
         let err = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard(1_000),
             false,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default(),
         )
         .expect_err("a 1,580,000,000-row table cannot fit a 1,000-byte limit");
         assert!(
             matches!(
                 err,
-                ConvertError::BudgetExceeded {
-                    phase: "pass-1 scan",
-                    available: 1_000,
+                ConvertError::Pass1MemoryExceeded {
+                    limit_bytes: 1_000,
                     ..
                 }
             ),
@@ -8891,18 +9603,22 @@ mod tests {
     fn preflight_pass1_memory_skip_hatch_downgrades_error_to_ok() {
         let hard = mem_limit(1_000, MemoryLimitSource::CgroupMax);
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard,
             false,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default()
         )
         .is_err());
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard,
             true,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default()
         )
         .is_ok());
@@ -8916,10 +9632,12 @@ mod tests {
     fn preflight_pass1_memory_reports_its_verdict() {
         let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
         let fits = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             hard(1 << 30),
             false,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default(),
         )
         .unwrap();
@@ -8936,10 +9654,12 @@ mod tests {
         // not failed.
         let need = (10.0 * PASS1_BYTES_PER_ROW as f64 * PASS1_RECOMMENDED_FACTOR).ceil() as u64;
         let warned = preflight_pass1_memory(
+            Pass1Price::TABLE,
             10,
             hard(need - 1),
             false,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default(),
         )
         .unwrap();
@@ -8947,10 +9667,12 @@ mod tests {
 
         // Over a hard limit, but the hatch is set.
         let forced = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard(1_000),
             true,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default(),
         )
         .unwrap();
@@ -8959,10 +9681,12 @@ mod tests {
 
         // Nothing probed: the preflight never invents a limit.
         let unknown = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             None,
             false,
             false,
+            None,
             &crate::diagnostics::Diagnostics::default(),
         )
         .unwrap();
@@ -8996,10 +9720,8 @@ mod tests {
         }
     }
 
-    /// #371: `--max-zoom 33` used to be accepted and then spin at 100% CPU
-    /// with growing RSS, producing an archive whose every tile id is wrong.
-    /// It is rejected at options validation — before the input is opened —
-    /// and the message names both the flag and the limit.
+    /// #371: `--max-zoom 33` is rejected at options validation — before the
+    /// input is opened — and the message names both the flag and the limit.
     #[test]
     fn validate_options_rejects_max_zoom_above_the_ceiling() {
         let opts = ConvertOptions {
@@ -9024,14 +9746,12 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--max-zoom"), "error names the flag: {msg}");
         assert!(msg.contains("30"), "error names the limit: {msg}");
-        // The zoom is named once, by `asked` — the message used to end with a
-        // redundant "(requested z33)".
+        // The zoom is named once, by `asked`.
         assert_eq!(msg.matches("33").count(), 1, "zoom named once: {msg}");
     }
 
-    /// #371: the ceiling applies to `--min-zoom` too, as the docs claim. A z33
-    /// minimum with a default z6 maximum used to be reported as "`min_zoom` must
-    /// be <= `max_zoom`", which says nothing about the real problem.
+    /// #371: the ceiling applies to `--min-zoom` too, as the docs claim, and
+    /// wins over the "`min_zoom` must be <= `max_zoom`" error when both apply.
     #[test]
     fn validate_options_rejects_min_zoom_above_the_ceiling() {
         let opts = ConvertOptions {
@@ -9073,9 +9793,8 @@ mod tests {
     }
 
     /// #371, the `--gsd` door: an explicit GSD ladder records no zoom, so the
-    /// exporter derives one — and that derivation used to clamp to 255, which
-    /// let a fine enough GSD walk straight past `--max-zoom`. The implied zoom
-    /// is checked on the same footing as an explicit one.
+    /// exporter derives one. The implied zoom is checked on the same footing as
+    /// an explicit one.
     #[test]
     fn resolve_rejects_gsd_implying_a_zoom_above_the_ceiling() {
         // 5e-6 m/px implies z ~= log2(40075016.69 / 1024 / 5e-6) ~= 33.
@@ -9100,11 +9819,9 @@ mod tests {
     }
 
     /// #506: `--gsd` levels whose GSDs are distinct but round to the SAME Web
-    /// Mercator zoom (§5.2 inverse) used to convert happily and only blow up
-    /// at export (`ExportError::LevelZoomsNotAscending`) — after a full scan —
-    /// or, before #506, silently clobber that zoom's directory entries.
-    /// `--gsd 20,19` is the smallest reproducer: both round to z11. Rejected
-    /// at options validation, before the input is opened.
+    /// Mercator zoom (§5.2 inverse) are rejected at options validation, before
+    /// the input is opened. `--gsd 20,19` is the smallest reproducer: both
+    /// round to z11.
     #[test]
     fn validate_options_rejects_gsd_levels_colliding_on_one_zoom() {
         let err = validate_options(&ConvertOptions {
@@ -9167,12 +9884,10 @@ mod tests {
 
     /// #371: a non-finite `--gsd` is nonsense and is rejected up front.
     ///
-    /// `inf` used to slip through every gate: it is not NaN and not `<= 0`, and
-    /// it inverts to a zoom of *negative* infinity, which is comfortably below
-    /// the ceiling — so it validated, converted, and only then failed at export
-    /// with "implies zoom 9223372036854775807". Every value that is not a
-    /// finite positive GSD now fails at option validation, before the input is
-    /// opened, naming the level and the requirement.
+    /// `inf` is the subtle one: it is not NaN and not `<= 0`, and it inverts to
+    /// a zoom of *negative* infinity, which is below the ceiling. Every value
+    /// that is not a finite positive GSD fails at option validation, before the
+    /// input is opened, naming the level and the requirement.
     #[test]
     fn non_finite_gsd_is_rejected_at_validation() {
         for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0] {
@@ -9219,9 +9934,7 @@ mod tests {
     }
 
     /// #513: both plan paths are validated at option time, BEFORE anything is
-    /// scanned. `--save-plan` is written only once pass 1 and the assignment
-    /// are done, so a bad target used to cost the whole scan and then leave
-    /// no overview either.
+    /// scanned.
     #[test]
     fn validate_options_preflights_the_plan_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -9549,18 +10262,6 @@ mod tests {
         b.finish()
     }
 
-    /// Field names of an overview output file, in schema order.
-    fn output_column_names(path: &Path) -> Vec<String> {
-        let file = std::fs::File::open(path).unwrap();
-        let builder = tylertoo_io::open_parquet(file).unwrap();
-        builder
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect()
-    }
-
     /// Write a valid GeoParquet file (WKB, covering) with id/name/rank props and
     /// the given geometries. `extra_level_col` injects a `level` Int32 column to
     /// exercise the reserved-column auto-rename path (#288). `crs_projjson`
@@ -9729,16 +10430,11 @@ mod tests {
     }
 
     /// Read (id, name, rank, geometry) for a single level from an overview file.
-    fn read_level_rows(
-        reader: &OverviewReader,
-        level: usize,
-    ) -> Vec<(i64, String, f64, Geometry<f64>)> {
+    fn read_level_rows(reader: &Levels, level: usize) -> Vec<(i64, String, f64, Geometry<f64>)> {
         use arrow_array::cast::AsArray;
         use arrow_array::types::Float64Type;
-        let rdr = reader.read_level(level, None).unwrap();
         let mut out = Vec::new();
-        for batch in rdr {
-            let batch = batch.unwrap();
+        for batch in reader.read_level(level, None).unwrap().map(Result::unwrap) {
             let ids = batch
                 .column(batch.schema().index_of("id").unwrap())
                 .as_primitive::<arrow_array::types::Int64Type>()
@@ -9863,7 +10559,6 @@ mod tests {
 
     fn multi_test_options() -> ConvertOptions {
         ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -10058,6 +10753,11 @@ mod tests {
 
     // --- tests --------------------------------------------------------------
 
+    /// A lon/lat geometry as the overview stores it.
+    fn mercator(g: &Geometry<f64>) -> Geometry<f64> {
+        Crs::Epsg4326.geometry_to_mercator(g.clone())
+    }
+
     #[test]
     fn duplicating_canonical_matches_input() {
         let geoms = synthetic_geometries();
@@ -10066,7 +10766,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -10083,8 +10782,7 @@ mod tests {
             vr.failures().collect::<Vec<_>>()
         );
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
-        assert_eq!(reader.mode(), Mode::Duplicating);
+        let reader = Levels::open(tout.path()).unwrap();
         let canonical = reader.num_levels() - 1;
 
         // Canonical row count == input row count, values identical & in order.
@@ -10094,7 +10792,10 @@ mod tests {
             assert_eq!(*id, i as i64);
             assert_eq!(name, &format!("f{i}"));
             assert_eq!(*rank, (geoms.len() - i) as f64);
-            assert_eq!(geom, &geoms[i], "canonical geometry must be verbatim");
+            assert!(
+                near(geom, &mercator(&geoms[i])),
+                "canonical geometry must be the source's: {geom:?}"
+            );
         }
 
         // Report canonical level feature count matches input.
@@ -10110,7 +10811,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 1,
                 max_zoom: 10,
@@ -10337,8 +11037,8 @@ mod tests {
         );
 
         // (3) Row for row, geometry for geometry.
-        let full_rdr = OverviewReader::open(&full_out).unwrap();
-        let capped_rdr = OverviewReader::open(&capped_out).unwrap();
+        let full_rdr = Levels::open(&full_out).unwrap();
+        let capped_rdr = Levels::open(&capped_out).unwrap();
         for (level, spec) in capped.levels.iter().enumerate() {
             assert_eq!(
                 read_level_rows(&capped_rdr, level),
@@ -10376,31 +11076,6 @@ mod tests {
             "a partial overview fails exactly the completeness check: {vr:?}"
         );
         assert!(validate_file(&full_out).unwrap().is_valid());
-
-        // (5) And the two pass-2 engines still agree under the cap. The
-        // Pipelined engine folds the unmaterialized fine steps inline as a
-        // prefix to its incremental cascade; Serial re-derives each level
-        // from the full chain. Same bytes, or one of the two is wrong.
-        let serial_out = dir.join("serial.parquet");
-        let serial = convert_to_overviews_strategy(
-            &input,
-            &serial_out,
-            &ConvertOptions {
-                zoom_ceiling: Some(ceiling),
-                ..base.clone()
-            },
-            super::super::stream::Pass2Strategy::Serial,
-        )
-        .unwrap();
-        assert_eq!(serial.levels.len(), capped.levels.len());
-        let serial_rdr = OverviewReader::open(&serial_out).unwrap();
-        for level in 0..capped.levels.len() {
-            assert_eq!(
-                read_level_rows(&serial_rdr, level),
-                read_level_rows(&capped_rdr, level),
-                "level {level}: the Serial and Pipelined engines disagree under a ceiling"
-            );
-        }
         (full, full_out, capped, capped_out)
     }
 
@@ -10408,7 +11083,6 @@ mod tests {
     fn level_ceiling_matches_the_full_converts_coarse_levels() {
         let dir = tempfile::tempdir().unwrap();
         let base = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 1,
                 max_zoom: 10,
@@ -10431,15 +11105,14 @@ mod tests {
     /// FINER than the ceiling, so the unmaterialized prefix contains the
     /// cascade's revive-from-canonical branch: a small polygon drops at the
     /// finest geometry steps and is revived — from CANONICAL geometry — at
-    /// the band's first `Point` step, all inside the prefix the pipelined
-    /// engine folds before its first buffered level. Serial, Pipelined and
-    /// the full run must agree on every coarse level.
+    /// the band's first `Point` step, all inside the prefix that
+    /// pass 2 folds before the first level it writes. The capped and the full
+    /// run must agree on every coarse level.
     #[test]
     fn level_ceiling_matches_with_a_point_band_past_the_ceiling() {
         let dir = tempfile::tempdir().unwrap();
         const CEILING: u8 = 5;
         let base = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 1,
                 max_zoom: 10,
@@ -10477,7 +11150,7 @@ mod tests {
         // membership is a fine suffix of any level it reaches) yet present
         // at a capped coarse level.
         let ids_at = |path: &Path, level: usize| -> std::collections::BTreeSet<i64> {
-            read_level_rows(&OverviewReader::open(path).unwrap(), level)
+            read_level_rows(&Levels::open(path).unwrap(), level)
                 .into_iter()
                 .map(|r| r.0)
                 .collect()
@@ -10505,9 +11178,8 @@ mod tests {
     /// A chain of connected short segments only merges at levels fine enough
     /// to keep them; with a long isolated line holding the coarse levels
     /// open, the capped file's own `coalesced_count` never leaves 1 while the
-    /// full file's does. The export used to read that row-group statistic and
-    /// so withheld the column from the capped coarse tiles only — the capped
-    /// and monolithic coarse archives differed. It now reads the converter's
+    /// full file's does. The export must not withhold the column from the
+    /// capped coarse tiles only, so it reads the converter's
     /// `coalescing.merged` record, which covers every planned level.
     #[test]
     fn level_ceiling_keeps_coalesced_count_publication_in_step() {
@@ -10530,7 +11202,6 @@ mod tests {
         ])));
         write_input(&input, &geoms, false, None);
         let base = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 1,
                 max_zoom: 12,
@@ -10552,38 +11223,25 @@ mod tests {
         )
         .unwrap();
 
-        // The premise: the two files' own statistics disagree. The full file
-        // spans more than one count, which the statistic fold refuses (#399),
-        // so its max is read from the data.
-        let full_rdr = OverviewReader::open(&full_out).unwrap();
-        let capped_rdr = OverviewReader::open(&capped_out).unwrap();
-        let full_max = (0..full_rdr.num_levels())
-            .flat_map(|k| full_rdr.read_level(k, None).unwrap())
-            .map(|batch| {
-                use arrow_array::cast::AsArray;
-                use arrow_array::types::Int32Type;
-                let batch = batch.unwrap();
-                let idx = batch.schema().index_of("coalesced_count").unwrap();
-                batch
-                    .column(idx)
-                    .as_primitive::<Int32Type>()
-                    .values()
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or(1)
-            })
-            .max()
-            .unwrap();
-        assert!(full_max > 1, "the full run must merge the chain somewhere");
-        assert_eq!(full_rdr.int_column_max("coalesced_count"), None);
+        // The premise: the two files' own counts disagree.
+        let full_rdr = Levels::open(&full_out).unwrap();
+        let capped_rdr = Levels::open(&capped_out).unwrap();
+        let max = |r: &Levels| {
+            (0..r.num_levels())
+                .flat_map(|k| read_coalesced_counts(r, k))
+                .max()
+        };
+        assert!(
+            max(&full_rdr) > Some(1),
+            "the full run must merge the chain somewhere"
+        );
         assert_eq!(
-            capped_rdr.int_column_max("coalesced_count"),
+            max(&capped_rdr),
             Some(1),
             "the chain must merge only finer than the ceiling, or this test proves nothing"
         );
         // ...while the conversion-level record agrees.
-        let merged = |r: &OverviewReader| {
+        let merged = |r: &Levels| {
             r.meta()
                 .generalization
                 .as_ref()
@@ -10611,6 +11269,40 @@ mod tests {
             export(&capped_out, "capped.pmtiles"),
             "the capped and full coarse archives must be byte-identical"
         );
+    }
+
+    /// A coarse job's last zoom is not the finest: `max_zoom_simplify_factor`,
+    /// a quarter GSD for lines by default, leaves it alone.
+    #[test]
+    fn a_capped_exports_last_zoom_is_not_simplified_as_the_finest() {
+        use crate::overview::export::{export_pmtiles, ExportOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let wiggle = (0..200).map(|k| {
+            let k = f64::from(k);
+            (-80.0 + (k * 1.7).sin() * 0.03, -40.0 + k * 0.4)
+        });
+        let line = Geometry::LineString(wiggle.collect::<Vec<_>>().into());
+        write_input(&at("in"), &[line], false, None);
+        let mut options = ConvertOptions {
+            levels: LevelPlan::ZoomRange {
+                min_zoom: 2,
+                max_zoom: 6,
+            },
+            ..Default::default()
+        };
+        options.simplify.factor = Some(0.0);
+        let export = ExportOptions {
+            zoom_ceiling: Some(3),
+            ..Default::default()
+        };
+        let mut run = |name: &str, zoom_ceiling| {
+            options.zoom_ceiling = zoom_ceiling;
+            convert_to_overviews(at("in"), at("overview"), &options).unwrap();
+            export_pmtiles(at("overview"), at(name), &export).unwrap();
+            std::fs::read(at(name)).unwrap()
+        };
+        assert!(run("full", None) == run("capped", Some(3)));
     }
 
     /// #541 review (S2-1): a partial overview refuses to be exported as more
@@ -10760,18 +11452,6 @@ mod tests {
         assert!(
             with_shard.contains("data shard range"),
             "unexpected: {with_shard}"
-        );
-
-        // Partitioning keeps each feature at its coarsest level only, so a
-        // cap would drop features, not levels.
-        let partitioning = refused(ConvertOptions {
-            mode: Mode::Partitioning,
-            zoom_ceiling: Some(3),
-            ..Default::default()
-        });
-        assert!(
-            partitioning.contains("duplicating mode"),
-            "unexpected: {partitioning}"
         );
     }
 
@@ -10970,7 +11650,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -10981,7 +11660,7 @@ mod tests {
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         assert!(validate_file(tout.path()).unwrap().is_valid());
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         for (idx, lvl) in report.levels.iter().enumerate() {
             let rows = read_level_rows(&reader, idx);
             assert!(!rows.is_empty());
@@ -11007,7 +11686,7 @@ mod tests {
         let canonical = read_level_rows(&reader, report.levels.len() - 1);
         assert_eq!(canonical.len(), geoms.len());
         for (i, (_, _, _, g)) in canonical.iter().enumerate() {
-            assert_eq!(g, &geoms[i]);
+            assert!(near(g, &mercator(&geoms[i])), "{g:?}");
         }
 
         // Point-band levels have full coverage: the visibility gate is
@@ -11048,7 +11727,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let base = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -11064,8 +11742,8 @@ mod tests {
         });
         assert_eq!(r1.levels.len(), r2.levels.len());
 
-        let rd1 = OverviewReader::open(t_stream.path()).unwrap();
-        let rd2 = OverviewReader::open(t_mem.path()).unwrap();
+        let rd1 = Levels::open(t_stream.path()).unwrap();
+        let rd2 = Levels::open(t_mem.path()).unwrap();
         for lvl in 0..r1.levels.len() {
             assert_eq!(
                 read_level_rows(&rd1, lvl),
@@ -11100,7 +11778,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 4,
                 max_zoom: 10,
@@ -11111,7 +11788,7 @@ mod tests {
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         assert!(validate_file(tout.path()).unwrap().is_valid());
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         for (idx, lvl) in report.levels.iter().enumerate() {
             let zoom = lvl.zoom.unwrap();
             let rows = read_level_rows(&reader, idx);
@@ -11126,17 +11803,17 @@ mod tests {
 
         // At the band's levels, at least one emitted geometry is an exact
         // GSD-sized placeholder square (5-coordinate ring, side = level
-        // tolerance in degrees).
+        // tolerance).
         let z4_rows = read_level_rows(&reader, 0);
-        let tol_deg = report.levels[0].gsd / METERS_PER_DEGREE;
+        let tol = report.levels[0].gsd;
         let squares = z4_rows
             .iter()
             .filter(|(_, _, _, g)| match g {
                 Geometry::Polygon(p) => {
                     let r = geo::BoundingRect::bounding_rect(p).unwrap();
                     p.exterior().0.len() == 5
-                        && (r.width() - tol_deg).abs() < 1e-9
-                        && (r.height() - tol_deg).abs() < 1e-9
+                        && (r.width() - tol).abs() < 1e-6
+                        && (r.height() - tol).abs() < 1e-6
                 }
                 _ => false,
             })
@@ -11162,7 +11839,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -11176,7 +11852,7 @@ mod tests {
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         assert!(validate_file(tout.path()).unwrap().is_valid());
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         // Type-preserving everywhere.
         for idx in 0..report.levels.len() {
             for (_, _, _, g) in read_level_rows(&reader, idx) {
@@ -11193,8 +11869,7 @@ mod tests {
 
     #[test]
     fn representation_validation_rejects_bad_bands() {
-        let mk = |mode: Mode, levels: LevelPlan, bands: Vec<RepresentationBand>| ConvertOptions {
-            mode,
+        let mk = |levels: LevelPlan, bands: Vec<RepresentationBand>| ConvertOptions {
             levels,
             representation: bands,
             ..Default::default()
@@ -11204,18 +11879,8 @@ mod tests {
             max_zoom: hi,
         };
 
-        // Partitioning rejected.
-        let err = validate_options(&mk(
-            Mode::Partitioning,
-            zr(0, 6),
-            vec![band(0, 3, Representation::Point)],
-        ))
-        .unwrap_err();
-        assert!(matches!(err, ConvertError::InvalidConfig(_)), "{err}");
-
         // Explicit-GSD plan rejected.
         let err = validate_options(&mk(
-            Mode::Duplicating,
             LevelPlan::Gsds(vec![1000.0, 100.0]),
             vec![band(0, 3, Representation::Point)],
         ))
@@ -11223,17 +11888,12 @@ mod tests {
         assert!(matches!(err, ConvertError::InvalidConfig(_)), "{err}");
 
         // Band covering the canonical zoom rejected.
-        let err = validate_options(&mk(
-            Mode::Duplicating,
-            zr(0, 6),
-            vec![band(0, 6, Representation::Point)],
-        ))
-        .unwrap_err();
+        let err =
+            validate_options(&mk(zr(0, 6), vec![band(0, 6, Representation::Point)])).unwrap_err();
         assert!(matches!(err, ConvertError::InvalidConfig(_)), "{err}");
 
         // Overlapping bands rejected.
         let err = validate_options(&mk(
-            Mode::Duplicating,
             zr(0, 8),
             vec![
                 band(0, 3, Representation::Point),
@@ -11245,25 +11905,16 @@ mod tests {
 
         // Non-prefix point band rejected (coarser geom levels would still
         // receive the cascaded point).
-        let err = validate_options(&mk(
-            Mode::Duplicating,
-            zr(0, 8),
-            vec![band(3, 5, Representation::Point)],
-        ))
-        .unwrap_err();
+        let err =
+            validate_options(&mk(zr(0, 8), vec![band(3, 5, Representation::Point)])).unwrap_err();
         assert!(matches!(err, ConvertError::InvalidConfig(_)), "{err}");
 
         // Mid-plan square band is fine (disposition only, type-preserving).
-        validate_options(&mk(
-            Mode::Duplicating,
-            zr(0, 8),
-            vec![band(3, 5, Representation::Square)],
-        ))
-        .expect("mid-plan square band is valid");
+        validate_options(&mk(zr(0, 8), vec![band(3, 5, Representation::Square)]))
+            .expect("mid-plan square band is valid");
 
         // Point prefix + square continuation is fine.
         validate_options(&mk(
-            Mode::Duplicating,
             zr(0, 8),
             vec![
                 band(0, 3, Representation::Point),
@@ -11471,58 +12122,20 @@ mod tests {
         let s = parse_accumulate("x:max").unwrap();
         assert_eq!(s.op, AccumulateOp::Max);
 
+        let s = parse_accumulate("x:pct_cell").unwrap();
+        assert_eq!(s.op, AccumulateOp::PctCell);
+        let options = ConvertOptions {
+            cluster: true,
+            accumulate: vec![s],
+            ..Default::default()
+        };
+        let err = validate_options(&options).unwrap_err().to_string();
+        assert!(err.contains("pct_cell needs --cell-column"), "{err}");
+
         assert!(parse_accumulate("population").is_err(), "missing op");
         assert!(parse_accumulate(":sum").is_err(), "empty column");
         assert!(parse_accumulate("pop:median").is_err(), "unknown op");
         assert!(parse_accumulate("pop:").is_err(), "empty op");
-    }
-
-    #[test]
-    fn partitioning_total_equals_input() {
-        let geoms = synthetic_geometries();
-        let tin = tempfile::NamedTempFile::new().unwrap();
-        let tout = tempfile::NamedTempFile::new().unwrap();
-        write_input(tin.path(), &geoms, false, None);
-
-        let opts = ConvertOptions {
-            mode: Mode::Partitioning,
-            levels: LevelPlan::ZoomRange {
-                min_zoom: 2,
-                max_zoom: 8,
-            },
-            ..Default::default()
-        };
-        let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-
-        let vr = validate_file(tout.path()).unwrap();
-        assert!(
-            vr.is_valid(),
-            "failures: {:?}",
-            vr.failures().collect::<Vec<_>>()
-        );
-
-        let reader = OverviewReader::open(tout.path()).unwrap();
-        assert_eq!(reader.mode(), Mode::Partitioning);
-
-        // Total rows across all levels == input (each feature exactly once).
-        assert_eq!(report.total_rows, geoms.len());
-
-        // Union of all levels reproduces the input id set.
-        let mut all_ids = Vec::new();
-        for level in 0..reader.num_levels() {
-            for (id, _, _, _) in read_level_rows(&reader, level) {
-                all_ids.push(id);
-            }
-        }
-        all_ids.sort();
-        assert_eq!(all_ids, (0..geoms.len() as i64).collect::<Vec<_>>());
-
-        // Partitioning: geometry verbatim at every level.
-        for level in 0..reader.num_levels() {
-            for (id, _, _, geom) in read_level_rows(&reader, level) {
-                assert_eq!(geom, geoms[id as usize], "partitioning geometry verbatim");
-            }
-        }
     }
 
     #[test]
@@ -11533,7 +12146,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::Gsds(vec![gsd(3), gsd(6), gsd(9)]),
             ..Default::default()
         };
@@ -11558,7 +12170,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -11571,7 +12182,7 @@ mod tests {
         );
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         // Footer GSDs equal the const-base gsd(z) for each level's zoom, exactly.
         for level in &reader.meta().levels {
             let z = level.zoom.expect("zoom-range plan records zooms");
@@ -11597,7 +12208,6 @@ mod tests {
 
         let base = GSD_TILE_BASE * 2.0;
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -11607,7 +12217,7 @@ mod tests {
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         assert!(validate_file(tout.path()).unwrap().is_valid());
         for level in &reader.meta().levels {
             let z = level.zoom.unwrap();
@@ -11784,7 +12394,7 @@ mod tests {
         let lonlat = [(40.0, 5.0), (40.5, 5.25), (41.0, 5.5), (41.5, 5.75)];
         let metres: Vec<(f64, f64)> = lonlat
             .iter()
-            .map(|&(lon, lat)| lnglat_to_webmerc(lon, lat))
+            .map(|&(lon, lat)| crate::world::lnglat_to_metres(lon, lat))
             .collect();
         let projjson = serde_json::json!({
             "type": "ProjectedCRS",
@@ -11814,7 +12424,6 @@ mod tests {
 
         let tout = tempfile::NamedTempFile::new().unwrap();
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 6,
                 max_zoom: 6,
@@ -11825,7 +12434,7 @@ mod tests {
         };
         let report = convert_to_overviews(tin.path(), tout.path(), &opts)
             .expect("a 3857 bbox extract must not fail/NoData");
-        let overview = OverviewReader::open(tout.path()).unwrap();
+        let overview = Levels::open(tout.path()).unwrap();
         let ids = read_all_ids(&overview);
         assert_eq!(
             ids,
@@ -11888,7 +12497,7 @@ mod tests {
         );
     }
 
-    /// #519: whatever shape the input declares its CRS in, the OUTPUT
+    /// #519: whatever shape the input declares EPSG:3857 in, the output's
     /// geometry field must end up with PROJJSON — `geoparquet`'s default CRS
     /// transform silently drops every other representation on write, and a
     /// dropped 3857 declaration is the silent-empty-archive bug itself.
@@ -11911,18 +12520,16 @@ mod tests {
                 [("geo".to_string(), geo.to_string())].into_iter().collect(),
             )
         }
-        let projjson_of = |md: &geoarrow::datatypes::Metadata| -> Option<serde_json::Value> {
-            match md.crs().crs_value() {
-                Some(v @ serde_json::Value::Object(_)) => Some(v.clone()),
-                _ => None,
-            }
+        let written = |s: &Schema, crs: Crs| -> Option<serde_json::Value> {
+            let out = source_geometry_schema(s, 1, crs).unwrap();
+            let md = geoarrow::datatypes::Metadata::try_from(out.field(1)).unwrap();
+            md.crs().crs_value().cloned()
         };
 
         // A string CRS cannot survive the writer, so it is re-expressed as
         // canonical PROJJSON for the CRS the conversion ran in.
         let s = schema_with_crs(Some(serde_json::json!("EPSG:3857")));
-        let md = geometry_field_metadata(&s, 1, Crs::Epsg3857);
-        let v = projjson_of(&md).expect("a 3857 overview must declare its CRS as PROJJSON");
+        let v = written(&s, Crs::Epsg3857).expect("a 3857 overview must declare its CRS");
         assert_eq!(
             crate::quality::classify_crs_projjson(&v),
             crate::quality::CrsKind::WebMercator
@@ -11936,25 +12543,27 @@ mod tests {
             "scope": "Web mapping and visualisation."
         });
         let s = schema_with_crs(Some(rich.clone()));
-        assert_eq!(
-            projjson_of(&geometry_field_metadata(&s, 1, Crs::Epsg3857)),
-            Some(rich)
-        );
+        assert_eq!(written(&s, Crs::Epsg3857), Some(rich));
 
         // null / absent, 3857 session ⇒ still declared.
         for declared in [Some(serde_json::Value::Null), None] {
             let s = schema_with_crs(declared);
             assert!(
-                projjson_of(&geometry_field_metadata(&s, 1, Crs::Epsg3857)).is_some(),
+                written(&s, Crs::Epsg3857).is_some(),
                 "a 3857 conversion must never emit an undeclared overview"
             );
-            // …and a 4326 session declares nothing, because an absent `crs`
-            // key already means OGC:CRS84.
-            assert_eq!(
-                projjson_of(&geometry_field_metadata(&s, 1, Crs::Epsg4326)),
-                None
-            );
         }
+        // A declaration of another CRS than the rows come in is not carried.
+        let s = schema_with_crs(Some(serde_json::json!({
+            "type": "GeographicCRS",
+            "name": "WGS 84",
+            "id": { "authority": "OGC", "code": "CRS84" }
+        })));
+        let v = written(&s, Crs::Epsg3857).unwrap();
+        assert_eq!(
+            crate::quality::classify_crs_projjson(&v),
+            crate::quality::CrsKind::WebMercator
+        );
     }
 
     /// #519: the "geo" key lookup must be case-INSENSITIVE, like both footer
@@ -12036,7 +12645,7 @@ mod tests {
             "failures: {:?}",
             report.failures().collect::<Vec<_>>()
         );
-        let names = output_column_names(tout.path());
+        let names = published_names(tout.path());
         assert_eq!(
             names
                 .iter()
@@ -12065,7 +12674,6 @@ mod tests {
         let (out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames, vec![("level".to_string(), "level__".to_string())]);
         let names: Vec<_> = out.fields().iter().map(|f| f.name().clone()).collect();
@@ -12087,7 +12695,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames.len(), 1);
         assert_eq!(opts.sort_key.as_deref(), Some("level_"));
@@ -12122,6 +12729,7 @@ mod tests {
         let options = explicit(many.iter().map(|&v| (v, 3)).collect());
         let p = resolve_entry_levels(
             &options,
+            "v",
             &values,
             &specs,
             &crate::diagnostics::Diagnostics::default(),
@@ -12141,6 +12749,7 @@ mod tests {
         let dupes = explicit((0..70).map(|i| (f64::from(i % 2), 3)).collect());
         let p = resolve_entry_levels(
             &dupes,
+            "v",
             &values,
             &specs,
             &crate::diagnostics::Diagnostics::default(),
@@ -12155,6 +12764,7 @@ mod tests {
         let widened = f64::from(0.3_f32);
         let p = resolve_entry_levels(
             &explicit(vec![(0.3, 2)]),
+            "v",
             &[Some(widened)],
             &specs,
             &crate::diagnostics::Diagnostics::default(),
@@ -12189,7 +12799,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames.len(), 1);
         assert_eq!(
@@ -12210,7 +12819,6 @@ mod tests {
         let (out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert!(renames.is_empty());
         assert_eq!(out, schema);
@@ -12233,7 +12841,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut off,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert!(
             renames.is_empty(),
@@ -12247,7 +12854,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut on,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(
             renames,
@@ -12291,7 +12897,7 @@ mod tests {
     }
 
     /// Coarsest (min) level each `id` appears at, scanned across all levels.
-    fn min_level_by_id(reader: &OverviewReader) -> std::collections::HashMap<i64, usize> {
+    fn min_level_by_id(reader: &Levels) -> std::collections::HashMap<i64, usize> {
         use arrow_array::cast::AsArray;
         use arrow_array::types::Int64Type;
         let mut out: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
@@ -12423,7 +13029,7 @@ mod tests {
     }
 
     fn ranking_mode_of(path: &Path) -> String {
-        let reader = OverviewReader::open(path).unwrap();
+        let reader = Levels::open(path).unwrap();
         reader
             .meta()
             .generalization
@@ -12506,7 +13112,7 @@ mod tests {
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let r = reader
             .meta()
             .generalization
@@ -12568,10 +13174,10 @@ mod tests {
                     max_zoom: 10,
                 },
                 no_auto_rank: true, // force size fallback
-                ..Default::default()
+                ..ConvertOptions::pre_964()
             };
             convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-            let reader = OverviewReader::open(tout.path()).unwrap();
+            let reader = Levels::open(tout.path()).unwrap();
             let ml = min_level_by_id(&reader);
             assert!(
                 ml[&0] < ml[&1],
@@ -12593,10 +13199,10 @@ mod tests {
                     ranks: vec![("motorway".to_string(), 5.0), ("footway".to_string(), 1.0)],
                     unknown_rank: 0.0,
                 }),
-                ..Default::default()
+                ..ConvertOptions::pre_964()
             };
             convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-            let reader = OverviewReader::open(tout.path()).unwrap();
+            let reader = Levels::open(tout.path()).unwrap();
             let ml = min_level_by_id(&reader);
             assert!(
                 ml[&1] < ml[&0],
@@ -12609,7 +13215,7 @@ mod tests {
     // --- Q2 density budget --------------------------------------------------
 
     fn density_provenance_of(path: &Path) -> Option<crate::overview::level::DensityProvenance> {
-        let reader = OverviewReader::open(path).unwrap();
+        let reader = Levels::open(path).unwrap();
         reader
             .meta()
             .generalization
@@ -12649,6 +13255,7 @@ mod tests {
         let d = density_provenance_of(tout.path()).expect("default run records density_drop");
         assert_eq!(d.drop_rate, DensityBudgetConfig::default().drop_rate);
         assert_eq!(d.gamma, DensityBudgetConfig::default().gamma);
+        assert_eq!(d.tile_target, Some(4000));
         assert_eq!(d.supercell_gsd_factor, SUPERCELL_GSD_FACTOR);
     }
 
@@ -12693,6 +13300,7 @@ mod tests {
                 min_zoom: 0,
                 max_zoom: 8,
             },
+            density: DensityBudgetConfig::default().with_tile_target(0),
             ..Default::default()
         };
         let on = convert_to_overviews(tin.path(), tout_on.path(), &base).unwrap();
@@ -12717,10 +13325,10 @@ mod tests {
         // The budget removes mid-level features that cell-winner alone retained:
         // the on-budget run writes strictly fewer total rows than the off run.
         assert!(
-            on.total_rows < off.total_rows,
+            on.drawn_features < off.drawn_features,
             "density budget should thin mid levels: on={} off={}",
-            on.total_rows,
-            off.total_rows
+            on.drawn_features,
+            off.drawn_features
         );
         // Counts remain monotone non-decreasing coarse→fine under the budget.
         for w in on.levels.windows(2) {
@@ -12760,9 +13368,8 @@ mod tests {
         let strm = convert_to_overviews(input, stream_out.path(), base).unwrap();
 
         // Reports agree on everything but duration.
-        assert_eq!(mem.mode, strm.mode);
         assert_eq!(mem.input_features, strm.input_features);
-        assert_eq!(mem.total_rows, strm.total_rows);
+        assert_eq!(mem.drawn_features, strm.drawn_features);
         assert_eq!(mem.total_vertices, strm.total_vertices);
         assert_eq!(mem.levels.len(), strm.levels.len());
         for (a, b) in mem.levels.iter().zip(&strm.levels) {
@@ -12791,8 +13398,8 @@ mod tests {
         assert!(validate_file(stream_out.path()).unwrap().is_valid());
 
         // Row-level equality per level (ids, attributes, geometry, order).
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         assert_eq!(mr.num_levels(), sr.num_levels());
         for level in 0..mr.num_levels() {
             assert_eq!(
@@ -12803,249 +13410,7 @@ mod tests {
         }
     }
 
-    /// Assert two overview output files are structurally + logically identical:
-    /// same row-group layout (the deterministic on-disk structure), same footer
-    /// `geo:overviews` metadata, and same per-level row content (ids, attrs,
-    /// geometry, order). This is the meaningful "byte-identical" invariant — the
-    /// Parquet writer's footer metadata region is not byte-deterministic
-    /// run-to-run (serial-vs-serial also differs by a few bytes there), so a raw
-    /// `Vec<u8>` compare is not a valid equivalence check.
-    fn assert_outputs_equivalent(a: &Path, b: &Path, ctx: &str) {
-        // Row-group layout (num groups, rows per group, column count).
-        let layout = |p: &Path| -> Vec<(i64, usize)> {
-            let md = tylertoo_io::read_parquet_metadata(&std::fs::File::open(p).unwrap()).unwrap();
-            (0..md.num_row_groups())
-                .map(|i| (md.row_group(i).num_rows(), md.row_group(i).columns().len()))
-                .collect()
-        };
-        assert_eq!(layout(a), layout(b), "{ctx}: row-group layout differs");
-
-        // Footer geo:overviews metadata (semantic).
-        assert_eq!(
-            overviews_footer_json(a),
-            overviews_footer_json(b),
-            "{ctx}: geo:overviews footer differs"
-        );
-
-        // Per-level row content + order.
-        let ra = OverviewReader::open(a).unwrap();
-        let rb = OverviewReader::open(b).unwrap();
-        assert_eq!(
-            ra.num_levels(),
-            rb.num_levels(),
-            "{ctx}: level count differs"
-        );
-        for level in 0..ra.num_levels() {
-            assert_eq!(
-                read_level_rows(&ra, level),
-                read_level_rows(&rb, level),
-                "{ctx}: level {level} rows differ"
-            );
-        }
-    }
-
-    /// The single-read pipelined engine (#213/#212) must produce output
-    /// identical to the serial per-level-re-read reference — across both modes,
-    /// both sink backings (speed = RAM, bounded = Arrow IPC spill), and the
-    /// clustering feature. The bounded case also proves the spill round-trip is
-    /// lossless.
-    #[test]
-    fn pipelined_matches_serial() {
-        use super::super::level::MemoryProfile;
-        use super::super::stream::Pass2Strategy;
-
-        // A polygon set (duplicating/clustering simplify paths) and a dense
-        // point grid (partitioning fans many features across several levels, so
-        // the engine buffers/spills multiple non-finest levels).
-        let poly_in = tempfile::NamedTempFile::new().unwrap();
-        write_input(poly_in.path(), &synthetic_geometries(), false, None);
-        let grid_in = tempfile::NamedTempFile::new().unwrap();
-        write_input(grid_in.path(), &grid_points(600), false, None);
-
-        let cases: Vec<(&str, &Path, ConvertOptions)> = vec![
-            (
-                "duplicating",
-                poly_in.path(),
-                ConvertOptions {
-                    mode: Mode::Duplicating,
-                    levels: LevelPlan::ZoomRange {
-                        min_zoom: 1,
-                        max_zoom: 10,
-                    },
-                    ..Default::default()
-                },
-            ),
-            (
-                "partitioning",
-                grid_in.path(),
-                ConvertOptions {
-                    mode: Mode::Partitioning,
-                    levels: LevelPlan::ZoomRange {
-                        min_zoom: 1,
-                        max_zoom: 9,
-                    },
-                    ..Default::default()
-                },
-            ),
-            (
-                "clustering",
-                grid_in.path(),
-                ConvertOptions {
-                    mode: Mode::Duplicating,
-                    cluster: true,
-                    levels: LevelPlan::ZoomRange {
-                        min_zoom: 1,
-                        max_zoom: 9,
-                    },
-                    ..Default::default()
-                },
-            ),
-        ];
-
-        for (name, input, base) in &cases {
-            let serial_out = tempfile::NamedTempFile::new().unwrap();
-            convert_to_overviews_strategy(input, serial_out.path(), base, Pass2Strategy::Serial)
-                .unwrap();
-
-            // Auto included (#294): its workload-based backing choice must not
-            // change output — on this tiny input it resolves to RAM, matching
-            // Speed; the pipeline unit tests cover the large-input Spill flip,
-            // and the Bounded case proves the Spill round-trip is lossless.
-            for profile in [
-                MemoryProfile::Speed,
-                MemoryProfile::Bounded,
-                MemoryProfile::Auto,
-            ] {
-                let opts = ConvertOptions {
-                    profile,
-                    ..base.clone()
-                };
-                let piped_out = tempfile::NamedTempFile::new().unwrap();
-                convert_to_overviews_strategy(
-                    input,
-                    piped_out.path(),
-                    &opts,
-                    Pass2Strategy::Pipelined,
-                )
-                .unwrap();
-                assert_outputs_equivalent(
-                    serial_out.path(),
-                    piped_out.path(),
-                    &format!("{name}/{profile:?}"),
-                );
-            }
-        }
-    }
-
-    /// Many minimal-vertex squares (FTW-like: 4-point rings RDP can't shrink
-    /// without collapsing them entirely) spread across a wide grid so none
-    /// collide during simplification. Adjacent ladder levels commonly
-    /// simplify these to byte-identical geometry — exactly the case #499's
-    /// cascade Arc-sharing targets.
-    #[cfg(test)]
-    fn minimal_square_fixture(n: usize) -> Vec<Geometry<f64>> {
-        let mut geoms = Vec::with_capacity(n);
-        for i in 0..n {
-            let cx = -170.0 + (i % 20) as f64 * 17.0;
-            let cy = -80.0 + (i / 20) as f64 * 15.0;
-            let half = 0.05; // ~5.5km diagonal: survives many fine levels
-                             // unchanged, then drops once the visibility gate passes it.
-            geoms.push(centered_square(cx, cy, half));
-        }
-        geoms
-    }
-
-    /// #499: the pipelined cascade fold's Arc-sharing of identical
-    /// simplification steps must not change a single output byte. FTW-shaped
-    /// minimal-vertex squares exercise the sharing path hard — RDP can't
-    /// remove any more vertices from a 4-point ring without collapsing it, so
-    /// most of a long ladder's levels produce identical geometry. Serial
-    /// (`process_level_batch`, never shares — the "forced-clone" reference
-    /// path) must still match Pipelined (`process_batch_cascade`, shares via
-    /// `Arc`) row-for-row and level-for-level.
-    #[test]
-    fn cascade_shared_steps_produce_identical_batches() {
-        use super::super::stream::Pass2Strategy;
-
-        let geoms = minimal_square_fixture(80);
-        let tin = tempfile::NamedTempFile::new().unwrap();
-        write_input(tin.path(), &geoms, false, None);
-
-        let opts = ConvertOptions {
-            mode: Mode::Duplicating,
-            levels: LevelPlan::ZoomRange {
-                min_zoom: 0,
-                max_zoom: 12,
-            },
-            ..Default::default()
-        };
-
-        let serial_out = tempfile::NamedTempFile::new().unwrap();
-        convert_to_overviews_strategy(tin.path(), serial_out.path(), &opts, Pass2Strategy::Serial)
-            .unwrap();
-        let piped_out = tempfile::NamedTempFile::new().unwrap();
-        convert_to_overviews_strategy(
-            tin.path(),
-            piped_out.path(),
-            &opts,
-            Pass2Strategy::Pipelined,
-        )
-        .unwrap();
-
-        assert_outputs_equivalent(serial_out.path(), piped_out.path(), "minimal_square_ladder");
-    }
-
-    /// Cascade revive-semantics guard (#499): the fold's Point / Square band
-    /// steps revive from canonical geometry when the fine-level fold already
-    /// dropped a feature (see `simplify_cascade`'s doc comment) — sharing
-    /// must not collapse a revived step onto an earlier dropped one. A ladder
-    /// with Geometry levels at the fine end, a Square band in the middle, and
-    /// a Point band at the coarse end exercises every representation
-    /// transition the fold's `has_band_upto` / revival logic handles.
-    #[test]
-    fn cascade_mixed_point_square_bands_pipelined_matches_serial() {
-        use super::super::stream::Pass2Strategy;
-
-        let geoms = polygon_fixture();
-        let tin = tempfile::NamedTempFile::new().unwrap();
-        write_input(tin.path(), &geoms, false, None);
-
-        let opts = ConvertOptions {
-            mode: Mode::Duplicating,
-            levels: LevelPlan::ZoomRange {
-                min_zoom: 1,
-                max_zoom: 10,
-            },
-            // Fine levels (7-10) default to full geometry; 4-6 replace
-            // below-tolerance polygons with placeholder squares; 1-3 replace
-            // every polygon with its representative point.
-            representation: vec![
-                band(1, 3, Representation::Point),
-                band(4, 6, Representation::Square),
-            ],
-            ..Default::default()
-        };
-
-        let serial_out = tempfile::NamedTempFile::new().unwrap();
-        convert_to_overviews_strategy(tin.path(), serial_out.path(), &opts, Pass2Strategy::Serial)
-            .unwrap();
-        let piped_out = tempfile::NamedTempFile::new().unwrap();
-        convert_to_overviews_strategy(
-            tin.path(),
-            piped_out.path(),
-            &opts,
-            Pass2Strategy::Pipelined,
-        )
-        .unwrap();
-
-        assert_outputs_equivalent(
-            serial_out.path(),
-            piped_out.path(),
-            "mixed_point_square_bands",
-        );
-    }
-
-    /// Pipelined output must be invariant to batching/overlap/read knobs
+    /// The file must be invariant to batching/overlap/read knobs
     /// (`read_batch_size`, `in_flight_batches`, `read_workers`) — proving the
     /// ordered-sink / no-reorder-buffer invariant holds regardless of how the
     /// single read is chunked, how many batches overlap in flight, or how many
@@ -13056,8 +13421,7 @@ mod tests {
     /// split at all — a `read_workers` sweep over one of those exercises the
     /// sequential path four times and proves nothing about the in-order merge.
     #[test]
-    fn pipelined_invariant_to_batching_knobs() {
-        use super::super::stream::Pass2Strategy;
+    fn the_file_is_invariant_to_batching_knobs() {
         use crate::input_set::ConvertSource;
 
         let geoms = grid_points(600);
@@ -13083,7 +13447,6 @@ mod tests {
         drop(src);
 
         let base = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 1,
                 max_zoom: 9,
@@ -13099,9 +13462,8 @@ mod tests {
                 ..base.clone()
             };
             let out = tempfile::NamedTempFile::new().unwrap();
-            convert_to_overviews_strategy(&input, out.path(), &opts, Pass2Strategy::Pipelined)
-                .unwrap();
-            out
+            convert_to_overviews(&input, out.path(), &opts).unwrap();
+            std::fs::read(out.path()).unwrap()
         };
 
         // The reference is the single sequential reader at the smallest
@@ -13127,10 +13489,9 @@ mod tests {
             (8192, 0, 0),
         ] {
             let candidate = convert(rbs, ifb, workers);
-            assert_outputs_equivalent(
-                reference.path(),
-                candidate.path(),
-                &format!("read_batch_size={rbs} in_flight_batches={ifb} read_workers={workers}"),
+            assert!(
+                reference == candidate,
+                "read_batch_size={rbs} in_flight_batches={ifb} read_workers={workers}"
             );
         }
     }
@@ -13212,6 +13573,26 @@ mod tests {
         }
     }
 
+    /// #922: only an automatic size widens, only past 32 cores, and never
+    /// under `bounded`.
+    #[test]
+    fn pass2_window_widens_on_a_wide_machine_only() {
+        use MemoryProfile::{Auto, Bounded, Speed};
+        let auto = |profile, cores| {
+            let n = crate::overview::memory::MemoryBudget::pass2_in_flight(profile, 16);
+            pass2_window(profile, IN_FLIGHT_BATCHES_AUTO, n, cores)
+        };
+        for profile in [Auto, Speed] {
+            assert_eq!(
+                [16, 32, 48, 64, 128].map(|c| auto(profile, c)),
+                [8, 8, 12, 16, 16]
+            );
+        }
+        assert_eq!(auto(Bounded, 128), 2);
+        assert_eq!(pass2_window(Auto, 16, 16, 64), 8);
+        assert_eq!(pass2_window(Auto, 1, 1, 64), 1);
+    }
+
     #[test]
     fn resolve_in_flight_batches_auto_and_explicit() {
         // Auto (0) sizes from available parallelism, clamped to [MIN, MAX].
@@ -13237,13 +13618,7 @@ mod tests {
         );
     }
 
-    /// #723: pass 1 and pass 2 resolve their auto reader counts
-    /// independently. Profiled on Moldova (632k rows, 13 row groups, z0-14,
-    /// `.788/PROFILE-LOG.md`): pass 1's readers do 0.88 core-s of read against
-    /// 0.76 core-s of consumer work (decode + scan), pass 2's 1.94 against
-    /// 12.4 (decode + simplify + build). Pinned to 4 cores, `--read-workers 2`
-    /// took pass 1 from 0.72-0.75 s to 0.45-0.48 s while pass 2 stayed flat,
-    /// yet auto gives both passes `4 / 4 = 1` reader.
+    /// #723: pass 1 and pass 2 resolve their auto reader counts independently.
     #[test]
     fn pass1_and_pass2_auto_reader_counts_resolve_independently() {
         use super::super::read::ReadPass;
@@ -13266,6 +13641,12 @@ mod tests {
             assert!(auto(ReadPass::Scan, cores) >= auto(ReadPass::Build, cores));
             assert!(auto(ReadPass::Scan, cores) <= READ_WORKERS_MAX.max(cores));
         }
+        // Export's level reads take the quarter too, up to a higher ceiling:
+        // on 64 cores four readers left whole-file segments' levels waiting.
+        assert_eq!(
+            [1, 4, 16, 31, 32, 64].map(|cores| auto(ReadPass::Level, cores)),
+            [1, 1, 4, 7, 8, 8]
+        );
         // An explicit count applies to both passes.
         for pass in [ReadPass::Scan, ReadPass::Build] {
             assert_eq!(resolve_read_workers_with_cores(pass, 3, 4), 3);
@@ -13332,7 +13713,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let base = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 1,
                 max_zoom: 10,
@@ -13351,21 +13731,72 @@ mod tests {
         assert_streaming_equivalent(tin.path(), &base);
     }
 
+    /// #947: a fill layer draws no point, so the run names the zooms whose
+    /// polygons became points, in both simplification paths.
     #[test]
-    fn streaming_matches_in_memory_partitioning() {
-        let geoms = synthetic_geometries();
+    fn polygons_written_as_points_name_their_zooms() {
+        // About 110 m across: under half a GSD to z7, plain polygons past it.
+        let geoms: Vec<Geometry<f64>> = (0..3)
+            .map(|i| {
+                let x = f64::from(i) * 5.0;
+                let square = geo::Rect::new((x, 0.0), (x + 0.001, 0.001));
+                Geometry::Polygon(square.to_polygon())
+            })
+            .collect();
         let tin = tempfile::NamedTempFile::new().unwrap();
         write_input(tin.path(), &geoms, false, None);
-
-        let base = ConvertOptions {
-            mode: Mode::Partitioning,
-            levels: LevelPlan::ZoomRange {
-                min_zoom: 2,
-                max_zoom: 8,
-            },
+        for cascade in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let plan = Some(dir.path().join("convert.plan"));
+            let run = |collapse, shard: Option<crate::shard::TileRange>| {
+                let (save_plan, plan) = match shard {
+                    None => (plan.clone(), None),
+                    Some(_) => (None, plan.clone()),
+                };
+                let mut options = ConvertOptions {
+                    shard,
+                    save_plan,
+                    plan,
+                    levels: LevelPlan::ZoomRange {
+                        min_zoom: 5,
+                        max_zoom: 10,
+                    },
+                    simplify: SimplifyOptions {
+                        collapse,
+                        cascade,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                options.assign.polygon_visibility = 0.0;
+                let tout = tempfile::NamedTempFile::new().unwrap();
+                let report = convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+                report
+                    .diagnostics
+                    .into_iter()
+                    .find(|d| matches!(d, crate::diagnostics::Diagnostic::PolygonsAsPoints { .. }))
+            };
+            let event = run(CollapseMode::Point, None).unwrap();
+            assert_eq!(event.count(), 9, "{cascade}");
+            let line = event.to_string();
+            assert!(line.contains("at z5, z6, z7;"), "{cascade}: {line}");
+            // A data shard exports nothing below its pivot.
+            let shard = crate::shard::TileRange::whole_zoom(6).unwrap();
+            let line = run(CollapseMode::Point, Some(shard)).unwrap().to_string();
+            assert!(line.contains("at z6, z7;"), "{cascade}: {line}");
+            assert_eq!(run(CollapseMode::Square, None), None, "{cascade}");
+        }
+        // A `--gsd` plan names the zooms its levels export at.
+        let mut options = ConvertOptions {
+            levels: LevelPlan::Gsds(vec![1000.0, 10.0]),
             ..Default::default()
         };
-        assert_streaming_equivalent(tin.path(), &base);
+        options.assign.polygon_visibility = 0.0;
+        options.simplify.collapse = CollapseMode::Point;
+        let tout = tempfile::NamedTempFile::new().unwrap();
+        let report = convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+        let named = |d: &crate::diagnostics::Diagnostic| d.to_string().contains("at z5;");
+        assert!(report.diagnostics.iter().any(named));
     }
 
     #[test]
@@ -13382,6 +13813,7 @@ mod tests {
                 max_zoom: 8,
             },
             read_batch_size: 7,
+            density: DensityBudgetConfig::default().with_tile_target(0),
             ..Default::default()
         };
         assert_streaming_equivalent(tin.path(), &base);
@@ -13419,10 +13851,7 @@ mod tests {
     /// through entirely to `stable_hash(AssignFeature::index)` for every
     /// cell-winner tie. `AssignFeature::index` is exactly the value the
     /// chunked pass-1 scan (`overview::stream::run_pass1`) rebases per chunk
-    /// (`chunk_base + i`, #460) — any off-by-one or double-rebase there would
-    /// silently reshuffle which point wins each cell, which this test would
-    /// catch as a row-level mismatch between the streaming and in-memory
-    /// engines. 3,025 points (> `PASS1_CHUNK_ROWS` = 1024, the PRODUCTION
+    /// (`chunk_base + i`, #460). 3,025 points (> `PASS1_CHUNK_ROWS` = 1024, the PRODUCTION
     /// chunk size — this exercises `run_pass1` itself, not the
     /// `run_pass1_with_chunk_rows` test hook) packed into a ~0.027° box, so
     /// level 0 alone forces thousands of ties into a handful of cells.
@@ -13493,11 +13922,7 @@ mod tests {
     /// `want_areas`/`areas` rebasing) are pass 1's other two order-sensitive
     /// merges besides `AssignFeature::index` — this exercises both at once, at
     /// the PRODUCTION chunk size (1,800 lines + 400 polygons = 2,200 rows >
-    /// `PASS1_CHUNK_ROWS` = 1024). `assert_streaming_equivalent` is the
-    /// independent oracle (in-memory buffered engine, never calls
-    /// `run_pass1`); the `coalesced_count` check after it guards against the
-    /// comparison going vacuous (both engines agreeing only because nothing
-    /// actually coalesced).
+    /// `PASS1_CHUNK_ROWS` = 1024).
     #[test]
     fn pass1_chunked_scan_matches_in_memory_for_coalescing_and_tiny_polygons() {
         let mut geoms = many_fragment_chains(20, 15, 6, 0.5); // 1,800 line fragments
@@ -13517,7 +13942,7 @@ mod tests {
                 collapse: CollapseMode::Square, // #384 tiny-polygon accumulator on
                 ..Default::default()
             },
-            ..Default::default() // coalesce_lines is on by default
+            ..ConvertOptions::pre_964() // coalesce_lines is on by default
         };
         assert_streaming_equivalent(tin.path(), &base);
 
@@ -13525,13 +13950,12 @@ mod tests {
         // at least one coalesced (merged) line, not just N singletons.
         let tout = tempfile::NamedTempFile::new().unwrap();
         convert_to_overviews(tin.path(), tout.path(), &base).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let coarse_counts = read_coalesced_counts(&reader, 0);
         assert!(
             coarse_counts.iter().any(|&c| c > 1),
             "fixture must produce at least one coalesced (merged) line at the \
-             coarsest level, or this test cannot catch a coalesce-rebasing \
-             regression: counts={coarse_counts:?}"
+             coarsest level: counts={coarse_counts:?}"
         );
         assert!(n_lines > 0, "sanity: fixture must include lines");
     }
@@ -13566,15 +13990,15 @@ mod tests {
             overviews_footer_json(mem_out.path()),
             overviews_footer_json(stream_out.path())
         );
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         assert_eq!(min_level_by_id(&mr), min_level_by_id(&sr));
     }
 
     // --- Q4 point clustering -------------------------------------------------
 
     fn read_count_column<T: arrow_array::types::ArrowPrimitiveType>(
-        reader: &OverviewReader,
+        reader: &Levels,
         level: usize,
         name: &str,
     ) -> Vec<T::Native> {
@@ -13592,12 +14016,12 @@ mod tests {
     }
 
     /// Read the `point_count` column for one level, in row order.
-    fn read_point_counts(reader: &OverviewReader, level: usize) -> Vec<i64> {
+    fn read_point_counts(reader: &Levels, level: usize) -> Vec<i64> {
         read_count_column::<arrow_array::types::Int64Type>(reader, level, "point_count")
     }
 
     /// Read a Float64 column for one level, in row order (None = null).
-    fn read_f64_column(reader: &OverviewReader, level: usize, name: &str) -> Vec<Option<f64>> {
+    fn read_f64_column(reader: &Levels, level: usize, name: &str) -> Vec<Option<f64>> {
         use arrow_array::cast::AsArray;
         use arrow_array::types::Float64Type;
         let rdr = reader.read_level(level, None).unwrap();
@@ -13642,7 +14066,7 @@ mod tests {
             vr.failures().collect::<Vec<_>>()
         );
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let canonical = reader.num_levels() - 1;
         for level in 0..reader.num_levels() {
             let counts = read_point_counts(&reader, level);
@@ -13690,9 +14114,8 @@ mod tests {
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         let vr = validate_file(tout.path()).unwrap();
         assert!(vr.is_valid(), "{:?}", vr.failures().collect::<Vec<_>>());
-        assert_eq!(vr.check_passed("cluster_category_counts"), Some(true));
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let mut clustered = false;
         for level in 0..reader.num_levels() {
             let mut totals: HashMap<String, i64> = HashMap::new();
@@ -13758,6 +14181,8 @@ mod tests {
                             ..Default::default()
                         };
                         opts.density.enabled = density;
+                        // Or 300 points never reach the budget (#947).
+                        opts.density.tile_target = 0;
                         opts.assign.point_thinning = thinning;
                         let label =
                             format!("streaming={streaming} density={density} thinning={thinning}");
@@ -13770,13 +14195,8 @@ mod tests {
                             "{label}: failures: {:?}",
                             vr.failures().collect::<Vec<_>>()
                         );
-                        assert_eq!(
-                            vr.check_passed("cluster_sum_invariant"),
-                            Some(true),
-                            "{label}"
-                        );
 
-                        let reader = OverviewReader::open(tout.path()).unwrap();
+                        let reader = Levels::open(tout.path()).unwrap();
                         let canonical = reader.num_levels() - 1;
                         for level in 0..reader.num_levels() {
                             let counts = read_point_counts(&reader, level);
@@ -13829,7 +14249,7 @@ mod tests {
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         for level in 0..reader.num_levels() {
             let ranks = read_f64_column(&reader, level, "rank");
             let total: f64 = ranks.iter().flatten().sum();
@@ -13856,7 +14276,7 @@ mod tests {
             ..opts.clone()
         };
         convert_to_overviews(tin.path(), tout2.path(), &opts_mean).unwrap();
-        let reader2 = OverviewReader::open(tout2.path()).unwrap();
+        let reader2 = Levels::open(tout2.path()).unwrap();
         for level in 0..reader2.num_levels() {
             let means = read_f64_column(&reader2, level, "rank");
             let counts = read_point_counts(&reader2, level);
@@ -13888,7 +14308,7 @@ mod tests {
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let c = reader
             .meta()
             .generalization
@@ -13906,7 +14326,7 @@ mod tests {
         // Off by default: no clustering block, no point_count column.
         let tout_off = tempfile::NamedTempFile::new().unwrap();
         convert_to_overviews(tin.path(), tout_off.path(), &ConvertOptions::default()).unwrap();
-        let r_off = OverviewReader::open(tout_off.path()).unwrap();
+        let r_off = Levels::open(tout_off.path()).unwrap();
         assert!(r_off
             .meta()
             .generalization
@@ -13922,19 +14342,6 @@ mod tests {
         let tin = tempfile::NamedTempFile::new().unwrap();
         let tout = tempfile::NamedTempFile::new().unwrap();
         write_input(tin.path(), &geoms, false, None);
-
-        // Partitioning + cluster is rejected.
-        let err = convert_to_overviews(
-            tin.path(),
-            tout.path(),
-            &ConvertOptions {
-                mode: Mode::Partitioning,
-                cluster: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(err, ConvertError::ClusterPartitioningUnsupported));
 
         // Accumulate without cluster is rejected.
         let err = convert_to_overviews(
@@ -14041,7 +14448,7 @@ mod tests {
             },
         )
         .expect("colliding `Point_Count` column must be auto-renamed, not rejected");
-        let names = output_column_names(tout.path());
+        let names = published_names(tout.path());
         assert!(
             names.iter().any(|n| n == "Point_Count_"),
             "renamed source column present, names={names:?}"
@@ -14058,7 +14465,7 @@ mod tests {
         // Without clustering the column is an ordinary passthrough property
         // (kept verbatim, no reserved column added).
         convert_to_overviews(tin.path(), tout.path(), &ConvertOptions::default()).unwrap();
-        let names = output_column_names(tout.path());
+        let names = published_names(tout.path());
         assert!(
             names.iter().any(|n| n == "Point_Count"),
             "passthrough column kept verbatim, names={names:?}"
@@ -14106,8 +14513,8 @@ mod tests {
         })
         .unwrap();
         convert_to_overviews(tin.path(), stream_out.path(), &base).unwrap();
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         for level in 0..mr.num_levels() {
             assert_eq!(
                 read_point_counts(&mr, level),
@@ -14120,7 +14527,7 @@ mod tests {
     // --- Q3 line coalescing ---------------------------------------------------
 
     /// Read the `coalesced_count` column for one level, in row order.
-    fn read_coalesced_counts(reader: &OverviewReader, level: usize) -> Vec<i32> {
+    fn read_coalesced_counts(reader: &Levels, level: usize) -> Vec<i32> {
         read_count_column::<arrow_array::types::Int32Type>(reader, level, "coalesced_count")
     }
 
@@ -14154,7 +14561,7 @@ mod tests {
                 max_zoom: 10,
             },
             no_auto_rank: true,
-            ..Default::default() // coalescing is ON by default
+            ..ConvertOptions::pre_964() // coalescing is ON by default
         };
 
         // Baseline (opt-out): fragments vanish from the coarse level.
@@ -14190,7 +14597,7 @@ mod tests {
             vr.failures().collect::<Vec<_>>()
         );
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let counts0 = read_coalesced_counts(&reader, 0);
         let mut sorted = counts0.clone();
         sorted.sort_unstable();
@@ -14201,14 +14608,76 @@ mod tests {
         let rows = read_level_rows(&reader, canonical);
         assert_eq!(rows.len(), geoms.len());
         for (id, _, _, geom) in &rows {
-            assert_eq!(
-                geom, &geoms[*id as usize],
-                "canonical geometry verbatim (never coalesced)"
+            assert!(
+                near(geom, &mercator(&geoms[*id as usize])),
+                "canonical geometry is the source's (never coalesced): {geom:?}"
             );
         }
         assert!(read_coalesced_counts(&reader, canonical)
             .iter()
             .all(|&c| c == 1));
+    }
+
+    /// One line wrapped in a `MultiLineString` joins, end to end, as the
+    /// plain line does; a true multi-part line beside it does not.
+    #[test]
+    fn coalesce_joins_one_part_multilinestrings() {
+        use geo::MultiLineString;
+        let mut plain = fragment_chain_geoms(6);
+        // Two parts, the first touching the chain's far end.
+        plain.push(Geometry::MultiLineString(MultiLineString::new(vec![
+            LineString::from(vec![(0.06, 0.0), (0.16, 0.0)]),
+            LineString::from(vec![(0.3, 0.3), (0.4, 0.3)]),
+        ])));
+        let wrap = |every: usize| -> Vec<Geometry<f64>> {
+            let one_part = |(i, g): (usize, &Geometry<f64>)| match g {
+                Geometry::LineString(l) if i % every == 0 => {
+                    Geometry::MultiLineString(MultiLineString::new(vec![l.clone()]))
+                }
+                g => g.clone(),
+            };
+            plain.iter().enumerate().map(one_part).collect()
+        };
+        let opts = ConvertOptions {
+            levels: LevelPlan::ZoomRange {
+                min_zoom: 4,
+                max_zoom: 10,
+            },
+            no_auto_rank: true,
+            ..ConvertOptions::pre_964()
+        };
+        let coarse = |geoms: &[Geometry<f64>], streaming: bool| {
+            let tin = tempfile::NamedTempFile::new().unwrap();
+            let tout = tempfile::NamedTempFile::new().unwrap();
+            write_input(tin.path(), geoms, false, None);
+            super::super::source::with_eager_input(!streaming, || {
+                convert_to_overviews(tin.path(), tout.path(), &opts).unwrap()
+            });
+            assert!(validate_file(tout.path()).unwrap().is_valid());
+            let reader = Levels::open(tout.path()).unwrap();
+            let canonical = reader.num_levels() - 1;
+            for (id, _, _, geom) in read_level_rows(&reader, canonical) {
+                assert!(
+                    near(&geom, &mercator(&geoms[id as usize])),
+                    "canonical stays verbatim: {geom:?}"
+                );
+            }
+            (
+                read_level_rows(&reader, 0),
+                read_coalesced_counts(&reader, 0),
+            )
+        };
+        let want = coarse(&plain, true);
+        assert!(want.1.contains(&6), "the plain lines chain: {:?}", want.1);
+        for every in [1, 2] {
+            for streaming in [true, false] {
+                assert_eq!(
+                    coarse(&wrap(every), streaming),
+                    want,
+                    "every {every}th wrapped"
+                );
+            }
+        }
     }
 
     #[test]
@@ -14244,7 +14713,7 @@ mod tests {
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         assert_eq!(ranking_mode_of(tout.path()), "auto-overture-roads");
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let counts0 = read_coalesced_counts(&reader, 0);
         assert_eq!(
             counts0.iter().filter(|&&c| c == 2).count(),
@@ -14255,51 +14724,6 @@ mod tests {
             counts0.iter().all(|&c| c <= 2),
             "footway never merges into the motorway chain: {counts0:?}"
         );
-    }
-
-    #[test]
-    fn coalesce_inert_in_partitioning() {
-        // Partitioning cannot represent merged chains (§13.5); with
-        // coalescing on by default, partitioning conversions proceed
-        // WITHOUT it: no coalesced_count column, no coalescing provenance.
-        let geoms = fragment_chain_geoms(3);
-        let tin = tempfile::NamedTempFile::new().unwrap();
-        write_input(tin.path(), &geoms, false, None);
-
-        for streaming in [true, false] {
-            super::super::source::with_eager_input(!streaming, || {
-                let tout = tempfile::NamedTempFile::new().unwrap();
-                let report = convert_to_overviews(
-                    tin.path(),
-                    tout.path(),
-                    &ConvertOptions {
-                        mode: Mode::Partitioning,
-                        coalesce_lines: true, // the default; explicit for clarity
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                // Feature-once: total rows == input rows, no merging happened.
-                assert_eq!(report.total_rows, geoms.len(), "streaming={streaming}");
-                let reader = OverviewReader::open(tout.path()).unwrap();
-                assert!(
-                    reader
-                        .meta()
-                        .generalization
-                        .as_ref()
-                        .unwrap()
-                        .coalescing
-                        .is_none(),
-                    "no coalescing provenance in partitioning mode"
-                );
-                let batch_schema = reader.read_level(0, None).unwrap().next().unwrap().unwrap();
-                assert!(
-                    batch_schema.schema().index_of("coalesced_count").is_err(),
-                    "no coalesced_count column in partitioning mode"
-                );
-                assert!(validate_file(tout.path()).unwrap().is_valid());
-            });
-        }
     }
 
     #[test]
@@ -14353,7 +14777,7 @@ mod tests {
                 .unwrap_or_else(|e| {
                     panic!("streaming={streaming}: `Coalesced_Count` must be auto-renamed, got {e}")
                 });
-                let names = output_column_names(tout.path());
+                let names = published_names(tout.path());
                 assert!(
                     names.iter().any(|n| n == "Coalesced_Count_"),
                     "streaming={streaming}: renamed source column present, names={names:?}"
@@ -14371,7 +14795,7 @@ mod tests {
             },
         )
         .unwrap();
-        let names = output_column_names(tout.path());
+        let names = published_names(tout.path());
         assert!(
             names.iter().any(|n| n == "Coalesced_Count"),
             "passthrough column kept verbatim, names={names:?}"
@@ -14389,11 +14813,11 @@ mod tests {
             coalesce_lines: true,
             coalesce_snap: 1.5,
             coalesce_junction_angle: 30.0,
-            coalesce_max_level_rows: 123_456,
+            coalesce_max_level_rows: Some(123_456),
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let c = reader
             .meta()
             .generalization
@@ -14421,7 +14845,7 @@ mod tests {
             },
         )
         .unwrap();
-        let r_off = OverviewReader::open(tout_off.path()).unwrap();
+        let r_off = Levels::open(tout_off.path()).unwrap();
         assert!(r_off
             .meta()
             .generalization
@@ -14448,7 +14872,7 @@ mod tests {
             },
             no_auto_rank: true,
             coalesce_lines: true,
-            coalesce_max_level_rows: 2, // < 6 lines → guard trips
+            coalesce_max_level_rows: Some(2), // < 6 lines → guard trips
             ..Default::default()
         };
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
@@ -14457,7 +14881,7 @@ mod tests {
             "guard-skipped run behaves like non-coalesced: {:?}",
             report.levels
         );
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         for level in 0..reader.num_levels() {
             assert!(read_coalesced_counts(&reader, level)
                 .iter()
@@ -14469,11 +14893,6 @@ mod tests {
     /// #449: the guard's byte limb. A row count does not bound memory, so
     /// the ceiling also trips on the geometry those rows retain
     /// (`coalesce_max_level_rows × COALESCE_NOMINAL_BYTES_PER_LINE`).
-    ///
-    /// The streaming engine now enforces the ceiling *while* collecting and
-    /// the buffered engine still measures it after the fact, so the two
-    /// agreeing here is the proof that the early release changed nothing but
-    /// peak RSS.
     #[test]
     fn coalesce_guard_trips_on_geometry_bytes_not_just_rows() {
         // 6 chainable 300-vertex lines: 6 rows, ~29 KiB of retained geometry.
@@ -14503,12 +14922,12 @@ mod tests {
         // 6 rows fit a 1000-row ceiling and ~29 KiB fits its 500 KiB byte
         // limb: the fragments chain into one visible artery.
         let roomy = ConvertOptions {
-            coalesce_max_level_rows: 1000,
+            coalesce_max_level_rows: Some(1000),
             ..base.clone()
         };
         let t_roomy = tempfile::NamedTempFile::new().unwrap();
         convert_to_overviews(tin.path(), t_roomy.path(), &roomy).unwrap();
-        let r_roomy = OverviewReader::open(t_roomy.path()).unwrap();
+        let r_roomy = Levels::open(t_roomy.path()).unwrap();
         assert!(
             read_coalesced_counts(&r_roomy, 0).iter().any(|&c| c > 1),
             "inside both limbs the chain must form"
@@ -14518,12 +14937,12 @@ mod tests {
         // 6 rows still fit a 40-row ceiling — but ~29 KiB does not fit its
         // 40 × 512 = 20 KiB byte limb, so coalescing is skipped.
         let tight = ConvertOptions {
-            coalesce_max_level_rows: 40,
+            coalesce_max_level_rows: Some(40),
             ..base.clone()
         };
         let t_tight = tempfile::NamedTempFile::new().unwrap();
         convert_to_overviews(tin.path(), t_tight.path(), &tight).unwrap();
-        let r_tight = OverviewReader::open(t_tight.path()).unwrap();
+        let r_tight = Levels::open(t_tight.path()).unwrap();
         for level in 0..r_tight.num_levels() {
             assert!(
                 read_coalesced_counts(&r_tight, level)
@@ -14543,14 +14962,53 @@ mod tests {
     fn coalesce_guard_caps_rows_at_what_chaining_can_index() {
         let options = ConvertOptions {
             coalesce_lines: true,
-            coalesce_max_level_rows: usize::MAX,
+            coalesce_max_level_rows: Some(usize::MAX),
             ..ConvertOptions::default()
         };
         let cap = super::super::coalesce::MAX_CHAIN_LINES;
         let diagnostics = crate::diagnostics::Diagnostics::default();
-        assert_eq!(coalesce_max_rows(&options), cap);
-        assert!(coalesce_effective(&options, cap, 0, &diagnostics));
-        assert!(!coalesce_effective(&options, cap + 1, 0, &diagnostics));
+        let budget = super::super::memory::MemoryBudget::with_available(Some(1));
+        assert!(coalesce_effective(&options, &budget, cap, 0, &diagnostics));
+        assert!(!coalesce_effective(
+            &options,
+            &budget,
+            cap + 1,
+            0,
+            &diagnostics
+        ));
+    }
+
+    /// #964: with no ceiling named, a join above the old 2M ceiling must fit
+    /// the run's memory, and `bounded` keeps that ceiling. A named one joins.
+    #[test]
+    fn an_unnamed_coalesce_ceiling_yields_to_memory() {
+        // The review's input: 9.5M lines of 8 vertices.
+        let (lines, bytes) = (9_500_000, 9_500_000 * (56 + 8 * 16));
+        let joins = |rows, profile, gib: u64, lines, bytes| {
+            let options = ConvertOptions {
+                coalesce_max_level_rows: rows,
+                profile,
+                ..ConvertOptions::default()
+            };
+            let budget = super::super::memory::MemoryBudget::with_available(Some(gib << 30));
+            let diagnostics = crate::diagnostics::Diagnostics::default();
+            let joins = coalesce_effective(&options, &budget, lines, bytes, &diagnostics);
+            (joins, diagnostics.snapshot())
+        };
+        use MemoryProfile::{Auto, Bounded, Speed};
+        let (joined, warnings) = joins(None, Auto, 4, lines, bytes);
+        assert!(!joined);
+        let text = format!("{warnings:?}");
+        assert!(text.contains("--coalesce-max-level-rows"), "{text}");
+        assert!(joins(None, Auto, 30, lines, bytes).0);
+        assert!(joins(None, Speed, 4, lines, bytes).0);
+        assert!(!joins(None, Bounded, 100, lines, bytes).0);
+        assert!(joins(Some(10_000_000), Bounded, 4, lines, bytes).0);
+        // At the old ceiling the join never asks for memory, as before.
+        assert!(joins(None, Bounded, 1, 2_000_000, 1_024_000_000).0);
+        assert!(joins(None, Auto, 1, 2_000_000, 1_024_000_000).0);
+        // Both limbs of the default ceiling still hold.
+        assert!(!joins(None, Auto, 1000, 10_000_001, 0).0);
     }
 
     /// #569 review: the skip warning names the limb that tripped and prints
@@ -14623,8 +15081,8 @@ mod tests {
         })
         .unwrap();
         convert_to_overviews(tin.path(), stream_out.path(), &base).unwrap();
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         for level in 0..mr.num_levels() {
             assert_eq!(
                 read_coalesced_counts(&mr, level),
@@ -14677,8 +15135,8 @@ mod tests {
             overviews_footer_json(mem_out.path()),
             overviews_footer_json(stream_out.path())
         );
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         assert_eq!(mr.num_levels(), sr.num_levels());
         for level in 0..mr.num_levels() {
             assert_eq!(
@@ -14769,7 +15227,7 @@ mod tests {
             super::super::source::with_eager_input(eager, || {
                 convert_to_overviews(&input, &out, &shard).unwrap()
             });
-            let reader = OverviewReader::open(&out).unwrap();
+            let reader = Levels::open(&out).unwrap();
             (0..reader.num_levels())
                 .flat_map(|l| reader.read_level(l, None).unwrap().map(|b| b.unwrap()))
                 .collect::<Vec<RecordBatch>>()
@@ -14838,7 +15296,7 @@ mod tests {
             },
         )
         .unwrap();
-        let reader = OverviewReader::open(&out).unwrap();
+        let reader = Levels::open(&out).unwrap();
         let counts: Vec<i32> = (0..reader.num_levels())
             .flat_map(|l| reader.read_level(l, None).unwrap().map(|b| b.unwrap()))
             .filter_map(|b| b.column_by_name("coalesced_count").cloned())
@@ -14854,7 +15312,7 @@ mod tests {
     }
 
     /// Read all ids from all levels of an overview file.
-    fn read_all_ids(reader: &OverviewReader) -> Vec<i64> {
+    fn read_all_ids(reader: &Levels) -> Vec<i64> {
         use arrow_array::cast::AsArray;
         let mut ids = Vec::new();
         for level in 0..reader.num_levels() {
@@ -14883,7 +15341,6 @@ mod tests {
         // Full unfiltered conversion.
         let tout_full = tempfile::NamedTempFile::new().unwrap();
         let opts_full = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 6,
                 max_zoom: 6,
@@ -14893,7 +15350,7 @@ mod tests {
         let report_full = convert_to_overviews(tin.path(), tout_full.path(), &opts_full).unwrap();
         assert_eq!(report_full.row_groups_total, 4);
         assert_eq!(report_full.row_groups_read, 4);
-        let reader_full = OverviewReader::open(tout_full.path()).unwrap();
+        let reader_full = Levels::open(tout_full.path()).unwrap();
         let ids_full = read_all_ids(&reader_full);
 
         // Bbox-filtered conversion: keep only (10,10).
@@ -14912,7 +15369,7 @@ mod tests {
             "bbox pruning did not fire: read {} row groups",
             report_bbox.row_groups_read
         );
-        let reader_bbox = OverviewReader::open(tout_bbox.path()).unwrap();
+        let reader_bbox = Levels::open(tout_bbox.path()).unwrap();
         let ids_bbox = read_all_ids(&reader_bbox);
         assert_eq!(ids_bbox, vec![1], "bbox filter kept wrong ids");
 
@@ -15191,7 +15648,6 @@ mod tests {
 
         let tout = tempfile::NamedTempFile::new().unwrap();
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 6,
                 max_zoom: 6,
@@ -15216,7 +15672,7 @@ mod tests {
             vec![0, 2, 3]
         );
         // Exact per-feature filter still applies: only id=1 survives.
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let ids = read_all_ids(&reader);
         assert_eq!(ids, vec![1], "exact filter did not apply");
     }
@@ -15229,7 +15685,6 @@ mod tests {
 
         let tout = tempfile::NamedTempFile::new().unwrap();
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 6,
                 max_zoom: 6,
@@ -15254,7 +15709,6 @@ mod tests {
         // Full conversion (no bbox).
         let tout_full = tempfile::NamedTempFile::new().unwrap();
         let opts_full = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 6,
                 max_zoom: 6,
@@ -15262,7 +15716,7 @@ mod tests {
             ..Default::default()
         };
         let _report_full = convert_to_overviews(tin.path(), tout_full.path(), &opts_full).unwrap();
-        let reader_full = OverviewReader::open(tout_full.path()).unwrap();
+        let reader_full = Levels::open(tout_full.path()).unwrap();
         let ids_full = read_all_ids(&reader_full);
 
         // Bbox containing everything.
@@ -15274,7 +15728,7 @@ mod tests {
         let report_bbox = convert_to_overviews(tin.path(), tout_bbox.path(), &opts_bbox).unwrap();
         // All row groups intersect, so row_groups_read == row_groups_total.
         assert_eq!(report_bbox.row_groups_read, report_bbox.row_groups_total);
-        let reader_bbox = OverviewReader::open(tout_bbox.path()).unwrap();
+        let reader_bbox = Levels::open(tout_bbox.path()).unwrap();
         let ids_bbox = read_all_ids(&reader_bbox);
         assert_eq!(ids_bbox, ids_full);
     }
@@ -15298,7 +15752,6 @@ mod tests {
 
     fn attr_opts() -> ConvertOptions {
         ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 6,
                 max_zoom: 6,
@@ -15330,7 +15783,7 @@ mod tests {
                     report.row_groups_read, 2,
                     "stats pushdown did not fire (streaming={streaming})"
                 );
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1, 2], "streaming={streaming}");
             });
         }
@@ -15358,7 +15811,7 @@ mod tests {
                     report.row_groups_read, 1,
                     "bbox+filter selection must intersect (streaming={streaming})"
                 );
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1], "streaming={streaming}");
             });
         }
@@ -15378,7 +15831,6 @@ mod tests {
             super::super::source::with_eager_input(!streaming, || {
                 let tout = tempfile::NamedTempFile::new().unwrap();
                 let opts = ConvertOptions {
-                    mode: Mode::Duplicating,
                     levels: LevelPlan::ZoomRange {
                         min_zoom: 6,
                         max_zoom: 6,
@@ -15392,7 +15844,7 @@ mod tests {
                     report.row_groups_read, 1,
                     "streaming={streaming}: the prune must keep exactly the wrapped group"
                 );
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 // Post-hoc: the feature shifted -360° lies in the bbox.
                 let posthoc: Vec<i64> = (0..coords.len() as i64)
                     .filter(|&id| {
@@ -15418,7 +15870,6 @@ mod tests {
             super::super::source::with_eager_input(!streaming, || {
                 let tout = tempfile::NamedTempFile::new().unwrap();
                 let opts = ConvertOptions {
-                    mode: Mode::Duplicating,
                     levels: LevelPlan::ZoomRange {
                         min_zoom: 6,
                         max_zoom: 6,
@@ -15429,7 +15880,7 @@ mod tests {
                 let report = convert_to_overviews(tin.path(), tout.path(), &opts)
                     .unwrap_or_else(|e| panic!("streaming={streaming}: {e}"));
                 assert_eq!(report.row_groups_read, 1, "streaming={streaming}");
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![0], "streaming={streaming}");
             });
         }
@@ -15441,7 +15892,7 @@ mod tests {
     fn bbox_wrap_applies_to_pseudo_mercator() {
         let metres: Vec<(f64, f64)> = [(200.0, 10.0), (300.0, 10.0)]
             .iter()
-            .map(|&(lon, lat)| lnglat_to_webmerc(lon, lat))
+            .map(|&(lon, lat)| crate::world::lnglat_to_metres(lon, lat))
             .collect();
         let projjson = serde_json::json!({
             "type": "ProjectedCRS",
@@ -15458,7 +15909,6 @@ mod tests {
             super::super::source::with_eager_input(!streaming, || {
                 let tout = tempfile::NamedTempFile::new().unwrap();
                 let opts = ConvertOptions {
-                    mode: Mode::Duplicating,
                     levels: LevelPlan::ZoomRange {
                         min_zoom: 6,
                         max_zoom: 6,
@@ -15470,7 +15920,7 @@ mod tests {
                 let report = convert_to_overviews(tin.path(), tout.path(), &opts)
                     .unwrap_or_else(|e| panic!("streaming={streaming}: {e}"));
                 assert_eq!(report.row_groups_read, 1, "streaming={streaming}");
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![0], "streaming={streaming}");
             });
         }
@@ -15478,32 +15928,52 @@ mod tests {
 
     #[test]
     fn bbox_query_tests_the_box_and_its_world_width_copies() {
-        let q = BboxQuery::new(&[-165.0, 15.0, -155.0, 25.0], Crs::Epsg4326);
+        let q = BboxQuery::in_mercator([-165.0, 15.0, -155.0, 25.0]);
+        let shifted = |dx: f64| {
+            let (x0, x1) = (-165.0 + dx - WRAP_SLACK_M, -155.0 + dx + WRAP_SLACK_M);
+            [x0, 15.0, x1, 25.0]
+        };
         assert_eq!(
             q.boxes(),
             &[
                 [-165.0, 15.0, -155.0, 25.0],
-                [-525.0, 15.0, -515.0, 25.0],
-                [195.0, 15.0, 205.0, 25.0],
+                shifted(-WORLD_WIDTH_M),
+                shifted(WORLD_WIDTH_M),
             ]
         );
-        assert!(q.intersects(&[-160.0, 20.0, -160.0, 20.0]), "as stored");
-        assert!(q.intersects(&[200.0, 20.0, 200.0, 20.0]), "one wrap east");
-        assert!(q.intersects(&[-520.0, 20.0, -520.0, 20.0]), "one wrap west");
+        let at = |x: f64| q.intersects(&[x, 20.0, x, 20.0]);
+        assert!(at(-160.0), "as stored");
+        assert!(at(-160.0 + WORLD_WIDTH_M), "one wrap east");
+        assert!(at(-160.0 - WORLD_WIDTH_M), "one wrap west");
         assert!(!q.intersects(&[-160.0, 30.0, -160.0, 30.0]), "latitude");
         assert!(!q.intersects(&[0.0, 20.0, 0.0, 20.0]), "elsewhere");
 
-        let q = BboxQuery::new(&[-161.0, 9.0, -159.0, 11.0], Crs::Epsg3857);
-        let [base, west, east] = *q.boxes();
-        let world = 2.0 * WEBMERC_HALF_M;
+        let q = BboxQuery::new(&[-161.0, 9.0, -159.0, 11.0]);
+        let base = q.boxes()[0];
         assert_eq!(
             base,
-            bbox_to_crs_units(&[-161.0, 9.0, -159.0, 11.0], Crs::Epsg3857)
+            Crs::Epsg4326.bbox_to_mercator([-161.0, 9.0, -159.0, 11.0])
         );
-        assert_eq!(west, [base[0] - world, base[1], base[2] - world, base[3]]);
-        assert_eq!(east, [base[0] + world, base[1], base[2] + world, base[3]]);
-        let (x, y) = lnglat_to_webmerc(200.0, 10.0);
+        let (x, y) = crate::world::lnglat_to_metres(200.0, 10.0);
         assert!(q.intersects(&[x, y, x, y]));
+    }
+
+    /// A point on the edge of a wrapped copy, which the shift by a world in
+    /// metres rounds, still touches it.
+    #[test]
+    fn a_wrapped_bbox_keeps_the_points_on_its_edges() {
+        for lng in 181..=360 {
+            let lng = f64::from(lng);
+            for (x, at) in [(lng, lng - 360.0), (-lng, 360.0 - lng)] {
+                let (m, _) = crate::world::lnglat_to_metres(x, 0.0);
+                let on = [m, 0.0, m, 0.0];
+                for bbox in [[at, -5.0, at + 9.0, 5.0], [at - 9.0, -5.0, at, 5.0]] {
+                    assert!(BboxQuery::new(&bbox).intersects(&on), "{x} on {bbox:?}");
+                }
+                let past = [at + 1e-7, -5.0, at + 9.0, 5.0];
+                assert!(!BboxQuery::new(&past).intersects(&on), "{x} off {past:?}");
+            }
+        }
     }
 
     /// #553 review: an out-of-range exemplar's `row` is the row in the
@@ -15600,7 +16070,7 @@ mod tests {
                     ..attr_opts()
                 };
                 convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1, 3], "IN (streaming={streaming})");
 
                 // IS NULL keeps exactly the null-confidence row.
@@ -15610,7 +16080,7 @@ mod tests {
                     ..attr_opts()
                 };
                 convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![3], "IS NULL (streaming={streaming})");
 
                 // Three-valued OR: null confidence is rescued by the crop arm.
@@ -15620,7 +16090,7 @@ mod tests {
                     ..attr_opts()
                 };
                 convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1, 2, 3], "OR (streaming={streaming})");
 
                 // LIKE / NOT ILIKE (#826), through the same option.
@@ -15634,7 +16104,7 @@ mod tests {
                         ..attr_opts()
                     };
                     convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-                    let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                    let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                     assert_eq!(ids, want, "{filter} (streaming={streaming})");
                 }
             });
@@ -15728,7 +16198,6 @@ mod tests {
                 let source = test_memory_source(bytes, "multi.parquet");
                 let tout = tempfile::NamedTempFile::new().unwrap();
                 let opts = ConvertOptions {
-                    mode: Mode::Duplicating,
                     levels: LevelPlan::ZoomRange {
                         min_zoom: 6,
                         max_zoom: 6,
@@ -15740,7 +16209,7 @@ mod tests {
 
                 assert_eq!(report.row_groups_total, 4);
                 assert_eq!(report.row_groups_read, 1, "bbox pruning must fire");
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1], "only the (10,10) feature survives");
 
                 // No fetched range may touch a pruned row group's data pages.
@@ -15810,7 +16279,7 @@ mod tests {
 
             assert_eq!(report.row_groups_total, 4);
             assert_eq!(report.row_groups_read, 2, "filter pushdown must fire");
-            let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+            let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
             assert_eq!(ids, vec![1, 2]);
 
             // No fetched range may touch a pruned row group's data pages.
@@ -15853,10 +16322,10 @@ mod tests {
                 convert_to_overviews_source(&source, tout_remote.path(), &opts).unwrap();
 
             assert_eq!(report_remote.input_features, report_local.input_features);
-            assert_eq!(report_remote.total_rows, report_local.total_rows);
+            assert_eq!(report_remote.drawn_features, report_local.drawn_features);
             assert_eq!(
-                read_all_ids(&OverviewReader::open(tout_remote.path()).unwrap()),
-                read_all_ids(&OverviewReader::open(tout_local.path()).unwrap()),
+                read_all_ids(&Levels::open(tout_remote.path()).unwrap()),
+                read_all_ids(&Levels::open(tout_local.path()).unwrap()),
             );
             assert!(report_remote.remote_fetch.is_some());
         }
@@ -15887,7 +16356,7 @@ mod tests {
             // Reference: the local convert of the identical bytes.
             let tout_local = tempfile::NamedTempFile::new().unwrap();
             convert_to_overviews(tin.path(), tout_local.path(), &opts).unwrap();
-            let local_ids = read_all_ids(&OverviewReader::open(tout_local.path()).unwrap());
+            let local_ids = read_all_ids(&Levels::open(tout_local.path()).unwrap());
 
             let source = test_memory_source(bytes, "staged.parquet");
             let tout = tempfile::NamedTempFile::new().unwrap();
@@ -15895,7 +16364,7 @@ mod tests {
 
             // Staging must not change the output.
             assert_eq!(
-                read_all_ids(&OverviewReader::open(tout.path()).unwrap()),
+                read_all_ids(&Levels::open(tout.path()).unwrap()),
                 local_ids,
                 "staged remote convert must match the local convert row-for-row"
             );
@@ -16104,6 +16573,203 @@ mod tests {
             );
         }
 
+        /// Rolling remote staging (`--remote-staging rolling`) must produce
+        /// the same PMTiles as full staging and as a local read, while the
+        /// spill holds only a couple of parts at a time: each read stages a
+        /// window ahead, reads it, and frees it.
+        #[test]
+        fn rolling_remote_staging_matches_full_staging() {
+            use crate::overview::read::{ROLLING_PEAK_SPILL, ROLLING_TEST, ROLLING_WINDOWS_READ};
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = ROLLING_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let dir = tempfile::tempdir().unwrap();
+            let ranges = [0..3, 3..5, 5..7, 7..9, 9..n];
+            let objects = |tag: &str| -> Vec<(String, Vec<u8>)> {
+                ranges
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        (
+                            format!("{tag}-{i:03}.parquet"),
+                            partition_bytes(&geoms, r.clone(), Some(2)),
+                        )
+                    })
+                    .collect()
+            };
+            let source = |tag: &str| {
+                let objs = objects(tag);
+                crate::input::test_memory_multi_source(
+                    objs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+                )
+                .0
+            };
+            let opts = |staging| ConvertOptions {
+                remote_staging: staging,
+                ..multi_test_options()
+            };
+
+            let full_src = source("full");
+            let full_bytes = full_src.bytes_to_stage(None).unwrap();
+            let full = convert_sources_and_export(
+                &full_src,
+                dir.path(),
+                "full",
+                &opts(RemoteStaging::Full),
+            );
+
+            ROLLING_PEAK_SPILL.store(0, Relaxed);
+            ROLLING_WINDOWS_READ.store(0, Relaxed);
+            let rolling_src = source("rolling");
+            // About one part per window.
+            let window = full_bytes / ranges.len() as u64;
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(Some(window));
+            let rolling = convert_sources_and_export(
+                &rolling_src,
+                dir.path(),
+                "rolling",
+                &opts(RemoteStaging::Rolling),
+            );
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(None);
+
+            assert!(
+                full == rolling,
+                "rolling staging must not change the output"
+            );
+            let windows = ROLLING_WINDOWS_READ.load(Relaxed);
+            assert!(
+                windows >= 2 * (ranges.len() - 1),
+                "both passes read in windows: {windows}"
+            );
+            let peak = ROLLING_PEAK_SPILL.load(Relaxed);
+            assert!(
+                peak > 0 && peak < full_bytes,
+                "the spill holds a window or two ({peak} B), not the whole input ({full_bytes} B)"
+            );
+            assert!(
+                rolling_src.parts().iter().all(|p| p.spill_bytes() == 0),
+                "every window's spill is released"
+            );
+        }
+
+        /// `auto` weighs the columns and row groups the passes read: an input
+        /// too large for the spill volume as a whole still stages in full
+        /// when the part of it a run reads fits.
+        #[test]
+        fn auto_staging_weighs_what_the_run_reads() {
+            use crate::overview::convert::{place_staging, prepare_staging, TEST_FREE_SPACE};
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let dir = tempfile::tempdir().unwrap();
+            let source = |tag: &str| {
+                let names: Vec<String> = (0..2).map(|i| format!("{tag}-{i}.parquet")).collect();
+                let parts = [0..3, 3..n].map(|r| partition_bytes(&geoms, r, Some(2)));
+                let objects = names.iter().map(String::as_str).zip(parts);
+                crate::input::test_memory_multi_source(objects.collect()).0
+            };
+            let opts = multi_test_options();
+            let src = source("rows");
+            let whole = src.bytes_to_stage(None).unwrap();
+            TEST_FREE_SPACE.set(Some(whole));
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_some());
+            // Before the row groups are known nothing is weighed, so no
+            // part's released footer is read again (#815).
+            let fresh = source("fresh");
+            assert_eq!(fresh.resident_footers().unwrap(), 1);
+            place_staging(&fresh, &opts);
+            assert_eq!(fresh.resident_footers().unwrap(), 1);
+            let first = crate::input_set::RowGroupSelection::from_parts(vec![vec![0], vec![]]);
+            prepare_staging(&src, Some(&first), &opts);
+            assert!(src.rolling_stage_window().is_none());
+
+            // Chunks already on disk need no more room; once the rest does
+            // not fit, they are freed for the windows.
+            let held = src.staging_plan(Some(&first)).unwrap();
+            src.stage_within(&held, u64::MAX).unwrap();
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_none());
+            assert!(src.parts()[0].spill_bytes() > 0);
+            TEST_FREE_SPACE.set(Some(1));
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_some());
+            assert_eq!(src.parts()[0].spill_bytes(), 0);
+            TEST_FREE_SPACE.set(Some(whole));
+
+            // The conversion decides again behind its property projection.
+            for (properties, rolls) in [
+                (PropertySelection::default(), true),
+                (
+                    PropertySelection {
+                        exclude_all: true,
+                        ..PropertySelection::default()
+                    },
+                    false,
+                ),
+            ] {
+                let src = source(if rolls { "all" } else { "geometry" });
+                let opts = ConvertOptions {
+                    properties,
+                    ..multi_test_options()
+                };
+                convert_sources_and_export(&src, dir.path(), "auto", &opts);
+                assert_eq!(src.rolling_stage_window().is_some(), rolls);
+            }
+            TEST_FREE_SPACE.set(None);
+        }
+
+        /// The `--max-zoom auto` sample runs before the conversion decides
+        /// anything else: under rolling staging it too reads in windows and
+        /// frees each one, through the convert and the tiles entry points.
+        #[test]
+        fn auto_zoom_sample_rolls_too() {
+            use crate::overview::read::{ROLLING_PEAK_SPILL, ROLLING_TEST, ROLLING_WINDOWS_READ};
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = ROLLING_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let parts: Vec<Vec<u8>> = [0..3, 3..6, 6..n]
+                .map(|r| partition_bytes(&geoms, r, Some(2)))
+                .to_vec();
+            let source = |tag: &str| {
+                let names: Vec<String> = (0..3).map(|i| format!("{tag}-{i}.parquet")).collect();
+                let objects = names.iter().map(String::as_str).zip(parts.clone());
+                crate::input::test_memory_multi_source(objects.collect()).0
+            };
+            let opts = ConvertOptions {
+                auto_max_zoom: true,
+                remote_staging: RemoteStaging::Rolling,
+                ..multi_test_options()
+            };
+            type Sample = fn(&crate::input_set::ConvertSource, &ConvertOptions);
+            let entries: [(&str, Sample); 2] = [
+                ("convert", |s, o| {
+                    let diagnostics = crate::diagnostics::Diagnostics::silent();
+                    super::super::normalize_convert_options(s, o, &diagnostics).unwrap();
+                }),
+                ("tiles", |s, o| {
+                    let options = std::borrow::Cow::Borrowed(o);
+                    crate::overview::tiles::resolve_on_source(s, None, options).unwrap();
+                }),
+            ];
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(Some(1));
+            for (tag, sample) in entries {
+                ROLLING_PEAK_SPILL.store(0, Relaxed);
+                ROLLING_WINDOWS_READ.store(0, Relaxed);
+                let src = source(tag);
+                sample(&src, &opts);
+                assert!(ROLLING_WINDOWS_READ.load(Relaxed) >= 3, "{tag}");
+                assert!(ROLLING_PEAK_SPILL.load(Relaxed) > 0, "{tag}");
+                assert!(src.parts().iter().all(|p| p.spill_bytes() == 0), "{tag}");
+            }
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(None);
+        }
+
         /// #262 end-to-end guard: a full conversion from an `http://` input must
         /// succeed and match the local conversion. Without `allow_http` on the
         /// store the `http://` input builder-errors immediately, so this test
@@ -16132,8 +16798,8 @@ mod tests {
 
             assert_eq!(report_remote.input_features, report_local.input_features);
             assert_eq!(
-                read_all_ids(&OverviewReader::open(tout_remote.path()).unwrap()),
-                read_all_ids(&OverviewReader::open(tout_local.path()).unwrap()),
+                read_all_ids(&Levels::open(tout_remote.path()).unwrap()),
+                read_all_ids(&Levels::open(tout_local.path()).unwrap()),
             );
             let stats = report_remote
                 .remote_fetch
@@ -16278,7 +16944,7 @@ mod tests {
 
     /// Convert `tiny_polygons` over z0..z4 and assert the pyramid is clamped
     /// to the canonical level, with the skipped planned levels recorded.
-    fn assert_clamped_pyramid(mode: Mode, streaming: bool) {
+    fn assert_clamped_pyramid(streaming: bool) {
         super::super::source::with_eager_input(!streaming, || {
             let geoms = tiny_polygons(20);
             let tin = tempfile::NamedTempFile::new().unwrap();
@@ -16286,7 +16952,6 @@ mod tests {
             write_input(tin.path(), &geoms, false, None);
 
             let opts = ConvertOptions {
-                mode,
                 levels: LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 4,
@@ -16300,7 +16965,7 @@ mod tests {
             assert_eq!(report.levels[0].level, 0);
             assert_eq!(report.levels[0].zoom, Some(4));
             assert_eq!(report.levels[0].feature_count, geoms.len());
-            assert_eq!(report.total_rows, geoms.len());
+            assert_eq!(report.drawn_features, geoms.len());
 
             // The skipped planned levels are recorded coarse→fine with their
             // planned zoom and a positive GSD.
@@ -16323,7 +16988,7 @@ mod tests {
                 "failures: {:?}",
                 vr.failures().collect::<Vec<_>>()
             );
-            let reader = OverviewReader::open(tout.path()).unwrap();
+            let reader = Levels::open(tout.path()).unwrap();
             assert_eq!(reader.num_levels(), 1);
             let tpm = tempfile::NamedTempFile::new().unwrap();
             let export = crate::overview::export::export_pmtiles(
@@ -16338,23 +17003,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_coarse_levels_clamped_duplicating_memory() {
-        assert_clamped_pyramid(Mode::Duplicating, false);
+    fn empty_coarse_levels_clamped_memory() {
+        assert_clamped_pyramid(false);
     }
 
     #[test]
-    fn empty_coarse_levels_clamped_duplicating_streaming() {
-        assert_clamped_pyramid(Mode::Duplicating, true);
-    }
-
-    #[test]
-    fn empty_coarse_levels_clamped_partitioning_memory() {
-        assert_clamped_pyramid(Mode::Partitioning, false);
-    }
-
-    #[test]
-    fn empty_coarse_levels_clamped_partitioning_streaming() {
-        assert_clamped_pyramid(Mode::Partitioning, true);
+    fn empty_coarse_levels_clamped_streaming() {
+        assert_clamped_pyramid(true);
     }
 
     /// The degenerate extreme — NO level has any rows (empty input) — must
@@ -16367,7 +17022,6 @@ mod tests {
                 let tout = tempfile::NamedTempFile::new().unwrap();
                 write_input(tin.path(), &[], false, None);
                 let opts = ConvertOptions {
-                    mode: Mode::Duplicating,
                     levels: LevelPlan::ZoomRange {
                         min_zoom: 0,
                         max_zoom: 3,
@@ -16418,7 +17072,6 @@ mod tests {
         write_input(tin.path(), &geoms, false, None);
 
         let opts = ConvertOptions {
-            mode: Mode::Duplicating,
             levels: LevelPlan::ZoomRange {
                 min_zoom: 0,
                 max_zoom: 3,
@@ -16449,7 +17102,102 @@ mod tests {
             "failures: {:?}",
             vr.failures().collect::<Vec<_>>()
         );
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         assert_eq!(reader.num_levels(), 1);
+    }
+
+    /// #870: a lon/lat file and its EPSG:3857 twin are one input to convert.
+    mod mercator_twin_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Kind, centre in degrees, and half width and height in meters.
+        type Shape = (u8, f64, f64, f64, f64);
+        type Row = (i64, String, f64, Geometry<f64>);
+
+        fn geometry(&(kind, lng, lat, w, h): &Shape) -> Geometry<f64> {
+            let deg = |m: f64| m / 111_320.0;
+            let (w, h) = (deg(w), deg(h));
+            let r = geo::Rect::new((lng - w, lat - h), (lng + w, lat + h));
+            match kind {
+                0 => Geometry::Point(geo::Point::new(lng, lat)),
+                1 => Geometry::LineString(vec![r.min(), r.center(), r.max()].into()),
+                _ => Geometry::Polygon(r.to_polygon()),
+            }
+        }
+
+        /// Every level's rows, from a lon/lat file or its twin. The coarsest
+        /// level alone would hide a wrong one: a polygon that is hidden at its
+        /// level still appears above it, as a placeholder square.
+        fn levels(
+            geoms: &[Geometry<f64>],
+            crs: Option<geoarrow::datatypes::Metadata>,
+        ) -> Vec<Vec<Row>> {
+            let (tin, tout) = (
+                tempfile::NamedTempFile::new().unwrap(),
+                tempfile::NamedTempFile::new().unwrap(),
+            );
+            write_input(tin.path(), geoms, false, crs);
+            let options = ConvertOptions {
+                levels: LevelPlan::ZoomRange {
+                    min_zoom: 0,
+                    max_zoom: 5,
+                },
+                ..Default::default()
+            };
+            convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+            let reader = Levels::open(tout.path()).unwrap();
+            (0..reader.num_levels())
+                .map(|level| read_level_rows(&reader, level))
+                .collect()
+        }
+
+        fn check(shapes: &[Shape]) {
+            let degrees: Vec<_> = shapes.iter().map(geometry).collect();
+            let metres: Vec<_> = degrees
+                .iter()
+                .map(|g| Crs::Epsg4326.geometry_to_mercator(g.clone()))
+                .collect();
+            let md = geoarrow::datatypes::Metadata::new(
+                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
+                    "type": "ProjectedCRS",
+                    "name": "WGS 84 / Pseudo-Mercator",
+                    "id": { "authority": "EPSG", "code": 3857 }
+                })),
+                None,
+            );
+            assert_eq!(
+                levels(&degrees, None),
+                levels(&metres, Some(md)),
+                "{shapes:?}"
+            );
+        }
+
+        /// A strip that is 23 km tall on the ground at 62 N and 51 km in
+        /// Mercator, so its level shows which one was measured.
+        #[test]
+        fn a_high_latitude_strip_gets_its_twins_level() {
+            check(&[(2, 25.0, 62.8, 700.0, 11_600.0), (0, 0.0, 0.0, 0.0, 0.0)]);
+        }
+
+        proptest! {
+            // Two converts a case, so few cases of many shapes.
+            #![proptest_config(ProptestConfig::with_cases(4))]
+            #[test]
+            fn twins_get_the_same_levels(
+                shapes in proptest::collection::vec(
+                    (
+                        0u8..3,
+                        -170.0f64..170.0,
+                        -84.0f64..84.0,
+                        (1.0f64..5.5).prop_map(|e| 10f64.powf(e)),
+                        (1.0f64..5.5).prop_map(|e| 10f64.powf(e)),
+                    ),
+                    1..100,
+                ),
+            ) {
+                check(&shapes);
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 #
 # render.sh - V2 quality-evaluation renders (see render.py docstring).
 #
-# Renders one PNG per overview level (duplicating mode) + one PNG per
+# Renders one PNG per overview level + one PNG per
 # matching tippecanoe zoom from the goldens, then writes the contact
 # sheet (data/renders/index.html) and corpus/V2_METRICS.md.
 #

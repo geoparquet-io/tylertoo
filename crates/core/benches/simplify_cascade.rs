@@ -5,7 +5,8 @@
 //! polygon fixtures at a production-shaped chain: 15 levels, fine to
 //! coarse, mostly full-geometry steps with three zoom-band `Point` steps at the
 //! coarse end (#317), matching how a `tiles` run's level plan actually looks.
-//! Both fixtures use longitude/latitude coordinates (EPSG:4326).
+//! Both fixtures are lon/lat and are projected to Web Mercator first, as
+//! convert does.
 //!
 //! Run with: cargo bench --package tylertoo-core --bench `simplify_cascade`
 
@@ -19,11 +20,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use geo::Geometry;
+use geo::{Geometry, MapCoords};
 use geoarrow::array::from_arrow_array;
 use tylertoo_core::internal::batch_processor::extract_geometries_from_array;
 use tylertoo_core::internal::overview::simplify::{
-    simplify_cascade, CascadeStep, CollapseMode, Crs, SimplifyOptions,
+    simplify_cascade, CascadeStep, CollapseMode, SimplifyOptions,
 };
 use tylertoo_io::open_parquet;
 
@@ -96,18 +97,16 @@ fn cascade_steps() -> Vec<CascadeStep> {
 }
 
 fn bench_simplify_cascade(c: &mut Criterion) {
-    // The previous series treated degree coordinates as meters. Keep the
-    // corrected coordinate units explicit in the benchmark history.
-    let mut group = c.benchmark_group("simplify_cascade/epsg4326");
+    // Convert folds Web Mercator meters (#870); the `epsg4326` series that
+    // came before this one folded degrees, so its times do not compare.
+    let mut group = c.benchmark_group("simplify_cascade/mercator");
     group.measurement_time(Duration::from_secs(5));
     group.sample_size(20);
 
     let steps = cascade_steps();
-    // The existing ids time the fold with collapsed parts dropped, as before
-    // #745, so their history stays comparable. Since #745 the default turns
-    // collapsed parts into placeholder squares, which costs more on a
-    // boundary with many small islands (about +55% on fieldmaps_boundary);
-    // the `square/` ids track that default from here on.
+    // The unprefixed ids time the fold with collapsed parts dropped. The
+    // `square/` ids time the default, which turns them into placeholder
+    // squares.
     let opts = SimplifyOptions::default().with_collapse(CollapseMode::Drop);
     let square_opts = SimplifyOptions::default();
 
@@ -121,6 +120,8 @@ fn bench_simplify_cascade(c: &mut Criterion) {
             fixtures::missing("simplify_cascade", label);
             continue;
         };
+        let geom =
+            geom.map_coords(|c| tylertoo_core::internal::world::lnglat_to_metres(c.x, c.y).into());
         let verts = geo::coords_iter::CoordsIter::coords_count(&geom) as u64;
         group.throughput(Throughput::Elements(verts));
         for (id, opts) in [
@@ -132,7 +133,6 @@ fn bench_simplify_cascade(c: &mut Criterion) {
                     black_box(simplify_cascade(
                         black_box(geom),
                         black_box(&steps),
-                        Crs::Epsg4326,
                         black_box(opts),
                         &tylertoo_core::internal::diagnostics::Diagnostics::default(),
                     ))

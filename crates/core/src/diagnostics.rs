@@ -7,10 +7,16 @@ mod losses;
 pub use losses::SourceLosses;
 
 pub(crate) const MAX_PYTHON_LOSS_BYTES: usize = 64 << 20;
+
+/// Advice shared by empty-level diagnostics and frontend flag checks.
+#[doc(hidden)]
+pub const EMPTY_LEVEL_ADVICE: &str = "To draw small polygons there as points, pass --collapse --polygon-visibility 0 and add a point layer to the map style. To keep short lines, lower --line-visibility. See https://geoparquet-io.github.io/tylertoo/reference/tuning/#geometry-detail";
+use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::overview::convert::{crs_coordinate_range, reprojection_advice, OutOfRangeExemplar};
+use crate::overview::export::SizeValve;
 use crate::overview::level::Crs;
 use crate::tile::WEBMERC_HALF_M;
 use serde::{Deserialize, Serialize};
@@ -105,6 +111,14 @@ pub enum Diagnostic {
     FullResolutionFallback { count: usize },
     #[non_exhaustive]
     ValidationSkipped { count: usize },
+    /// Features that `valve` joined to others (`merged`) or left out to hold
+    /// the tile size limit, counted once in each tile (#939).
+    #[non_exhaustive]
+    FeaturesReduced {
+        count: usize,
+        valve: SizeValve,
+        merged: usize,
+    },
     #[non_exhaustive]
     Merged { count: usize },
     #[non_exhaustive]
@@ -113,7 +127,7 @@ pub enum Diagnostic {
     /// they carried. Sources also count in `ValveDropped`.
     #[non_exhaustive]
     MergedDropped { count: usize, sources: usize },
-    /// Written tiles at a coarser grid, grouped by zoom.
+    /// Tiles drawn on a coarser grid, grouped by zoom.
     #[non_exhaustive]
     ExtentReduced {
         count: usize,
@@ -138,6 +152,64 @@ pub enum Diagnostic {
         name: String,
         data_type: String,
     },
+    /// An integer property written as an int (64-bit, or a decimal with
+    /// scale <= 0) holds a value past 2^53, or below -2^52 in MVT (a negative
+    /// int is zigzag-encoded) and -2^53 in MLT, which JavaScript decoders read
+    /// as a double and round (#942). `name` is the published name `--string-property` takes.
+    #[non_exhaustive]
+    WideIntegerProperty { count: usize, name: String },
+    /// A `--property-min-zoom` rule's zoom is past the archive's finest zoom,
+    /// `top`, which carries the property on every feature (#794).
+    #[non_exhaustive]
+    PropertyMinZoomPastTop {
+        count: usize,
+        name: String,
+        zoom: u8,
+        top: u8,
+    },
+    /// `band`, the last to have the property of a `--property-min-zoom`
+    /// rule, ends at zoom `end`, before both the rule's zoom and the
+    /// archive's finest, so only features large enough have the property (#794).
+    #[non_exhaustive]
+    PropertyMinZoomPastBand {
+        count: usize,
+        name: String,
+        zoom: u8,
+        end: u8,
+        band: String,
+    },
+    /// A `--property-min-zoom` rule does not reach the pre-tiled `band`,
+    /// which has the property and starts below the rule's zoom (#794).
+    #[non_exhaustive]
+    PropertyMinZoomNotApplied {
+        count: usize,
+        name: String,
+        band: String,
+    },
+    /// A `--feature-id` value is past 2^53, which JavaScript clients read as
+    /// a double and round (#953). `name` is the column.
+    #[non_exhaustive]
+    WideFeatureId { count: usize, name: String },
+    /// A `pyramid` band that `--string-property` does not apply to (#953): a
+    /// GeoParquet or cell band without the property, or a pre-tiled one that keeps
+    /// it as `kept`, its `vector_layers` type.
+    #[non_exhaustive]
+    StringPropertyNotApplied {
+        count: usize,
+        name: String,
+        band: String,
+        kept: Option<String>,
+    },
+    /// `--feature-order` names a property `layer` does not carry, so its
+    /// features keep the input order (#361, #949).
+    #[non_exhaustive]
+    FeatureOrderColumnAbsent {
+        count: usize,
+        name: String,
+        layer: String,
+        /// The properties the layer does carry.
+        available: Vec<String>,
+    },
     #[non_exhaustive]
     CrsMetadata { count: usize, reason: CrsWarning },
     #[non_exhaustive]
@@ -147,6 +219,9 @@ pub enum Diagnostic {
     },
     #[non_exhaustive]
     UnusableGeometry { count: usize, total: usize },
+    /// Rows of a table of cells with no `--cell-column` id (#945).
+    #[non_exhaustive]
+    CellIdMissing { count: usize, total: usize },
     #[non_exhaustive]
     CrsAssumed {
         count: usize,
@@ -166,6 +241,13 @@ pub enum Diagnostic {
         first_written_gsd: f64,
         first_written_zoom: Option<u8>,
     },
+    /// Polygons written as points, counted once per exported zoom (#947):
+    /// small ones under `--collapse`, all of them in a `point` band.
+    #[non_exhaustive]
+    PolygonsAsPoints {
+        count: usize,
+        zooms: std::collections::BTreeSet<u8>,
+    },
     #[non_exhaustive]
     MemoryBudget {
         count: usize,
@@ -184,6 +266,18 @@ pub enum Diagnostic {
         input: String,
         parts: usize,
         ratio: f64,
+    },
+    /// The streamed level assignment's working maps outgrew the preflight's
+    /// prediction from the row-group bounds by 4x or more (#928): rows
+    /// crowd where later row groups' bounds overlap. Both sizes are bytes;
+    /// `input` is the input's root path.
+    #[non_exhaustive]
+    AssignMemoryUnderestimated {
+        count: usize,
+        input: String,
+        parts: usize,
+        predicted_bytes: u64,
+        observed_bytes: u64,
     },
     /// The `--valve-scope smooth|zoom` predictor (`predictor`), or the
     /// floors it set, outgrew the export's memory budget, and the export
@@ -306,17 +400,27 @@ macro_rules! event_count {
             | Self::InvalidAfterSimplify { count }
             | Self::FullResolutionFallback { count }
             | Self::ValidationSkipped { count }
+            | Self::FeaturesReduced { count, .. }
             | Self::Merged { count }
             | Self::ValveDropped { count }
             | Self::MergedDropped { count, .. }
             | Self::ExtentReduced { count, .. }
             | Self::TilesOverLimit { count, .. }
             | Self::PropertySkipped { count, .. }
+            | Self::WideIntegerProperty { count, .. }
+            | Self::WideFeatureId { count, .. }
+            | Self::PropertyMinZoomPastTop { count, .. }
+            | Self::PropertyMinZoomPastBand { count, .. }
+            | Self::PropertyMinZoomNotApplied { count, .. }
+            | Self::StringPropertyNotApplied { count, .. }
+            | Self::FeatureOrderColumnAbsent { count, .. }
             | Self::CrsMetadata { count, .. }
             | Self::CoveringRejected { count, .. }
             | Self::UnusableGeometry { count, .. }
+            | Self::CellIdMissing { count, .. }
             | Self::CrsAssumed { count, .. }
             | Self::EmptyLevels { count, .. }
+            | Self::PolygonsAsPoints { count, .. }
             | Self::MemoryBudget { count, .. }
             | Self::Advisory { count, .. }
             | Self::DiskShortage { count, .. }
@@ -324,6 +428,7 @@ macro_rules! event_count {
             | Self::SharedBordersUnpinned { count }
             | Self::ValveFloorsShed { count, .. }
             | Self::UnsortedInput { count, .. }
+            | Self::AssignMemoryUnderestimated { count, .. }
             | Self::PyramidSharedTiles { count }
             | Self::PyramidSkippedTiles { count }
             | Self::PyramidMissingBounds { count }
@@ -343,6 +448,18 @@ impl Diagnostic {
     pub fn count(&self) -> usize {
         *event_count!(self)
     }
+    /// Whether a frontend need not print it: [`Self::FeaturesReduced`], which
+    /// a run logs as a warning, and what that says in short.
+    pub fn is_detail(&self) -> bool {
+        matches!(
+            self,
+            Self::FeaturesReduced { .. }
+                | Self::Merged { .. }
+                | Self::ValveDropped { .. }
+                | Self::MergedDropped { .. }
+                | Self::ExtentReduced { .. }
+        )
+    }
     /// Whether a frontend that hands its caller a report, not a log
     /// (Python), raises this as a warning instead: advice a run owes its
     /// caller, whether it then succeeds or fails (#768). Logged under
@@ -351,8 +468,34 @@ impl Diagnostic {
     pub fn is_user_warning(&self) -> bool {
         matches!(
             self,
-            Self::DiskShortage { .. } | Self::UnsortedInput { .. } | Self::ValveFloorsShed { .. }
+            Self::DiskShortage { .. }
+                | Self::UnsortedInput { .. }
+                | Self::ValveFloorsShed { .. }
+                | Self::WideIntegerProperty { .. }
+                | Self::WideFeatureId { .. }
+                | Self::PropertyMinZoomPastTop { .. }
+                | Self::PropertyMinZoomPastBand { .. }
+                | Self::PropertyMinZoomNotApplied { .. }
+                | Self::StringPropertyNotApplied { .. }
+                | Self::FeatureOrderColumnAbsent { .. }
+                | Self::AssignMemoryUnderestimated { .. }
         )
+    }
+    /// Whether this is about the run or its input as a whole, so that the
+    /// jobs of one build repeat it and do not add to it.
+    pub(crate) fn is_fact(&self) -> bool {
+        self.is_user_warning()
+            || matches!(
+                self,
+                Self::Advisory { .. }
+                    | Self::MemoryBudget { .. }
+                    | Self::RowGroupAutoscaled { .. }
+                    | Self::PropertySkipped { .. }
+                    | Self::CrsAssumed { .. }
+                    | Self::CrsMetadata { .. }
+                    | Self::CoveringRejected { .. }
+                    | Self::EmptyLevels { .. }
+            )
     }
     fn count_mut(&mut self) -> &mut usize {
         event_count!(self)
@@ -362,7 +505,8 @@ impl Diagnostic {
         // identity (including CRS). Only the counts and totals merge here.
         let count = self.count().saturating_add(event.count());
         match (&mut *self, event) {
-            (Self::MergedDropped { sources: a, .. }, Self::MergedDropped { sources: b, .. }) => {
+            (Self::FeaturesReduced { merged: a, .. }, Self::FeaturesReduced { merged: b, .. })
+            | (Self::MergedDropped { sources: a, .. }, Self::MergedDropped { sources: b, .. }) => {
                 *a = a.saturating_add(*b);
             }
             (
@@ -383,7 +527,8 @@ impl Diagnostic {
                     _ => None,
                 };
             }
-            (Self::UnusableGeometry { total: a, .. }, Self::UnusableGeometry { total: b, .. }) => {
+            (Self::UnusableGeometry { total: a, .. }, Self::UnusableGeometry { total: b, .. })
+            | (Self::CellIdMissing { total: a, .. }, Self::CellIdMissing { total: b, .. }) => {
                 *a = a.saturating_add(*b)
             }
             (
@@ -400,6 +545,9 @@ impl Diagnostic {
             ) => {
                 crate::stats::keep_largest(a, b.iter().copied());
                 *m = m.saturating_add(*n);
+            }
+            (Self::PolygonsAsPoints { zooms: a, .. }, Self::PolygonsAsPoints { zooms: b, .. }) => {
+                a.extend(b);
             }
             _ => {}
         }
@@ -420,49 +568,65 @@ impl Diagnostic {
                 Self::CoveringRejected { reason: a, .. },
                 Self::CoveringRejected { reason: b, .. },
             ) => a == b,
-            (Self::PropertySkipped { name: a, .. }, Self::PropertySkipped { name: b, .. }) => {
-                a == b
+            _ => {
+                std::mem::discriminant(self) == std::mem::discriminant(other)
+                    && self.property_name() == other.property_name()
             }
-            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
+    /// The property a per-property event is about, which keys its count
+    /// (#434, #942); `None` for every other kind.
+    fn property_name(&self) -> Option<&str> {
+        match self {
+            Self::PropertySkipped { name, .. }
+            | Self::WideIntegerProperty { name, .. }
+            | Self::WideFeatureId { name, .. } => Some(name),
+            _ => None,
         }
     }
 
     fn same_kind(&self, other: &Self) -> bool {
-        // Counts and denominators aggregate; every other payload belongs to
-        // its own context. Comparing normalized events also covers future
-        // variants, rather than silently keeping their first payload.
-        fn context_key(event: &Diagnostic) -> Diagnostic {
-            let mut event = event.clone();
-            *event.count_mut() = 0;
-            match &mut event {
-                Diagnostic::OutOfRange {
-                    context: Some(c), ..
-                }
-                | Diagnostic::Wrapped {
-                    context: Some(c), ..
-                }
-                | Diagnostic::Unprojectable {
-                    context: Some(c), ..
-                } => {
-                    c.total = 0;
-                    c.max_abs = 0.0;
-                }
-                Diagnostic::UnusableGeometry { total, .. } => *total = 0,
-                Diagnostic::MergedDropped { sources, .. } => *sources = 0,
-                Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
-                Diagnostic::TilesOverLimit {
-                    largest,
-                    merged_tiles,
-                    ..
-                } => {
-                    largest.clear();
-                    *merged_tiles = 0;
-                }
-                _ => {}
+        self.context_key() == other.context_key()
+    }
+
+    /// The event without its counts and denominators, which aggregate; every
+    /// other payload belongs to its own context. Comparing normalized events
+    /// also covers future variants, rather than silently keeping their first
+    /// payload.
+    fn context_key(&self) -> Diagnostic {
+        let mut event = self.clone();
+        *event.count_mut() = 0;
+        match &mut event {
+            Diagnostic::OutOfRange {
+                context: Some(c), ..
             }
-            event
+            | Diagnostic::Wrapped {
+                context: Some(c), ..
+            }
+            | Diagnostic::Unprojectable {
+                context: Some(c), ..
+            } => {
+                c.total = 0;
+                c.max_abs = 0.0;
+            }
+            Diagnostic::CellIdMissing { total: n, .. }
+            | Diagnostic::UnusableGeometry { total: n, .. }
+            | Diagnostic::FeaturesReduced { merged: n, .. }
+            | Diagnostic::MergedDropped { sources: n, .. } => *n = 0,
+            Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
+            Diagnostic::PolygonsAsPoints { zooms, .. } => zooms.clear(),
+            Diagnostic::TilesOverLimit {
+                largest,
+                merged_tiles,
+                ..
+            } => {
+                largest.clear();
+                *merged_tiles = 0;
+            }
+            _ => {}
         }
-        context_key(self) == context_key(other)
+        event
     }
 }
 
@@ -493,10 +657,27 @@ impl fmt::Display for Diagnostic {
             Self::InvalidAfterSimplify {..} => write!(f, "{n} invalid RDP candidate(s) required repair or epsilon retries"),
             Self::FullResolutionFallback {..} => write!(f, "{n} polygon(s) kept at full resolution after invalid RDP candidates"),
             Self::ValidationSkipped {..} => write!(f, "{n} oversized RDP candidate(s) skipped exact validity checking and were assumed valid (#242)"),
+            Self::FeaturesReduced {valve,merged,..} => {
+                f.write_str("To hold the tile size limit, ")?;
+                let left_out = n - merged;
+                if *merged > 0 {
+                    write!(f, "{merged} feature(s) were joined to like ones and lost their own values")?;
+                }
+                if left_out > 0 {
+                    let and = if *merged > 0 { ", and " } else { "" };
+                    write!(f, "{and}{left_out} feature(s) were left out")?;
+                }
+                write!(f, " (each counted once in every tile that has it). To keep more, raise --max-compressed-tile-size or --max-tile-size, drop columns, or leave columns out of low zooms with --property-min-zoom.")?;
+                match valve {
+                    SizeValve::Merge if *merged > 0 => write!(f, " --size-valve drop leaves features out instead of joining them."),
+                    SizeValve::Merge => Ok(()),
+                    SizeValve::Drop => write!(f, " --size-valve merge joins lines and polygons instead of leaving them out."),
+                }
+            }
             Self::Merged {..} => write!(f, "{n} tile feature(s) merged by the size valve"),
             Self::ValveDropped {..} => write!(f, "{n} tile feature(s) dropped by the size valve"),
             Self::MergedDropped {sources,..} => write!(f, "{n} merged feature(s) carrying {sources} source feature(s) dropped by the size valve"),
-            Self::ExtentReduced {zoom,min_extent,..} => write!(f, "{n} tile(s) at z{zoom} written at reduced extent; smallest extent {min_extent}"),
+            Self::ExtentReduced {zoom,min_extent,..} => write!(f, "{n} tile(s) at z{zoom} drawn on a coarser grid; coarsest {min_extent} units a side"),
             Self::TilesOverLimit {largest,merged_tiles,..} => {
                 write!(f, "{n} tile(s) still over the size limit, written as is")?;
                 if !largest.is_empty() {
@@ -509,14 +690,27 @@ impl fmt::Display for Diagnostic {
                 Ok(())
             }
             Self::PropertySkipped {name,data_type,..} => write!(f, "property {name:?} ({data_type}) skipped: no MVT encoding"),
+            Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53 or below -2^52; JavaScript clients such as MapLibre GL JS read tile numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
+            Self::WideFeatureId {name,..} => write!(f, "--feature-id {name:?} holds ids past 2^53; JavaScript clients such as MapLibre GL JS read feature ids as doubles and round them, so setFeatureState can target a different feature. Instead of --feature-id, pass --string-property {name} and set promoteId to {name:?} on the MapLibre source (#953)"),
+            Self::PropertyMinZoomPastBand {name,zoom,end,band,..} => write!(f, "--property-min-zoom delays {name:?} to z{zoom}, but band {band} ends at z{end}: only features as large as the rule's SIZE, if it has one, carry {name:?}"),
+            Self::PropertyMinZoomNotApplied {name,band,..} => write!(f, "--property-min-zoom does not reach the pre-tiled band {band}, which keeps {name:?}: tile that band again from its GeoParquet to apply it"),
+            Self::PropertyMinZoomPastTop {name,zoom,top,..} => write!(f, "--property-min-zoom delays {name:?} to z{zoom}, but the tiles end at z{top}, which maps also draw at deeper zooms: z{top} carries it on every feature"),
+            Self::StringPropertyNotApplied {name,band,kept:None,..} => write!(f, "band {band} has no property {name:?}, so --string-property {name} does not apply to it"),
+            Self::StringPropertyNotApplied {name,band,kept:Some(ty),..} => write!(f, "--string-property {name} does not reach the pre-tiled band {band}, which keeps {name:?} as {ty}: tile that band again from its GeoParquet to write it as text"),
+            Self::FeatureOrderColumnAbsent {name,layer,available,..} => write!(f, "--feature-order names {name:?}, which layer {layer:?} does not publish, so the order is unchanged (input row order). Available: {}", available.join(", ")),
             Self::CrsMetadata {reason,..} => reason.fmt(f),
             Self::CoveringRejected {reason,..} => write!(f, "bbox covering fast path declined: {reason}; reading the geometry column"),
             Self::UnusableGeometry {total,..} => write!(f, "skipping {n} of {total} input rows with a null, empty, or non-finite geometry"),
+            Self::CellIdMissing {total,..} => write!(f, "skipping {n} of {total} input rows with a null cell id"),
             Self::CrsAssumed {input,root,..} => write!(f, "input {input}: no CRS declared in the GeoParquet metadata; assuming WGS84 lon/lat (EPSG:4326). If the coordinates are not lon/lat degrees the output will be misplaced — check the input with `gpio inspect {}`", gpio_inspect_arg(if root.is_empty() { input } else { root })),
             Self::EmptyLevels {levels,gsd_min,gsd_max,input_features,first_written_gsd,first_written_zoom,..} => {
                 let ids = levels.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
                 let zoom = first_written_zoom.map_or_else(String::new, |z| format!(" (zoom {z})"));
-                write!(f, "omitting {n} empty level(s) [{ids}] spanning GSD {gsd_max:.2}–{gsd_min:.2} m: none of the {input_features} input feature(s) are visible at those scales (visibility gates / density budget); the output pyramid starts at GSD {first_written_gsd:.2} m{zoom}. To populate coarse levels, lower --polygon-visibility/--line-visibility, or pass --collapse to keep sub-GSD polygons as representative points (see docs/OVERVIEW_TUNING.md)")
+                write!(f, "omitting {n} empty level(s) [{ids}] spanning GSD {gsd_max:.2}–{gsd_min:.2} m: none of the {input_features} input feature(s) are visible at those scales (visibility gates / density budget); the output pyramid starts at GSD {first_written_gsd:.2} m{zoom}. {EMPTY_LEVEL_ADVICE}")
+            }
+            Self::PolygonsAsPoints {zooms,..} => {
+                let zooms = zooms.iter().map(|z| format!("z{z}")).collect::<Vec<_>>().join(", ");
+                write!(f, "some polygons are written as points at {zooms}; a fill layer does not draw them, so add a circle layer to the map style")
             }
             Self::SavedPlan {diagnostics,..} => {
                 write!(f, "saved plan (whole input): {}", diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
@@ -535,11 +729,12 @@ impl fmt::Display for Diagnostic {
             }
             Self::UnsortedInput {input,parts,ratio,..} => {
                 write!(f, "the input is not sorted by location: consecutive rows lie {ratio:.1}x farther apart on average than in spatially sorted data. tylertoo keeps the input's row order, so tiles over the size cap will merge or drop features unevenly and may show stripes. Sort the input first: ")?;
-                if *parts > 1 {
-                    write!(f, "run `gpio sort hilbert <part> <sorted part>` on each of the {parts} files under {}", gpio_inspect_arg(input))
-                } else {
-                    write!(f, "`gpio sort hilbert {} {}`", gpio_inspect_arg(input), gpio_inspect_arg(&hilbert_output(input)))
-                }
+                f.write_str(&sort_advice(input, *parts))
+            }
+            Self::AssignMemoryUnderestimated {input,parts,predicted_bytes,observed_bytes,..} => {
+                let mib = |b: u64| b as f64 / f64::from(1u32 << 20);
+                write!(f, "the level assignment's working maps reached {:.0} MiB, over 4x the {:.0} MiB the preflight predicted from the input's row-group bounds: the memory estimate was low for this input's row-group layout, which crowds rows where later row groups overlap, so the run may need more memory than the preflight priced. Sort the input by location: ", mib(*observed_bytes), mib(*predicted_bytes))?;
+                f.write_str(&sort_advice(input, *parts))
             }
             Self::PyramidSharedTiles {..} => write!(f, "{n} tile(s) shared across bands; counted once in the merged archive"),
             Self::PyramidSkippedTiles {..} => write!(f, "{n} tile(s) outside their band's declared zoom range skipped"),
@@ -554,8 +749,8 @@ impl fmt::Display for Diagnostic {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SourceLoss {
-    /// Row index: selected input stream before assignment, or original overview file at export.
-    /// Convert reports restore this to the original input row index.
+    /// Row index in the convert's input. At export, the row in the overview
+    /// file when the file does not record its input rows.
     pub id: u64,
     /// Caller-provided MVT ID at export. It may repeat; `id` remains unique.
     #[serde(default)]
@@ -566,7 +761,8 @@ pub struct SourceLoss {
     pub cause: SourceLossCause,
 }
 
-/// The stage responsible for an absent source feature.
+/// The stage responsible for an absent source feature. Of the causes its tiles
+/// give, the first here is reported: one merged in any tile is drawn there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -576,9 +772,9 @@ pub enum SourceLossCause {
     Filtered,
     OutsideBbox,
     OutsideMask,
+    Merged,
     EncodeDropped,
     Quantized,
-    Merged,
     ValveDropped,
     ClipDropped,
 }
@@ -595,18 +791,24 @@ pub enum AccountingError {
 #[derive(Debug)]
 pub struct Diagnostics {
     emit_logs: bool,
+    /// The zooms the run exports.
+    pub(crate) zooms: std::ops::RangeInclusive<u8>,
     events: Mutex<Vec<Diagnostic>>,
     accounting: Mutex<accounting::Accounting>,
     input_rows: Mutex<Option<crate::input_set::StreamRowLocator>>,
+    /// The user warnings logged so far, shared by the sinks of one run.
+    warned: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Default for Diagnostics {
     fn default() -> Self {
         Self {
             emit_logs: true,
+            zooms: 0..=u8::MAX,
             events: Mutex::default(),
             accounting: Mutex::default(),
             input_rows: Mutex::default(),
+            warned: Arc::default(),
         }
     }
 }
@@ -618,6 +820,29 @@ impl Diagnostics {
 
     pub(crate) fn disk_shortage(&self, message: String) {
         self.once(Diagnostic::DiskShortage { count: 1, message });
+    }
+
+    /// The sink of a run that exports only `zooms`.
+    pub(crate) fn for_zooms(zooms: std::ops::RangeInclusive<u8>) -> Self {
+        Self {
+            zooms,
+            ..Self::default()
+        }
+    }
+
+    /// A sink of the same run as `run`: a user warning either has logged is
+    /// not logged again by the other (#953).
+    pub(crate) fn logging_with(mut self, run: &Self) -> Self {
+        self.warned = Arc::clone(&run.warned);
+        self
+    }
+
+    /// Whether no sink of this run has logged the user warning `event`.
+    fn first_to_warn(&self, event: &Diagnostic) -> bool {
+        self.warned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(event.to_string())
     }
 
     /// Defer metadata warnings until the input is used by an operation.
@@ -736,9 +961,36 @@ impl Diagnostics {
     pub fn record(&self, event: Diagnostic) {
         self.insert(event, false);
     }
+    /// Aggregate an event that [`Self::record`] keeps quiet, and log it by
+    /// itself: each is about an input of its own.
+    pub(crate) fn record_each(&self, event: Diagnostic) {
+        if self.emit_logs {
+            log::warn!("{event}");
+        }
+        self.record(event);
+    }
     /// Record a warning once in this run, even for multipart input.
     pub fn once(&self, event: Diagnostic) {
         self.insert(event, true);
+    }
+    /// Log an event that [`Self::record`] keeps quiet until all of the run is
+    /// counted.
+    pub(crate) fn log_total(&self, is: fn(&Diagnostic) -> bool) {
+        if self.emit_logs {
+            for event in self.snapshot() {
+                if is(&event) {
+                    log::warn!("{event}");
+                }
+            }
+        }
+    }
+    /// Warn once how many features a finished run lost to the size limit, over
+    /// all its layers and bands.
+    pub(crate) fn log_reduced<'a>(events: impl IntoIterator<Item = &'a Diagnostic>) {
+        let run = Self::default();
+        let reduced = |event: &&Diagnostic| matches!(event, Diagnostic::FeaturesReduced { .. });
+        run.extend(events.into_iter().filter(reduced).cloned());
+        run.log_total(|_| true);
     }
     fn insert(&self, event: Diagnostic, once: bool) {
         if event.count() == 0 {
@@ -768,8 +1020,16 @@ impl Diagnostics {
                             | CoveringWarning::Reprojected,
                         ..
                     } => log::debug!("{event}"),
+                    // The first says too little: `log_total` or `record_each`
+                    // logs these.
+                    Diagnostic::PolygonsAsPoints { .. }
+                    | Diagnostic::FeaturesReduced { .. }
+                    | Diagnostic::CellIdMissing { .. } => {}
+                    _ if event.is_detail() => log::info!("{event}"),
                     _ if event.is_user_warning() => {
-                        log::warn!(target: USER_WARNING_LOG_TARGET, "{event}");
+                        if self.first_to_warn(&event) {
+                            log::warn!(target: USER_WARNING_LOG_TARGET, "{event}");
+                        }
                     }
                     _ => log::warn!("{event}"),
                 }
@@ -797,6 +1057,7 @@ impl Diagnostics {
                     Diagnostic::MemoryBudget { .. }
                         | Diagnostic::Advisory { .. }
                         | Diagnostic::DiskShortage { .. }
+                        | Diagnostic::AssignMemoryUnderestimated { .. }
                 )
             })
             .collect()
@@ -894,7 +1155,7 @@ fn unprojectable_message(count: usize, total: usize) -> Option<String> {
     }
     let pct = count as f64 / total as f64 * 100.0;
     Some(format!(
-        "{count} of {total} feature(s) ({pct:.1}%) have valid lon/lat but lie outside the \
+        "{count} of {total} feature(s) ({pct:.1}%) have valid coordinates but lie outside the \
          Web Mercator tiling domain (|lat| > 85.05°); these features cannot be tiled. \
          Web Mercator does not reach the poles — clip the input to |lat| ≤ 85.05° or use \
          a polar tiling scheme instead."
@@ -921,7 +1182,7 @@ impl ExemplarEdge {
             "lon" => wrap * 180.0,
             "lat" => 90.0,
             "x" => wrap * WEBMERC_HALF_M,
-            _ => WEBMERC_HALF_M,
+            _ => crate::overview::convert::MERCATOR_MAX_Y_M,
         }
     }
 }
@@ -938,6 +1199,23 @@ pub fn write_report(path: &std::path::Path, report: &impl Serialize) -> Result<(
     writer.flush()?;
     drop(writer);
     pending.publish()
+}
+
+/// The `gpio sort hilbert` command for `input` (#768), per file when it has
+/// several `parts`.
+fn sort_advice(input: &str, parts: usize) -> String {
+    if parts > 1 {
+        format!(
+            "run `gpio sort hilbert <part> <sorted part>` on each of the {parts} files under {}",
+            gpio_inspect_arg(input)
+        )
+    } else {
+        format!(
+            "`gpio sort hilbert {} {}`",
+            gpio_inspect_arg(input),
+            gpio_inspect_arg(&hilbert_output(input))
+        )
+    }
 }
 
 /// Where the `gpio sort hilbert` hint writes: `<stem>-hilbert.parquet`
@@ -960,6 +1238,31 @@ mod api_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_levels_advice_names_the_flags_that_fill_the_level() {
+        let text = super::Diagnostic::EmptyLevels {
+            count: 1,
+            levels: vec![0],
+            gsd_min: 20.0,
+            gsd_max: 20.0,
+            input_features: 100,
+            first_written_gsd: 10.0,
+            first_written_zoom: Some(4),
+        }
+        .to_string();
+        assert!(
+            text.contains("pass --collapse --polygon-visibility 0"),
+            "neither flag alone fills a level too coarse for one square (#947): {text}"
+        );
+        assert!(text.contains("reference/tuning/#geometry-detail"));
+        let numbers: Vec<f64> = text
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .map(|s| s.trim_matches('.'))
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(numbers, [1.0, 0.0, 20.0, 20.0, 100.0, 10.0, 4.0, 0.0]);
+    }
     #[test]
     fn crs_assumed_hint_is_a_copy_pasteable_command() {
         let hint = |input: &str, root: &str| {
@@ -1108,13 +1411,22 @@ mod tests {
             limit: 10,
         });
         sink.record(Diagnostic::NonFiniteGeometry { count: 2 });
+        // #928: a streamed run's memory warning, so a plan saved by it
+        // matches the table path's byte for byte.
+        sink.record(Diagnostic::AssignMemoryUnderestimated {
+            count: 1,
+            input: "in.parquet".into(),
+            parts: 1,
+            predicted_bytes: 1,
+            observed_bytes: 2,
+        });
         assert_eq!(
             sink.snapshot_for_plan(),
             vec![Diagnostic::NonFiniteGeometry { count: 2 }]
         );
         assert_eq!(
             sink.snapshot().len(),
-            2,
+            3,
             "reports retain the run's memory advice"
         );
     }

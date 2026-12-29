@@ -76,8 +76,7 @@ impl CrsInfo {
 /// The single classifier for every CRS string in the codebase: the GeoParquet
 /// `geo` JSON `crs` field (string or PROJJSON), and the Parquet
 /// `LogicalType::Geometry(crs)` / `Geography(crs)` annotation that
-/// [`crate::covering`] prunes on. Both used to run their own substring
-/// matches, and both got EPSG:3857 wrong (#518).
+/// [`crate::covering`] prunes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CrsKind {
     /// Lon/lat WGS84 — EPSG:4326 / OGC:CRS84, including the spec's "unset
@@ -175,12 +174,9 @@ fn is_web_mercator_marker(up: &str) -> bool {
 /// A bare WGS-84 *name*, tested against an already-uppercased string: the
 /// `WGS 84` family with no projection suffix.
 ///
-/// One rule, used by BOTH the string path and the PROJJSON no-id name
-/// fallback. They used to disagree — the PROJJSON side matched a closed list
-/// of eight literals, so a realistic `"name": "WGS 84 (G1762)"` (a WGS-84
-/// realization, plain lon/lat) was WGS84 to `detect_crs_from_kv` — which
-/// re-classifies the name through the lenient string path — and NOT WGS84 to
-/// `is_wgs84` / `validate_wgs84` on the very same file (#519).
+/// One rule, used by BOTH the string path and the PROJJSON no-id name fallback,
+/// so a realistic `"name": "WGS 84 (G1762)"` (a WGS-84 realization, plain
+/// lon/lat) is WGS84 to both (#519).
 ///
 /// The `/` guard is what keeps it honest: a projected CRS name is always
 /// "<base> / <projection>", so "WGS 84 / UTM zone 33N" is refused here and
@@ -254,15 +250,10 @@ pub(crate) fn classify_crs_projjson(projjson: &Value) -> CrsKind {
     if is_projected {
         return CrsKind::Unknown;
     }
-    // Same rule as the string path ([`is_bare_wgs84_name`]), NOT a closed
-    // list of literals: the list refused realistic realization names like
-    // "WGS 84 (G1762)" that `detect_crs_from_kv` accepted through the string
-    // path, so one file could be WGS84 to the converter and not-WGS84 to
-    // `validate_wgs84` (#519). The mercator and `is_projected` guards above
-    // are what make the looser test safe here.
-    // (Every literal the old list held — including ESRI's "GCS_WGS_1984" and
-    // "WGS 84 (GEOGRAPHIC 3D)" — contains one of the three substrings and no
-    // `/`, so nothing that used to be accepted is lost.)
+    // Same rule as the string path ([`is_bare_wgs84_name`]), NOT a closed list
+    // of literals, which would refuse realization names like "WGS 84 (G1762)"
+    // (#519). The mercator and `is_projected` guards above are what make the
+    // looser test safe here.
     if is_bare_wgs84_name(&up) {
         return CrsKind::Wgs84;
     }
@@ -593,10 +584,8 @@ mod tests {
     }
 
     /// #518 (3): a structured EPSG id that is present and ≠ 4326 is
-    /// authoritative. The old code fell through to `name.contains("WGS 84")`,
-    /// which is true for EPSG:3857 ("WGS 84 / Pseudo-Mercator") and for every
-    /// UTM zone ("WGS 84 / UTM zone 33N") — so a correctly declared 3857 file
-    /// was detected as EPSG:4326 and its meters were read as degrees.
+    /// authoritative. The name is not: EPSG:3857 ("WGS 84 / Pseudo-Mercator")
+    /// and every UTM zone ("WGS 84 / UTM zone 33N") contain "WGS 84".
     #[test]
     fn projjson_structured_id_outranks_a_wgs84_name() {
         let pseudo_mercator: Value = serde_json::json!({
@@ -691,11 +680,8 @@ mod tests {
     }
 
     /// #519: the PROJJSON no-id name fallback and the string path must apply
-    /// the SAME rule. The fallback used to be a closed list of eight
-    /// literals, so a realistic WGS-84 realization name was lon/lat to
-    /// `detect_crs_from_kv` (which re-classifies the name through the string
-    /// path) and NOT lon/lat to `is_wgs84` / `validate_wgs84` — one file,
-    /// two answers.
+    /// the SAME rule, or one file is lon/lat to `detect_crs_from_kv` and not to
+    /// `is_wgs84` / `validate_wgs84`.
     #[test]
     fn projjson_name_fallback_matches_the_string_path() {
         for name in [

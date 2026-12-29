@@ -5,8 +5,8 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use super::convert::ConvertError;
+use super::levels::{INPUT_ROW_COLUMN, INPUT_ROW_MARKER};
 use super::read::{read_in_order, ReadFlow, ReadTuning};
-use super::writer::{INPUT_ROW_COLUMN, INPUT_ROW_MARKER};
 use crate::input_set::{ConvertSource, RowGroupSelection, StreamRowLocator};
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};

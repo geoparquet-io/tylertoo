@@ -73,6 +73,10 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+// For test support shared with `tests/`.
+#[cfg(test)]
+extern crate self as tylertoo_core;
+
 use thiserror::Error;
 
 /// `with_*` setters for an options struct (#436), one per public field.
@@ -117,6 +121,7 @@ mod covering;
 mod decode;
 mod dedup;
 mod diagnostics;
+mod environment;
 mod error;
 mod fs_probe;
 #[cfg(feature = "fuzzing")]
@@ -151,6 +156,7 @@ mod tile_trace;
 mod valve_counter;
 mod wkb;
 pub(crate) mod wkb_column;
+mod world;
 
 // The supported API (#437): the product entry points, their options,
 // reports and errors, and the field types needed to build, read and match
@@ -160,16 +166,17 @@ pub(crate) mod wkb_column;
 pub use overview::convert::{
     convert_to_overviews, write_convert_plan, ClassRanking, ClassRankingError, ConvertError,
     ConvertOptions, ConvertReport, GeneralizationOverrides, InvalidOption, LevelPlan, LevelReport,
-    OutOfRangeExemplar, PlanLevelReport, PlanReport, RepresentationBand, SkippedLevelReport,
+    OutOfRangeExemplar, PlanLevelReport, PlanReport, RemoteStaging, RepresentationBand,
+    SkippedLevelReport,
 };
 pub use overview::{
     assign::{AssignConfig, BudgetKinds, DensityBudgetConfig, FeatureKind, SortDirection},
     cluster::{AccumulateOp, AccumulateSpec},
     filter::FilterError,
     ladder::{EntryZoomKind, EntryZoomSpec},
-    level::{Crs, MemoryProfile, Mode, OverviewValidationError, RankingProvenance},
+    level::{Crs, MemoryProfile, RankingProvenance},
     mask::MaskSource,
-    properties::{PropertySelection, PropertySelectionError},
+    properties::{PropertyMinZoom, PropertySelection, PropertySelectionError},
     reader::ReaderError,
     simplify::{CollapseMode, Representation, SimplifyOptions},
     writer::{OverviewCodec, RowGroupSizePolicy, WriterError},
@@ -183,7 +190,8 @@ pub use overview::export::{
 // Check: validate an overview file against the spec.
 pub use overview::check::{validate_file, CheckError, CheckResult, ValidationReport};
 // Tiles: the one-shot GeoParquet -> PMTiles facade, and its sharded builds.
-pub use overview::layer_column::{LayerColumnError, LayerReport, LayeredReport};
+pub use overview::layer_column::{LayerColumnError, LayerPlanReport, LayerReport, LayeredReport};
+pub use overview::tiles::sharded::{ShardFailure, ShardedError};
 pub use overview::tiles::{
     convert_to_pmtiles, write_plan, EmptyArchive, IntermediateOverview, ShardBinding, TilesError,
     TilesInput, TilesOptions, TilesOutcome, TilesReport, TilesShard,
@@ -232,6 +240,11 @@ pub use tile_format::{MltProfile, TileFormat};
 /// Any release may change or remove any item without a semver bump. The
 /// supported API is the crate root.
 pub mod internal {
+    pub use crate::overview::convert::pass1_memory_messages_for_docs;
+    pub use crate::overview::memory_limit_in_force;
+    pub mod environment {
+        pub use crate::environment::*;
+    }
     /// The MLT codec, for tests that decode MLT archives independently.
     #[cfg(feature = "mlt")]
     pub use mlt_core;
@@ -319,6 +332,9 @@ pub mod internal {
     }
     pub mod wkb {
         pub use crate::wkb::*;
+    }
+    pub mod world {
+        pub use crate::world::*;
     }
     #[cfg(feature = "fuzzing")]
     pub mod fuzz {
@@ -486,7 +502,7 @@ pub enum GeoParquetReadError {
     #[error("{stage}: {message}")]
     #[non_exhaustive]
     Decode {
-        /// What was being decoded (`geometry decode`, `fill seed read`, …).
+        /// What was being decoded (`geometry decode`, …).
         stage: &'static str,
         /// The decoder's message.
         message: String,
@@ -500,15 +516,6 @@ pub enum GeoParquetReadError {
          GeoParquet metadata (e.g. re-save it with `gpio convert`)"
     )]
     GeoMetadataNotObject,
-    /// The persisted resolved-schema footer is not valid JSON.
-    #[error("invalid resolved schema: {0}")]
-    ResolvedSchemaJson(serde_json::Error),
-    /// The persisted resolved-schema footer disagrees with the file.
-    #[error("resolved schema disagrees with the Parquet footer")]
-    ResolvedSchemaMismatch,
-    /// The resolved schema could not be serialized for the output footer.
-    #[error("{0}")]
-    ResolvedSchemaEncode(serde_json::Error),
     /// A bbox covering column is not a struct.
     #[error("bbox covering column is not a struct")]
     CoveringNotStruct,
@@ -518,13 +525,6 @@ pub enum GeoParquetReadError {
     CoveringFieldNotFloat64 {
         /// The child field.
         field: String,
-    },
-    /// A bbox covering column is not a struct of `f64` fields.
-    #[error("bbox covering {column:?} is not an f64 struct")]
-    #[non_exhaustive]
-    CoveringNotF64Struct {
-        /// The covering column.
-        column: String,
     },
     /// The input is not in WGS84.
     #[error(
@@ -768,7 +768,7 @@ mod tests {
             ErrorKind::Usage
         );
         for error in [
-            Error::GeoParquetRead(GeoParquetReadError::ResolvedSchemaMismatch),
+            Error::GeoParquetRead(GeoParquetReadError::GeoMetadataNotObject),
             archive_index::ArchiveError::Header("invalid header".into()).into(),
             pmtiles_writer::WriteError::Finalized.into(),
             Error::Io(std::io::Error::other("disk full")),

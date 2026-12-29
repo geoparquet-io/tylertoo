@@ -22,7 +22,7 @@ MAX_LEVEL = 8
 
 def main():
     for mid in DATASETS:
-        path = os.path.join(R.OVR, f"{mid}.dup.parquet")
+        path = os.path.join(R.OVR, f"{mid}.parquet")
         if not os.path.exists(path):
             print(f"!! missing {path}, skipping")
             continue
@@ -32,7 +32,7 @@ def main():
         extent = R.extent_of(path, geomcol, cov)
         print(f"== {mid} kind={kind} geom={geomcol}")
         for k in range(0, MAX_LEVEL + 1):
-            geoms = R.read_level_geoms(path, geomcol, k)
+            geoms = R.read_level_geoms(path, k)
             fig, ax = R.make_axes(extent)
             drawn = R.plot_geoms(ax, geoms, kind)
             out = os.path.join(R.RENDER, mid, f"level_{k}_ranked.png")

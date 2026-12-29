@@ -46,8 +46,10 @@ properties that must hold across the whole archive, not just its framing:
                        source-unique MVT ids (--ids, i.e. the archive was
                        built with `--feature-id`). A loss no counter explains
                        is a silent drop (#707: the clip guard has no counter)
-  monotone             (d) distinct features at zoom z-1 <= at zoom z (needs
-                       --ids)
+  monotone             (d) distinct features carried at zoom z-1 <= at zoom z
+                       (needs --ids): those written, and those --report says
+                       the size valve merged, which are drawn under the id of
+                       another (#925)
   decay                (d) with --expect-decay and --ids: under thinning,
                        cohorts of square-shaped features decay
                        toward coarse zooms instead of surviving every level
@@ -169,9 +171,9 @@ PER_ZOOM_INVARIANTS = frozenset({"tile_size", "polygon_valid", "monotone"})
 DECAY_WINDOW = 3
 DECAY_MAX_RATIO = 0.5
 DECAY_MIN_SQUARES = 32
-# The e2e decay runs use GSD base 1024 and extent 4096: one-GSD
-# EPSG:3857 placeholders are four tile units across, plus one unit of
-# quantization. Geographic source CRS squares need not project to squares.
+# The e2e decay runs use GSD base 1024 and extent 4096: a placeholder is
+# one GSD, so four tile units across, at every latitude and for every source
+# CRS. The check allows one unit more.
 # Large source squares have not collapsed and owe no placeholder decay.
 DECAY_MAX_SIDE = 5
 
@@ -428,10 +430,8 @@ class ZoomScan:
 def is_placeholder_square(gtype: str, coords) -> bool:
     """A one-ring axis-aligned square: the shape tylertoo draws in place of a
     polygon too small for its level (`--collapse-square`, the default since
-    #745), for EPSG:3857 source geometry at the e2e runs' default GSD base
-    1024 / extent 4096. Geographic source squares may project to rectangles.
-    Tile-coordinate quantization may shift a side by one unit. Large source
-    squares are not placeholders."""
+    #745), at the e2e runs' default GSD base 1024 / extent 4096. A side may be
+    one unit off. Large source squares are not placeholders."""
     if gtype != "Polygon" or len(coords) != 1:
         return False
     ring = coords[0]
@@ -798,17 +798,28 @@ def evaluate(
             out.append(Outcome("feature_accounting", None, ok, detail))
 
         # (d) monotone: distinct features never rise toward coarser zooms.
+        # A merged feature is drawn, but under another's id, so the ids alone
+        # drop wherever a zoom's tiles are fuller than its parent's (#925). One
+        # the valve dropped is not drawn, and counts as absent.
+        merged = defaultdict(set)
+        for loss in exp.get("source_losses", []):
+            if loss["cause"] == "merged":
+                merged[loss["zoom"]].add(loss.get("feature_id", loss["id"]))
         # A zoom inside the archive's range with no tile counts as 0.
         # Variable depth: a stopped tile holds every feature below it, so only
         # the continuing (normal-extent) tiles of z-1 are compared with z.
-        counts = {z: len(scans[z].ids) for z in zooms}
-        coarse_counts = counts if vd is None else {z: len(scans[z].normal_ids) for z in zooms}
+        counts = {z: len(scans[z].ids | merged[z]) for z in zooms}
+        coarse_counts = counts if vd is None else {
+            z: len(scans[z].normal_ids | merged[z]) for z in zooms
+        }
         for z in range(min(zooms) + 1, max(zooms) + 1):
             coarse, fine = coarse_counts.get(z - 1, 0), counts.get(z, 0)
             ok = coarse <= fine
             detail = f"z{z - 1} {coarse} <= z{z} {fine}" if ok else (
                 f"z{z - 1} holds {coarse} distinct features, more than z{z}'s {fine}"
             )
+            if merged[z - 1] or merged[z]:
+                detail += f" ({len(merged[z - 1])} and {len(merged[z])} of them merged)"
             out.append(Outcome("monotone", z - 1, ok, detail))
 
     # (d) decay of placeholder squares under thinning (#749)
@@ -838,7 +849,7 @@ def evaluate(
         detail = "square cohort survivors: " + ("; ".join(cohorts) or (
             f"no cohort was eligible; requires at least {DECAY_MIN_SQUARES} tiny-square ids "
             f"at a zoom at least {DECAY_WINDOW} above the archive's minimum zoom; "
-            "EPSG:3857 source at GSD base 1024 "
+            "GSD base 1024 "
             "and extent 4096"
         ))
         if stuck:
@@ -1062,7 +1073,7 @@ def main() -> int:
     st.add_argument("--feature-id", help="the --feature-id column (not a property)")
     st.add_argument(
         "--expect-decay", action="store_true",
-        help="check tiny-square cohort decay (requires --ids, EPSG:3857 source, "
+        help="check tiny-square cohort decay (requires --ids, "
         "GSD base 1024, extent 4096); fails if no cohort is eligible",
     )
     st.add_argument("--exemptions", type=Path, help="invariant_exemptions.toml")

@@ -33,7 +33,7 @@ fn main() -> std::process::ExitCode {
     // Initialize dhat profiler if feature is enabled
     // This must be at the very start of main() - the profiler outputs
     // dhat-heap.json on Drop (program exit). TYLERTOO_DHAT=off skips it:
-    // CI's `--all-features` test runs compile this in, and the CLI snapshot
+    // `--all-features` builds compile this in, and the CLI snapshot
     // tests (tests/cli_snapshots.rs) pin stderr, which dhat's exit summary
     // would change.
     #[cfg(feature = "dhat-heap")]

@@ -1,0 +1,31 @@
+Run one job of a prepared sharded build.
+
+Prepare the build with `convert(shards=N, shard_prepare=True)`.
+Run `"coarse"` first, then the data shards in any order, then
+`"merge"`. A coarse job or data shard that has already finished does
+nothing. The merge removes the build directory, so it runs once. The
+build directory, the input, and the output must be on storage that
+every job can reach.
+
+Args:
+    dir: Build directory.
+    job: `"coarse"`, a data shard such as `"shard-0000"` or its index
+        `"0"`, or `"merge"`. `PreparedShards` lists them.
+    workers: Worker threads for this job. By default, the build's own
+        setting.
+    memory_limit: Memory limit for this job, in bytes. By default,
+        the build's own setting.
+
+Returns:
+    A `ShardJobReport`, or a `ShardMergeReport` for the merge.
+
+Raises:
+    ConfigError: An unknown keyword or job, a bad value, or a
+        directory that holds no build of this tylertoo version.
+    RuntimeError: The job failed, or one that must come first
+        has not finished.
+
+Example:
+    >>> build = convert("in.parquet", "out.pmtiles", shards=4, shard_prepare=True)
+    >>> for job in build["jobs"]:
+    ...     report = shard_job(build["dir"], job)

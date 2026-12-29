@@ -50,6 +50,7 @@ remote = [
     "dep:tokio",
     "dep:aws-config",
     "dep:aws-credential-types",
+    "dep:aws-smithy-runtime-api",
     "dep:async-trait",
     "dep:futures-util",
     "dep:url",
@@ -94,6 +95,11 @@ memory-stats = { workspace = true }
 # Name zlib-rs, the backend parquet's feature unification already selects, so
 # tile gzip does not change if parquet's features do (#814).
 flate2 = { version = "1", features = ["zlib-rs"] }
+# #928: a fast hasher for the assignment's cell and patch maps.
+foldhash = "0.2"
+# #930: a hash table whose entries look their key up elsewhere, which std's
+# HashMap cannot do; the version indexmap and arrow already pull in.
+hashbrown = { version = "0.17", default-features = false }
 # Tile and directory gzip: smaller than zlib at level 6, and faster.
 libdeflater = "1.26"
 # brotli and zstd follow parquet's majors (8 / 0.13) so each compiles once (#435).
@@ -111,8 +117,12 @@ geozero = { workspace = true, features = ["with-geojson"] }
 serde = { workspace = true }
 serde_path_to_error = "0.1"
 # 1.0.129: Value::sort_all_objects (overview/writer.rs).
-serde_json = "1.0.129"
-i_overlay = "9"
+serde_json = { version = "1.0.129", features = ["float_roundtrip"] }
+# The same bits on every platform, which the C library behind std does not give.
+libm = "0.2.16"
+# The parallel split and sorts run only where a `Solver` asks for them: giant
+# unions (`mvt/tile_polygon.rs`). Every other caller passes `SERIAL_SOLVER`.
+i_overlay = { version = "9", features = ["allow_multithreading"] }
 tempfile = "3"
 object_store = { version = "0.14", features = ["aws", "gcp", "http"], optional = true }
 # Match object_store's transport features; humantime preserves its timeout syntax.
@@ -121,6 +131,8 @@ humantime = { version = "2", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync"], optional = true }
 aws-config = { version = "1", optional = true }
 aws-credential-types = { version = "1", optional = true }
+# Names the HTTP response inside aws-config's metadata errors (#954).
+aws-smithy-runtime-api = { version = "1", features = ["client"], optional = true }
 async-trait = { version = "0.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 url = { version = "2", optional = true }
@@ -194,10 +206,6 @@ harness = false
 
 [[bench]]
 name = "hostile_geometry"
-harness = false
-
-[[bench]]
-name = "coverage_fill"
 harness = false
 
 [lints]

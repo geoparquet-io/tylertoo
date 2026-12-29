@@ -3,7 +3,7 @@
 //! This module provides functions for converting between geographic coordinates (lat/lng)
 //! and tile coordinates (x/y/z) using Web Mercator projection.
 
-use std::f64::consts::PI;
+use crate::world::{mercator_lat, mercator_y};
 
 /// Maximum valid latitude for Web Mercator projection.
 ///
@@ -12,11 +12,10 @@ use std::f64::consts::PI;
 ///
 /// The exact value is 85.05112877980658…°, which is not representable in
 /// `f64`; this constant is the nearest representable value *below* it. The
-/// direction matters: rounding up (e.g. the `85.05112878` this constant used
-/// to carry) puts the north edge just outside the extent, so `lat ==
-/// MAX_LATITUDE` computes a slightly negative raw tile row and only lands on
-/// y = 0 by way of a saturating cast. Rounding down keeps every clamped
-/// latitude inside `[0, 2^z]`.
+/// direction matters: rounding up puts the north edge just outside the extent,
+/// so `lat == MAX_LATITUDE` computes a slightly negative raw tile row and only
+/// lands on y = 0 by way of a saturating cast. Rounding down keeps every
+/// clamped latitude inside `[0, 2^z]`.
 pub const MAX_LATITUDE: f64 = 85.051_128_779_806_59;
 
 /// Half the Web Mercator world extent in meters: EPSG:3857's x and y range
@@ -93,13 +92,9 @@ impl TileCoord {
         let lng_min = (self.x as f64) / n * 360.0 - 180.0;
         let lng_max = (self.x as f64 + 1.0) / n * 360.0 - 180.0;
 
-        let lat_rad = |y: f64| {
-            let y_rad = PI * (1.0 - 2.0 * y / n);
-            y_rad.sinh().atan().to_degrees()
-        };
-
-        let lat_max = lat_rad(self.y as f64);
-        let lat_min = lat_rad(self.y as f64 + 1.0);
+        let lat = |y: f64| mercator_lat(1.0 - 2.0 * y / n);
+        let lat_max = lat(self.y as f64);
+        let lat_min = lat(self.y as f64 + 1.0);
 
         TileBounds {
             lng_min,
@@ -252,13 +247,10 @@ pub fn lng_lat_to_tile(lng: f64, lat: f64, zoom: u8) -> TileCoord {
     let lat = lat.clamp(-MAX_LATITUDE, MAX_LATITUDE);
 
     // Convert latitude to tile y (Web Mercator)
-    let lat_rad = lat.to_radians();
-    let y = ((1.0 - lat_rad.tan().asinh() / PI) / 2.0 * n).floor() as u32;
+    let y = ((1.0 - mercator_y(lat)) / 2.0 * n).floor() as u32;
     // Defense in depth for the south edge: at lat = -MAX_LATITUDE the raw row
     // sits infinitesimally below 2^z, and a rounding error in the other
     // direction would floor it to exactly 2^z — one past the last valid row.
-    // With MAX_LATITUDE rounded down this no longer triggers, but the clamp
-    // still guards any future change to the constant's last digits.
     let y = y.min(max_coord);
 
     TileCoord::new(x, y, zoom)
@@ -652,7 +644,6 @@ mod tests {
         // so an antimeridian-crossing feature arrives as the INFLATED bbox
         // [-179.9, .., 179.9]. That bbox enumerates every x column at the
         // zoom — the full world row — not two columns at ±180°.
-        // See `context/ANTIMERIDIAN.md`.
         let bbox = TileBounds::new(-179.9, -0.1, 179.9, 0.1);
         let tiles: Vec<_> = tiles_for_bbox(&bbox, 4).collect();
         let x_coords: std::collections::HashSet<_> = tiles.iter().map(|t| t.x).collect();
@@ -870,7 +861,7 @@ mod tests {
     /// descendant tile id, exhaustively for all nodes at `z <= 4` and every
     /// deeper target zoom up to `z + 2`: the returned interval's endpoints
     /// equal the min/max of the descendant set, AND every id in between is
-    /// actually a descendant (no gaps) -- the nesting property this PR's
+    /// actually a descendant (no gaps) -- the nesting property the
     /// tile-id-ordered export leans on.
     #[test]
     fn node_id_range_matches_bruteforce_descendants() {
@@ -930,8 +921,8 @@ mod tests {
     /// ranges of ALL `4^zn` nodes at a zoom *exactly tile* the target zoom's
     /// id space — sorted by start, they are gapless, non-overlapping, and
     /// their union is precisely `[base(target_z), base(target_z) + 4^target_z)`.
-    /// A rotation bug (the premise the doc comment used to get wrong) would
-    /// show up as a duplicate or a gap here, not as a wrong endpoint.
+    /// A rotation bug would show up as a duplicate or a gap here, not as a
+    /// wrong endpoint.
     #[test]
     fn node_id_ranges_partition_the_target_zoom_id_space() {
         for zn in 0u8..=6 {

@@ -1,9 +1,5 @@
 use super::*;
 
-/// Encodes [`with_fill`] may take to fit a #750 fill into a tile's slack
-/// before it writes the tile without one.
-pub(super) const MAX_FILL_PASSES: u32 = 4;
-
 use crate::tile_trace::{pass as trace_pass, Stage};
 
 /// #876: close a traced valve pass on the tile it encoded.
@@ -35,121 +31,6 @@ fn fit_pass(
     (mvt, fit)
 }
 
-/// The tile the size valve fitted (`fitted`) with as much of its #750 fill
-/// as fits in the room left, re-encoding the same features with a subset of
-/// the fill through `encode` (the merge valve's cached encode, so a heavily
-/// merged tile is not encoded the slow way again): all of it if the tile still
-/// fits, else the largest fill features whose bytes fit the slack, else
-/// none. A tile the valve could not fit gets no fill. Each extra encode
-/// counts as a valve pass. A reduced grid or a dropped merge also sheds
-/// fill: its old commands must not redraw a dropped merge's source.
-pub(super) fn with_fill(
-    mut fitted: TileMvt,
-    opts: &ExportOptions,
-    fill: &[FillFeature],
-    tally: &mut FillTally,
-    mut encode: impl FnMut(&[&FillFeature]) -> TileMvt,
-) -> TileMvt {
-    // Observe successful gzip-buffer replacement, rather than assuming a
-    // fit check compressed. This guard can pass when the fit owner reuses
-    // cached bytes, without changing the observer to predict that fix.
-    #[cfg(test)]
-    fn note_gzip(before: Option<*const u8>, mvt: &TileMvt) {
-        let after = mvt.gzip.as_ref().map(|g| g.as_ptr());
-        if after.is_some() && after != before {
-            coverage_fill::cost_probe::update(|c| {
-                c.fill_gzip_calls += 1;
-                c.cached_gzip_rechecks += usize::from(before.is_some());
-            });
-        }
-    }
-    if fill.is_empty() {
-        return fitted;
-    }
-    #[cfg(test)]
-    let base_gzip_before = fitted.gzip.as_ref().map(|g| g.as_ptr());
-
-    // Drawn and shed, from the fill features themselves.
-    let total: usize = fill.iter().map(|f| f.polygons).sum();
-    let no_fill = |tally: &mut FillTally, fitted: TileMvt| {
-        tally.shed += total;
-        tally.polygons = 0;
-        tally.vertices = 0;
-        fitted
-    };
-    if fitted.valve.reduced_extent.is_some()
-        || fitted.valve.dropped_merged > 0
-        || tile_fit(&mut fitted, opts).unwrap_or(f64::INFINITY) < 1.0
-    {
-        #[cfg(test)]
-        note_gzip(base_gzip_before, &fitted);
-        return no_fill(tally, fitted);
-    }
-    #[cfg(test)]
-    note_gzip(base_gzip_before, &fitted);
-    // Largest first; drawn in their own order.
-    let mut by_area: Vec<usize> = (0..fill.len()).collect();
-    by_area.sort_by(|&a, &b| fill[b].area.total_cmp(&fill[a].area).then(a.cmp(&b)));
-    let mut keep = fill.len();
-    let mut tried = 0;
-    for pass in 1..=MAX_FILL_PASSES {
-        tried = pass;
-        let mut kept: Vec<usize> = by_area[..keep].to_vec();
-        kept.sort_unstable();
-        let subset: Vec<&FillFeature> = kept.iter().map(|&i| &fill[i]).collect();
-        let traced = trace_pass("fill", fitted.valve.passes + pass, keep as u64);
-        let mut mvt = build_stage(|| encode(&subset));
-
-        #[cfg(test)]
-        coverage_fill::cost_probe::update(|c| {
-            c.fill_passes += 1;
-        });
-        #[cfg(test)]
-        let gzip_before = mvt.gzip.as_ref().map(|g| g.as_ptr());
-        let fit = tile_fit(&mut mvt, opts).unwrap_or(f64::INFINITY);
-        end_pass(traced, subset.len(), 0, &mvt);
-        #[cfg(test)]
-        note_gzip(gzip_before, &mvt);
-        if fit >= 1.0 {
-            let (polygons, vertices) = subset
-                .iter()
-                .fold((0, 0), |(p, v), f| (p + f.polygons, v + f.vertices));
-            tally.shed += total - polygons;
-            tally.polygons = polygons;
-            tally.vertices = vertices;
-            return TileMvt {
-                oversized: fitted.oversized,
-                valve: ValveTally {
-                    passes: fitted.valve.passes + pass,
-                    ..fitted.valve
-                },
-                ..mvt
-            };
-        }
-        // Shed the fill's share of the overrun, with a margin: the kept
-        // fill's bytes, less what the whole tile is over by.
-        let fill_bytes = mvt.data.len().saturating_sub(fitted.data.len()).max(1) as f64;
-        let over = mvt.data.len() as f64 * (1.0 - fit);
-        let share = ((fill_bytes - over) / fill_bytes * 0.9).max(0.0);
-        let budget = subset.iter().map(|f| f.cmds.len()).sum::<usize>() as f64 * share;
-        let mut used = 0usize;
-        let next = by_area[..keep]
-            .iter()
-            .take_while(|&&i| {
-                used += fill[i].cmds.len();
-                used as f64 <= budget
-            })
-            .count();
-        keep = next.min(keep - 1);
-        if keep == 0 {
-            break;
-        }
-    }
-    // None of the fill fit: the tile goes without, but its encodes count.
-    fitted.valve.passes += tried;
-    no_fill(tally, fitted)
-}
-
 /// #768: whether the export scan predicts valve floors: under
 /// `--valve-scope smooth` or `zoom`, with a cap in force.
 pub(crate) fn valve_predicts(opts: &ExportOptions) -> bool {
@@ -167,18 +48,18 @@ pub(super) fn valve_merges(opts: &ExportOptions) -> bool {
 /// polygons collapsed to centroid points, the #259 dot-fill recipe), where
 /// the two date-line copies of one point count as one ([`draws_one_point`]).
 pub(super) fn is_point_like<M: TileFeature>(members: &[M]) -> bool {
-    members.iter().all(|m| match m.geometry() {
-        Geometry::MultiPoint(mp) => draws_one_point(mp.0.iter().map(|p| (p.x(), p.y())), 360.0),
-        g => g.coords_count() <= 1,
+    members.iter().all(|m| match m.own_geometry() {
+        Geometry::MultiPoint(mp) => draws_one_point(mp.0.iter().map(|p| (p.x(), p.y())), WORLD),
+        _ => m.coords_count() <= 1,
     })
 }
 
-/// Whether a member's points, as `(x, y)` (degrees, or MVT units), draw one
+/// Whether a member's points, as `(x, y)` (world or MVT units), draw one
 /// point: none or one, or the pair [`join_wrapped_pieces`] makes when a
 /// point within the buffer of the date line reaches a z0 tile twice (#342).
-/// The two copies share a latitude and lie one `world` width apart, the
+/// The two copies share a y and lie one `world` width apart, the
 /// shift [`wrap_shifts`] gave the copy.
-pub(crate) fn draws_one_point<T>(mut points: impl Iterator<Item = (T, T)>, world: T) -> bool
+fn draws_one_point<T>(mut points: impl Iterator<Item = (T, T)>, world: T) -> bool
 where
     T: Copy + PartialEq + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
 {
@@ -252,15 +133,13 @@ pub(super) fn drop_to_fit(
     members: &[Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     if opts.floor.drop == 0 || !is_point_like(members) {
-        return drop_members_to_fit(gzip_cache, members, tb, opts, fill, fill_tally, diagnostics);
+        return drop_members_to_fit(gzip_cache, members, tb, opts, diagnostics);
     }
     let kept = kept_at_floor(members, opts.floor.drop);
-    let mut mvt = drop_members_to_fit(gzip_cache, &kept, tb, opts, fill, fill_tally, diagnostics);
+    let mut mvt = drop_members_to_fit(gzip_cache, &kept, tb, opts, diagnostics);
     let shed = members.len() - kept.len();
     mvt.valve.dropped += shed;
     mvt.oversized |= shed > 0 && opts.floor.own;
@@ -294,31 +173,29 @@ pub(super) fn kept_at_floor(members: &[Member], floor: u64) -> Vec<&Member> {
     select_kept_by_rank(members, keep as usize, |m| m.rank)
 }
 
+/// The drop valve fills a tile to more than this share of its limit, and aims
+/// at the other.
+const FULL: f64 = 0.95;
+const FILL: f64 = 0.98;
+
 /// The drop valve: while the tile is over its limit, keep a proportional
-/// count of members and re-encode. `select_kept_members` decides which
-/// survive.
-///
-/// Before #745 this was a single pass that never re-measured, and a tile
-/// whose survivors still encoded too big was written over its limit (45 of
-/// 1,286 tiles on the FTW Moldova benchmark). The first pass is unchanged,
-/// so a tile that fit after one pass is byte-identical to before.
-pub(super) fn drop_members_to_fit<M: TileFeature + std::borrow::Borrow<Member>>(
+/// count of members and re-encode, and then as many more as there is room for.
+/// [`order_to_drop`] decides which survive.
+pub(super) fn drop_members_to_fit<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     let layers = opts.layers;
     let traced = trace_pass("drop", 1, members.len() as u64);
-    let (full, mut fit) = fit_pass(traced, opts, (members.len(), 0), || {
-        build_tile_layers(gzip_cache, layers, members, tb, opts, &[], diagnostics)
+    let (full, fit) = fit_pass(traced, opts, (members.len(), 0), || {
+        build_tile_layers(gzip_cache, layers, members, tb, opts, diagnostics)
     });
     if fit >= 1.0 || members.len() <= 1 {
         // One encode, as the merge valve counts a tile that fits at once.
-        let fitted = TileMvt {
+        return TileMvt {
             valve: ValveTally {
                 passes: 1,
                 over_limit: usize::from(fit < 1.0),
@@ -326,105 +203,344 @@ pub(super) fn drop_members_to_fit<M: TileFeature + std::borrow::Borrow<Member>>(
             },
             ..full
         };
-        return with_fill(fitted, opts, fill, fill_tally, |f| {
-            build_tile_layers(gzip_cache, layers, members, tb, opts, f, diagnostics)
-        });
     }
     // Later passes need only the original size for the warning.
     let full_bytes = full.data.len();
+    let blank = full.quantized + full.unencodable;
     drop(full);
-    let mut keep = members.len();
+    let order = order_to_drop(members);
+    // Features and size in limits: of the smallest that did not fit, and of the
+    // tile to write.
+    let mut over = (members.len(), 1.0 / fit);
+    let mut out: Option<(usize, f64, TileMvt)> = None;
     let mut passes = 1u32;
-    loop {
+    while passes < MAX_DROP_PASSES {
+        let keep = match &out {
+            // It is full, or one feature alone is too much.
+            Some((keep, size, _)) if *size > FULL || keep + 1 >= over.0 => break,
+            // Fill the room it left: between the two.
+            Some((keep, size, _)) => {
+                let share = (FILL - size) / (over.1 - size);
+                keep + ((over.0 - keep) as f64 * share) as usize
+            }
+            None => drop_keep(over.0, 1.0 / over.1, passes - 1),
+        };
+        let keep = keep.clamp(1, over.0 - 1);
         passes += 1;
-        keep = drop_keep(keep, fit, passes - 2).clamp(1, keep.saturating_sub(1).max(1));
         let traced = trace_pass("drop", passes, keep as u64);
-        let kept = shed_to_fit(members, keep, opts);
-        let (shed, shed_fit) = fit_pass(traced, opts, (kept.len(), 0), || {
-            build_tile_layers(gzip_cache, layers, &kept, tb, opts, &[], diagnostics)
+        let kept = keep_first(members, &order, keep);
+        let (shed, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
+            build_tile_layers(gzip_cache, layers, &kept, tb, opts, diagnostics)
         });
-        fit = shed_fit;
-        if fit >= 1.0 || keep <= 1 || passes >= MAX_DROP_PASSES {
-            log::debug!(target: LOG_TARGET,
-                "oversized tile ({} bytes): dropped {} of {} features ({passes} encodes){}",
-                full_bytes,
-                members.len() - keep,
-                members.len(),
-                if fit < 1.0 {
-                    "; still over the limit"
-                } else {
-                    ""
-                },
-            );
-            let fitted = TileMvt {
-                oversized: true,
-                valve: ValveTally {
-                    dropped: members.len() - keep,
-                    passes,
-                    over_limit: usize::from(fit < 1.0),
-                    ..ValveTally::default()
-                },
-                ..shed
+        let last = keep <= 1 || passes == MAX_DROP_PASSES;
+        if fit < 1.0 {
+            over = (keep, 1.0 / fit);
+        }
+        if fit >= 1.0 || out.is_none() && last {
+            out = Some((keep, 1.0 / fit, shed));
+        }
+    }
+    let (keep, size, shed) = out.expect("the last pass is kept");
+    log::debug!(target: LOG_TARGET,
+        "oversized tile ({} bytes): dropped {} of {} features ({passes} encodes){}",
+        full_bytes,
+        members.len() - keep,
+        members.len(),
+        if size > 1.0 {
+            "; still over the limit"
+        } else {
+            ""
+        },
+    );
+    TileMvt {
+        oversized: true,
+        valve: ValveTally {
+            dropped: members.len() - keep,
+            undrawn: blank as isize - (shed.quantized + shed.unencodable) as isize,
+            passes,
+            over_limit: usize::from(size > 1.0),
+            ..ValveTally::default()
+        },
+        ..shed
+    }
+}
+
+/// `opts` for a tile that [`Drawn`] drew on the grid of `extent`. A reduced
+/// grid is written on one twice as fine
+/// ([`EncodedFeatureGeometry::between_lines`]), but for the coarsest: that is
+/// the last resort, for size alone.
+fn at_extent(opts: &ExportOptions, extent: u32) -> std::borrow::Cow<'_, ExportOptions> {
+    if extent == opts.extent {
+        return std::borrow::Cow::Borrowed(opts);
+    }
+    let mut reduced = opts.clone();
+    reduced.extent = if extent / 2 < MIN_VALVE_EXTENT {
+        extent
+    } else {
+        2 * extent
+    };
+    std::borrow::Cow::Owned(reduced)
+}
+
+/// Of its limit, the size a merge pass aims a tile at.
+const AIM: f64 = 0.96;
+
+/// A tile that fits in less of its limit than this was joined too far, and is
+/// tried again. So is one with room for twice its features.
+const WELL_FILLED: f64 = 0.75;
+
+/// As [`WELL_FILLED`], of a tile that is tried again.
+const REFILLED: f64 = 0.85;
+
+/// How much worse outlines compress than attributes: medians of 0.5 to 1.8 on
+/// the tiles of six datasets.
+const OUTLINE_GZIP: f64 = 1.36;
+
+/// How the size of a tile comes about: the share of its features it may keep,
+/// if outlines stay as they are and each feature has its share of the
+/// attributes, and its outlines, in limits.
+pub(super) fn parts_fit(mvt: &mut TileMvt, opts: &ExportOptions) -> (f64, f64) {
+    let share = |limit: Option<usize>, size: usize, outlines: f64| match limit {
+        Some(limit) if limit > 0 => {
+            let size = size as f64 / limit as f64;
+            let of = (AIM - size * outlines) / (size * (1.0 - outlines)).max(f64::EPSILON);
+            (of, size * outlines)
+        }
+        _ => (f64::INFINITY, 0.0),
+    };
+    let raw = share(opts.tile_size_limit, mvt.data.len(), mvt.outline_share);
+    let gzip = mvt.data.gzipped(&mvt.gzip_cache).map_or(0, |gz| gz.len());
+    let outlines = mvt.outline_share * OUTLINE_GZIP;
+    let outlines = outlines / (outlines + 1.0 - mvt.outline_share);
+    let gzip = share(opts.compressed_tile_size_limit, gzip, outlines);
+    (raw.0.min(gzip.0), raw.1.max(gzip.1))
+}
+
+/// A tile keeps this share of its features from one pass to the next at the
+/// least, and so many times as many at the most: the fewer are left, the more
+/// each join saves.
+const LEAST_SHARE: f64 = 0.125;
+
+/// The share of its features a tile may keep, from what joining some of
+/// them saved: the features and size of the pass before, and of this one.
+fn joined_fit((more, over): (f64, f64), (left, size): (f64, f64)) -> Option<f64> {
+    let each = (over - size) / (more - left);
+    (each.is_finite() && each > 0.0).then_some(1.0 - (size - AIM) / each / left)
+}
+
+/// The share of its features a tile may keep on its next pass, by the last two
+/// passes. With one, by what its attributes take, `share`.
+fn next_share(before: Option<(f64, f64)>, now: (f64, f64), share: f64, dissolved: bool) -> f64 {
+    let guess = if dissolved {
+        // Borders halve with a quarter of the unions.
+        (AIM / now.1).powi(2)
+    } else if share > 1.0 {
+        // Of the room a pass left, a first guess is too much.
+        1.0 + 0.85 * (share - 1.0)
+    } else {
+        share
+    };
+    let share = before.and_then(|b| joined_fit(b, now)).unwrap_or(guess);
+    share.clamp(LEAST_SHARE, 1.0 / LEAST_SHARE)
+}
+
+/// The features a tile keeps before it goes to a coarser grid, if outlines are
+/// most of it: the tags of so many take a tenth of its `limit`.
+fn few(limit: usize, members: usize) -> usize {
+    (limit / 400).max(members / 256).max(1)
+}
+
+/// Outlines of more limits than this do not fit on any grid. Halving one saves
+/// a sixth, or a third if they are fine.
+const TOO_MUCH_OUTLINE: f64 = 1.4;
+
+/// So many times [`few`] unions fill a tile whose outlines are one limit, on
+/// a coarser grid: fewer where they are denser.
+const REGIONS: f64 = 5.5;
+
+/// Of the features its floor keeps, those a tile predicted over its limit
+/// starts from: so most fit on the first pass.
+const OWN_FLOOR: f64 = 0.45;
+
+/// The most encodes the merge valve gives a tile. Real ones take 3 to 5.
+const MOST_PASSES: u32 = 14;
+
+/// One encode of a tile by the merge valve.
+struct ValvePass<'a> {
+    extent: u32,
+    /// How far it was joined, if it was.
+    level: Option<coalesce_valve::Level>,
+    merged: Vec<coalesce_valve::Merged<'a>>,
+    /// What it drew, if it dissolved borders.
+    drawn: Option<Drawn>,
+    mvt: TileMvt,
+    /// Its size in limits: up to 1 fits.
+    size: f64,
+}
+
+/// The features of a tile as drawn on one grid, by their kept member (#922).
+/// Passes work on those instead of the source geometry: on what shows.
+pub(super) struct Drawn {
+    /// Kept members, ascending.
+    kept: Vec<usize>,
+    geometry: crate::mvt::Packed,
+    extent: u32,
+}
+
+impl Drawn {
+    /// The groups to join its features in, which are a tile's `members`, each
+    /// on its own.
+    pub(super) fn groups(
+        &self,
+        alike: &mut coalesce_valve::Alike,
+        level: coalesce_valve::Level,
+    ) -> Vec<Vec<usize>> {
+        alike.groups(level, || {
+            let mut touching = crate::mvt::Touching::new(&self.geometry);
+            move |a, b| touching.touch(a, b)
+        })
+    }
+
+    /// The size of its outlines alone, in limits: joining saves none of it. 0
+    /// if they surely fit. And whether most steps are of one unit at the most,
+    /// as of a coast and not of a parcel: a coarser grid saves much of those.
+    fn outlines(&self, cache: &TileGzipCache, opts: &ExportOptions) -> (f64, bool) {
+        let bytes = self.geometry.all();
+        let of = |limit: Option<usize>, size: usize| match limit {
+            Some(limit) if limit > 0 => size as f64 / limit as f64,
+            _ => 0.0,
+        };
+        let limit = opts.compressed_tile_size_limit;
+        // Outlines compress to half or less.
+        let gzip = if of(limit, bytes.len()) > 2.0 {
+            cache
+                .compress(bytes)
+                .map_or(0.0, |gzip| of(limit, gzip.len()))
+        } else {
+            0.0
+        };
+        let fine = bytes.iter().filter(|&&step| step <= 2).count() > bytes.len() / 2;
+        (of(opts.tile_size_limit, bytes.len()).max(gzip), fine)
+    }
+
+    fn get(&self, kept: usize) -> Option<EncodedFeatureGeometry> {
+        let i = self.kept.binary_search(&kept).ok()?;
+        Some(self.geometry.get(i))
+    }
+
+    /// `m`, for a tile written at `extent`.
+    pub(super) fn of(&self, m: &coalesce_valve::Merged<'_>, extent: u32) -> EncodedFeatureGeometry {
+        // Alone it may be a collection of several kinds; those never merge.
+        let all = match m.members[..] {
+            [i] => self.get(i).unwrap_or(EncodedFeatureGeometry::Unencodable),
+            _ => {
+                EncodedFeatureGeometry::collect_drawn(m.members.iter().filter_map(|&i| self.get(i)))
+            }
+        };
+        if extent == self.extent {
+            all
+        } else {
+            all.between_lines()
+        }
+    }
+
+    /// Draw `merged`, each from the features of `last` it is made of.
+    pub(super) fn draw<'b>(
+        last: Option<&Self>,
+        merged: &[impl std::borrow::Borrow<coalesce_valve::Merged<'b>> + Sync],
+        (tb, extent): (&TileBounds, u32),
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Self {
+        let from = last.map_or(extent, |l| l.extent);
+        let outlines = last
+            .filter(|_| from != extent)
+            .map(|last| crate::mvt::Outlines::of(&last.geometry, from));
+
+        let one = |m: &coalesce_valve::Merged<'_>| {
+            let Some(last) = last else {
+                return m.encode(tb, extent, diagnostics);
             };
-            return with_fill(fitted, opts, fill, fill_tally, |f| {
-                build_tile_layers(gzip_cache, layers, &kept, tb, opts, f, diagnostics)
+            let members = m.near_first();
+            let mut parts = members.into_iter().filter_map(|i| last.get(i));
+            let first = parts.next().expect("every kept feature is drawn");
+            let mut parts = parts.peekable();
+            if parts.peek().is_none() && from == extent {
+                return first;
+            }
+            if !m.is_polygon() {
+                return m.encode(tb, extent, diagnostics);
+            }
+            EncodedFeatureGeometry::merge_drawn(
+                std::iter::once(first).chain(parts),
+                (from, extent),
+                outlines.as_ref(),
+                diagnostics,
+            )
+        };
+        let mut geometry = crate::mvt::Packed::default();
+        for some in merged.chunks(4096) {
+            let drawn = crate::tile_trace::wait("draw", |site| {
+                crate::owner_map::owner_map(some, |m| {
+                    site.body(|| crate::tile_trace::stage(Stage::EncodeGeom, || one(m.borrow())))
+                })
             });
+            drawn.iter().for_each(|g| geometry.push(g));
+        }
+
+        Self {
+            kept: merged.iter().map(|m| m.borrow().members[0]).collect(),
+            geometry: geometry.finish(),
+            extent,
         }
     }
 }
 
-/// How many more passes a stalling tile may need, at the rate its last pass
-/// shrank it, before the merge valve stops raising the threshold step by
-/// step and merges everything (#758).
-pub(super) const MAX_PROJECTED_PASSES: f64 = 4.0;
-
-/// Has the merge valve stalled? From the fit before and after a pass: the
-/// tile did not shrink, or shrinking at that rate it would need more than
-/// [`MAX_PROJECTED_PASSES`] further passes to fit. Merging features that do
-/// not touch saves only their tags, so on detailed, scattered polygons each
-/// pass shrinks the tile by a few percent.
-pub(super) fn stalled(prev_fit: f64, fit: f64) -> bool {
-    let rate = fit / prev_fit;
-    rate <= 1.0 || (1.0 / fit).ln() / rate.ln() > MAX_PROJECTED_PASSES
+/// Whether a tile that fits, or did before as `fitted`, is well filled, or
+/// `keep` features would not fill it better. It has so many `now`, of a size.
+fn settled(fitted: Option<&ValvePass<'_>>, (left, size): (f64, f64), keep: usize) -> bool {
+    let keep = keep as f64;
+    match fitted {
+        Some(fitted) if size > 1.0 => fitted.size > REFILLED || keep <= fitted.merged.len() as f64,
+        Some(_) => (size > REFILLED && keep < 2.0 * left) || keep <= left,
+        None => (size > WELL_FILLED && keep < 2.0 * left) || keep <= left,
+    }
 }
 
-/// The merge valve (#745): merge members whose gap is below the threshold
-/// into the member kept before them, re-encode, and raise the threshold
-/// until the tile fits. See [`coalesce_valve`]. A tile that stops shrinking
-/// ([`stalled`]) for two passes in a row merges everything it can at once
-/// (#758).
+/// The merge valve (#745, #939): join the like members of a tile over its
+/// limit, then union neighbours, on a coarser grid if need be, until it fits.
+/// Then join less, if that left much room. See [`coalesce_valve`].
+///
+/// No pass but the first two starts from the source (#922): the first that
+/// joins draws each member on its own, and later ones join or union that.
 ///
 /// A tile under its limit is encoded exactly as [`drop_to_fit`] would. When
-/// the threshold cannot rise any further and the tile is still over, the
-/// unmerged features are dropped, smallest first. Then halve the extent to
-/// 512 before dropping merged features, smallest first. Only a lone feature
+/// joining cannot go any further and the tile is still over, the features that
+/// can join nothing are dropped as the drop valve does. Then halve the extent
+/// to 512 before dropping joined features. Only a lone feature
 /// that still exceeds the cap can be written over it, with a warning.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the search and its fallback share the tile's state"
+)]
 pub(super) fn merge_to_fit(
     gzip_cache: &Arc<TileGzipCache>,
-    members: &[Member],
+    members: &mut [Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     let layers = opts.layers;
-    // The merge walks the file's spatial order; `--feature-order` sorted the
+    // The floor's gaps run in the input's order; `--feature-order` sorted the
     // tile by a column instead.
+    let sort = !matches!(opts.feature_order, FeatureOrder::Input);
+    let source = coalesce_valve::Source::take(members, sort);
     let mut ordered: Vec<&Member> = members.iter().collect();
-    if !matches!(opts.feature_order, FeatureOrder::Input) {
+    if sort {
         ordered.sort_unstable_by_key(|m| m.seq);
     }
-    // Every pass keeps targets from `ordered`. Restricting this global
-    // stable order to those targets gives the same two stable sorts, without
-    // repeating the comparisons after each merge or drop.
     let mut draw_indices: Vec<usize> = (0..ordered.len()).collect();
-    #[cfg(test)]
-    crate::valve_counter::draw_sort(draw_indices.len());
     draw_indices.sort_by_key(|&i| ordered[i].seq);
     if let FeatureOrder::Column { name, descending } = &opts.feature_order {
-        #[cfg(test)]
-        crate::valve_counter::draw_sort(draw_indices.len());
         draw_indices
             .sort_by(|&a, &b| compare_by_feature_order(ordered[a], ordered[b], name, *descending));
     }
@@ -432,230 +548,319 @@ pub(super) fn merge_to_fit(
     for (rank, i) in draw_indices.into_iter().enumerate() {
         draw_rank[i] = rank;
     }
-    // Store positions rather than references: each pass owns new merged
-    // features, but the tile-sized scratch buffer survives every pass.
-    let mut ranked = vec![None; ordered.len()];
-    let mut draw_order = |feats: &mut Vec<&coalesce_valve::Merged<'_>>| {
-        for (i, m) in feats.iter().enumerate() {
-            ranked[draw_rank[m.members[0]]] = Some(i);
-        }
-        let mut dest = 0;
-        for rank in 0..ranked.len() {
-            let Some(src) = ranked[rank].take() else {
-                continue;
-            };
-            if src != dest {
-                // The feature displaced from `dest` now lives at `src`.
-                ranked[draw_rank[feats[dest].members[0]]] = Some(src);
-                feats.swap(dest, src);
-            }
-            dest += 1;
-        }
+    let draw_order = |feats: &mut Vec<&coalesce_valve::Merged<'_>>| {
+        feats.sort_unstable_by_key(|m| draw_rank[m.members[0]]);
     };
-    // #758: from the second pass on, every member's polygons are projected,
-    // quantized and cleaned once, so a pass only unions, and only the
-    // components that changed since the pass before. A tile that fits at
-    // once never builds this. Below the pair cap, interactions are cached;
-    // above it, candidates are swept on demand. Parts are tested only when
-    // a pass puts both in one feature: on NZ Parcels under a 2 MB gzip cap,
-    // where most oversized tiles fit on their second pass, testing every
-    // touching pair up front cost 15% of the export.
-    // Built once, on the first pass that merges; `Some(None)` only when the
-    // part count cannot fit the cache's u32 indices.
-    let mut quantized: Option<Option<crate::mvt::QuantizedPolygons>> = None;
-    let mut build = |feats: &[&coalesce_valve::Merged<'_>], pass: u32, fill: &[&FillFeature]| {
-        // Pass 1 merges nothing, and a pass that still merges nothing (a
-        // tile with no mergeable gaps, on its way to the drop fallback) has
-        // nothing to reuse. A #768 floored pass 1 does merge, but encodes
-        // faster without the cache (NZ: 271 against 289 encode core-s).
-        if pass == 1 || feats.iter().all(|m| m.members.len() < 2) {
-            return build_tile_layers(gzip_cache, layers, feats, tb, opts, fill, diagnostics);
+    let build = |feats: &[&coalesce_valve::Merged<'_>],
+                 opts: &ExportOptions,
+                 drawn: Option<&Drawn>| match drawn {
+        None => build_tile_layers(gzip_cache, layers, feats, tb, opts, diagnostics),
+        Some(drawn) => build_tile_layers_with(gzip_cache, layers, feats, opts, |m| {
+            drawn.of(m, opts.extent)
+        }),
+    };
+    let polygons = ordered.iter().any(|m| coalesce_valve::is_polygon(m));
+    let count = std::cell::Cell::new(0u32);
+    let limits = [opts.tile_size_limit, opts.compressed_tile_size_limit];
+    let limit = limits.into_iter().flatten().filter(|&l| l > 0).min();
+    let few = few(limit.unwrap_or(0), ordered.len());
+    let least = coalesce_valve::least(&ordered, few);
+    // #768: where `--valve-scope smooth` starts a tile.
+    let floor = (opts.floor.merge > 0).then(|| {
+        let saves = coalesce_valve::joined_by_floor(&ordered, opts.floor.merge);
+        let mut keep = ordered.len() - saves;
+        if opts.floor.own {
+            // Of those that can join.
+            let alone = coalesce_valve::alone(&ordered);
+            keep = alone + ((keep - alone) as f64 * OWN_FLOOR) as usize;
         }
-        let cached = quantized.get_or_insert_with(|| {
-            crate::tile_trace::stage(Stage::Quantize, || {
-                crate::mvt::QuantizedPolygons::new(
-                    ordered.iter().map(|m| (&*m.geom, u64::from(m.band))),
-                    tb,
-                    opts.extent,
-                )
-            })
-        });
-        let Some(q) = cached.as_mut() else {
-            return build_tile_layers(gzip_cache, layers, feats, tb, opts, fill, diagnostics);
+        coalesce_valve::Level {
+            keep: keep.max(least).max(few.min(ordered.len() / 4)),
+            dissolve: false,
+        }
+    });
+    let coarsest = (opts.extent / 4).max(MIN_VALVE_EXTENT).min(opts.extent);
+    // How to dissolve a tile first, by the size of its outlines.
+    let dissolve = |outlines: f64, fine: bool| {
+        let regions = (REGIONS * few as f64 / outlines) as usize;
+        let (extent, few) = match fine {
+            true if outlines <= 2.0 => ((opts.extent / 2).max(coarsest), regions),
+            false if outlines <= TOO_MUCH_OUTLINE => (opts.extent, 3 * few),
+            _ => (coarsest, regions),
         };
-        q.next_pass();
-        let q = &*q;
-        build_tile_layers_with(gzip_cache, layers, feats, opts, fill, |m| {
-            q.encode(&m.members, diagnostics).unwrap_or_else(|| {
-                EncodedFeatureGeometry::encode(m.geometry(), tb, opts.extent, diagnostics)
-            })
-        })
+        let keep = few.max(least).min(ordered.len());
+        let dissolve = true;
+        (extent, Some(coalesce_valve::Level { keep, dissolve }))
     };
-    let mut gaps: Option<Vec<u64>> = None;
-    // #768: `--valve-scope smooth` starts the ladder at the tile's floor.
-    let mut mingap = opts.floor.merge;
-    let mut keep_fraction = 1.0_f64;
-    let mut prev_fit: Option<f64> = None;
-    let mut stalls = 0u32;
-    let mut passes = 0u32;
-    loop {
-        passes += 1;
-        let traced = trace_pass("merge", passes, mingap);
-        let merged = crate::tile_trace::stage(Stage::Coalesce, || {
-            coalesce_valve::coalesce_members(&ordered, mingap)
-        });
-        let absorbed: usize = merged.iter().map(|m| m.absorbed).sum();
+    let draw_units = || {
+        let mut merged = coalesce_valve::Merged::none(&ordered);
+        merged.iter_mut().for_each(|m| m.source = source.as_ref());
+        let units = Drawn::draw(None, &merged, (tb, opts.extent), diagnostics);
+        source.iter().for_each(coalesce_valve::Source::release);
+        units
+    };
+    // Every member drawn on its own.
+    let mut units = floor.map(|_| draw_units());
+    let (outlines, fine) = (units.as_ref()).map_or((0.0, false), |u| u.outlines(gzip_cache, opts));
+    let mut alike = None;
+    let mut run = |extent, level: Option<coalesce_valve::Level>| {
+        let fine = opts.extent;
+        let reduced = at_extent(opts, extent);
+        let opts = reduced.as_ref();
+        count.set(count.get() + 1);
+        let kind = if extent < opts.extent {
+            "halve"
+        } else {
+            "merge"
+        };
+        let traced = trace_pass(kind, count.get(), level.map_or(0, |l| l.keep as u64));
+        let mut merged = match level {
+            None => coalesce_valve::Merged::none(&ordered),
+            Some(level) => {
+                let units = units.get_or_insert_with(draw_units);
+                let alike = alike.get_or_insert_with(|| {
+                    coalesce_valve::Alike::of(&ordered, &units.geometry, fine)
+                });
+                crate::tile_trace::stage(Stage::Coalesce, || {
+                    coalesce_valve::Merged::all(&ordered, units.groups(alike, level))
+                })
+            }
+        };
+        merged.iter_mut().for_each(|m| m.source = source.as_ref());
+        let dissolved = units.as_ref().filter(|_| level.is_some_and(|l| l.dissolve));
+        let grid = (tb, extent);
+        let drawn = dissolved.map(|u| Drawn::draw(Some(u), &merged, grid, diagnostics));
         let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
         draw_order(&mut feats);
-        let (mvt, fit) = fit_pass(traced, opts, (feats.len(), absorbed), || {
-            build(&feats, passes, &[])
+        let merges = ordered.len() - merged.len();
+        let from = drawn.as_ref().or(units.as_ref());
+        let (mvt, fit) = fit_pass(traced, opts, (feats.len(), merges), || {
+            build(&feats, opts, from)
         });
-        let tally = ValveTally {
-            merged: absorbed,
-            dropped: 0,
-            passes,
-            mingap,
-            over_limit: usize::from(fit < 1.0),
-            ..ValveTally::default()
+
+        ValvePass {
+            extent,
+            level,
+            merged,
+            drawn,
+            mvt,
+            size: 1.0 / fit,
+        }
+    };
+    let mut pass = if outlines > 0.9 && polygons {
+        let (extent, level) = dissolve(outlines, fine);
+        run(extent, level)
+    } else {
+        run(opts.extent, floor)
+    };
+    // Features and size of the last pass on this grid: the two tell what a
+    // feature costs.
+    let mut before: Option<(f64, f64)> = None;
+    let mut fitted: Option<ValvePass<'_>> = None;
+    while count.get() < MOST_PASSES {
+        let left = pass.merged.len();
+        let now = (left as f64, pass.size);
+        let dissolved = pass.level.is_some_and(|l| l.dissolve);
+        let beside = !opts.floor.own && !dissolved && count.get() == 1;
+        if pass.size <= 1.0 && (left == ordered.len() || beside) {
+            break;
+        }
+        let (share, outlines) = parts_fit(&mut pass.mvt, opts);
+        let share = next_share(before, now, share, dissolved);
+        let keep = (now.0 * share).min(ordered.len() as f64) as usize;
+        before = Some(now);
+        // Where many touch, more are left than it asks for.
+        let asked = pass.level.map_or(left, |l| l.keep.min(left));
+        // Nothing is left to join.
+        let last = dissolved || !polygons || pass.level.is_none();
+        if pass.size > 1.0 && last && asked <= least {
+            break;
+        }
+        let mut extent = pass.extent;
+        let mut level = coalesce_valve::Level {
+            keep: keep * asked / left,
+            dissolve: dissolved,
         };
-        if fit >= 1.0 {
-            let fitted = TileMvt {
+        // It fits, or was filled too far: then between the two.
+        if pass.size <= 1.0 || fitted.is_some() {
+            if settled(fitted.as_ref(), now, keep) {
+                break;
+            }
+            if pass.size <= 1.0 {
+                fitted = Some(pass);
+            }
+            pass = run(extent, Some(level));
+            continue;
+        }
+        level.keep = level.keep.min(asked * 9 / 10).max(least);
+        let mut next = Some(level);
+        // Joining further would not do: the outlines alone take the room.
+        let stuck = asked <= least || left > 2 * asked.max(few);
+        if !dissolved && polygons && (stuck || (keep < few && outlines > 0.5)) {
+            before = None;
+            (extent, next) = dissolve(outlines, fine);
+        } else if dissolved && keep < few && extent > coarsest {
+            // Nor would dissolving more.
+            before = None;
+            extent /= 2;
+            level.keep = asked;
+            next = Some(level);
+        }
+        drop(pass);
+        pass = run(extent, next);
+    }
+    if pass.size > 1.0 {
+        pass = fitted.unwrap_or(pass);
+    }
+    if pass.size > 1.0 && ordered.iter().any(|m| coalesce_valve::can_join(m)) {
+        units.get_or_insert_with(draw_units);
+    }
+    let blank = units.as_ref().map(|units| units.geometry.blank());
+    let undrawn = |mvt: &TileMvt| {
+        blank.map_or(0, |blank| {
+            blank as isize - (mvt.quantized + mvt.unencodable) as isize
+        })
+    };
+    let over = match pass {
+        over if over.size > 1.0 => over,
+        ValvePass {
+            extent,
+            merged,
+            mvt,
+            ..
+        } => {
+            let absorbed = ordered.len() - merged.len();
+            let passes = count.get();
+            let mut fitted = TileMvt {
                 // #768: a floored first pass that merged acted as the valve
                 // when the tile was predicted over on its own; a fit tile
                 // its neighbours' floor merged is not oversized.
-                oversized: passes > 1 || (absorbed > 0 && opts.floor.own),
-                valve: tally,
+                oversized: absorbed > 0 && (passes > 1 || opts.floor.own),
+                valve: ValveTally {
+                    merged: absorbed,
+                    undrawn: undrawn(&mvt),
+                    passes,
+                    reduced_extent: (extent < opts.extent).then_some(extent),
+                    ..ValveTally::default()
+                },
                 ..mvt
             };
-            let mut fitted =
-                with_fill(fitted, opts, fill, fill_tally, |f| build(&feats, passes, f));
             if absorbed > 0 && opts.feature_id.is_some() {
+                let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
+                draw_order(&mut feats);
                 account_merged_sources(&merged, &feats, &ordered, &mut fitted);
             }
             return fitted;
         }
-        let g = gaps.get_or_insert_with(|| coalesce_valve::mergeable_gaps(&ordered));
-        if passes == 1 && mingap > 0 {
-            // #768: a tile that started from a floor already keeps only the
-            // gaps at or above it; the ladder goes on from that share, or it
-            // creeps up from the floor, looks stalled and merges everything.
-            keep_fraction =
-                g.iter().filter(|&&x| x >= mingap).count() as f64 / g.len().max(1) as f64;
-        }
-        // tippecanoe's `mingap_fraction`: aim for the share of features
-        // that would fit, with a 20% margin, never keeping more than 80%.
-        keep_fraction = (keep_fraction * fit * 0.8).min(0.8);
-        // #758: a tile that shrinks too slowly to fit within a few more
-        // passes, twice in a row, merges everything it can in one step. One
-        // slow pass is not enough: gzip barely rewards a pass that merges
-        // only a few features, so a tile just over a compressed cap can look
-        // stalled once and still fit a pass later.
-        // DIVERGENCE FROM TIPPECANOE: tippecanoe keeps raising the threshold
-        // one quantile at a time until it fits or runs out of gaps.
-        stalls = if prev_fit.is_some_and(|p| stalled(p, fit)) {
-            stalls + 1
-        } else {
-            0
-        };
-        if stalls >= 2 {
-            keep_fraction = 0.0;
-        }
-        prev_fit = Some(fit);
-        if let Some(next) = coalesce_valve::next_mingap(g, keep_fraction, mingap) {
-            mingap = next;
-            continue;
-        }
-        // Merged as far as the gaps allow and still over.
-        // DIVERGENCE FROM TIPPECANOE: tippecanoe exits ("Can't increase
-        // feature gap threshold further"); we finish the tile.
-        let (whole, single): (Vec<_>, Vec<_>) = feats.iter().copied().partition(|m| m.absorbed > 0);
-        let mut kept = feats;
-        let mut dropped = 0;
-        let mut out = mvt;
-        let mut fit = fit;
-        if !single.is_empty() {
-            // Drop unmerged features until it fits: fewest vertices first,
-            // points thinned evenly (`select_kept_members`).
-            // With merged features in the tile, every single may go before
-            // merged coverage is touched; alone, the largest single stays.
-            let min_keep = usize::from(whole.is_empty());
-            let mut keep = single.len();
-            for cut in 0..MAX_DROP_PASSES {
-                // Nothing left to drop: go straight to the backstop.
-                if keep <= min_keep {
-                    break;
-                }
-                keep = drop_keep(keep, fit, cut).min(keep - 1).max(min_keep);
-                kept = whole.clone();
-                if keep > 0 {
-                    kept.extend(select_kept_members(&single, keep).into_iter().copied());
-                }
-                draw_order(&mut kept);
-                passes += 1;
-                let traced = trace_pass("drop", passes, keep as u64);
-                // The previous bytes cannot be returned after dropping more
-                // features. Release them before building their replacement.
-                drop(out);
-                (out, fit) = fit_pass(traced, opts, (kept.len(), 0), || build(&kept, passes, &[]));
-                if fit >= 1.0 || keep == 0 {
-                    break;
-                }
+    };
+    // Joined as far as it goes and still over.
+    // DIVERGENCE FROM TIPPECANOE: tippecanoe exits ("Can't increase
+    // feature gap threshold further"); we finish the tile.
+    let ValvePass {
+        extent,
+        merged,
+        drawn,
+        mvt,
+        size,
+        ..
+    } = over;
+    let mut drawn = drawn.or(units);
+    let reduced = at_extent(opts, extent);
+    let mut passes = count.get();
+    let absorbed = ordered.len() - merged.len();
+    let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
+    draw_order(&mut feats);
+    let (whole, single): (Vec<_>, Vec<_>) = feats.iter().copied().partition(|m| m.joins());
+    let mut kept = feats;
+    let mut dropped = 0;
+    let mut out = mvt;
+    let mut fit = 1.0 / size;
+    if !single.is_empty() {
+        // Drop unmerged features until it fits, as the drop valve does.
+        // With merged features in the tile, every single may go before
+        // merged coverage is touched; alone, the largest single stays.
+        let min_keep = usize::from(whole.is_empty());
+        let order = order_to_drop(&single);
+        let mut keep = single.len();
+        for cut in 0..MAX_DROP_PASSES {
+            // Nothing left to drop: go straight to the backstop.
+            if keep <= min_keep {
+                break;
             }
-            // The cuts ran out with singles left beside merged features: the
-            // rest go too, before the extent drops or a merge is touched.
-            if fit < 1.0 && !whole.is_empty() && kept.len() > whole.len() {
-                kept = whole.clone();
-                draw_order(&mut kept);
-                passes += 1;
-                let traced = trace_pass("drop", passes, kept.len() as u64);
-                drop(out);
-                (out, fit) = fit_pass(traced, opts, (kept.len(), 0), || build(&kept, passes, &[]));
+            keep = drop_keep(keep, fit, cut).min(keep - 1).max(min_keep);
+            kept = whole.clone();
+            if keep > 0 {
+                kept.extend(keep_first(&single, &order, keep).into_iter().copied());
             }
-            dropped = single.len() - (kept.len() - whole.len());
+            draw_order(&mut kept);
+            passes += 1;
+            let traced = trace_pass("drop", passes, keep as u64);
+            // The previous bytes cannot be returned after dropping more
+            // features. Release them before building their replacement.
+            drop(out);
+            (out, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
+                build(&kept, &reduced, drawn.as_ref())
+            });
+            if fit >= 1.0 || keep == 0 {
+                break;
+            }
         }
-        let mut tally = ValveTally {
-            dropped,
-            passes,
-            over_limit: usize::from(fit < 1.0),
-            ..tally
-        };
-        if fit < 1.0 {
-            out = reduce_merged_to_fit(
-                gzip_cache,
-                &mut kept,
-                tb,
-                (opts, opts.layers),
-                diagnostics,
-                out,
-                &mut tally,
-            );
+        // The cuts ran out with singles left beside merged features: the
+        // rest go too, before the extent drops or a merge is touched.
+        if fit < 1.0 && !whole.is_empty() && kept.len() > whole.len() {
+            kept = whole.clone();
+            draw_order(&mut kept);
+            passes += 1;
+            let traced = trace_pass("drop", passes, kept.len() as u64);
+            drop(out);
+            (out, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
+                build(&kept, &reduced, drawn.as_ref())
+            });
         }
-        log::debug!(target: LOG_TARGET,
-            "oversized tile: merged {absorbed} of {} features and dropped {} sources \
-             ({} merged features carrying {} sources){}",
-            members.len(),
-            tally.dropped,
-            tally.dropped_merged,
-            tally.dropped_merged_sources,
-            if tally.over_limit > 0 {
-                "; single remaining feature still over the limit, written as is"
-            } else {
-                ""
-            },
-        );
-        let fitted = TileMvt {
-            oversized: true,
-            valve: tally,
-            ..out
-        };
-        let mut fitted = with_fill(fitted, opts, fill, fill_tally, |f| {
-            build(&kept, tally.passes, f)
-        });
-        if opts.feature_id.is_some() {
-            account_merged_sources(&merged, &kept, &ordered, &mut fitted);
-        }
-        return fitted;
+        dropped = single.len() - (kept.len() - whole.len());
     }
+    let mut tally = ValveTally {
+        dropped,
+        passes,
+        over_limit: usize::from(fit < 1.0),
+        merged: absorbed,
+        reduced_extent: (extent < opts.extent).then_some(extent),
+        ..ValveTally::default()
+    };
+    if fit < 1.0 {
+        out = reduce_merged_to_fit(
+            gzip_cache,
+            &mut kept,
+            (tb, extent, &mut drawn),
+            (opts, opts.layers),
+            diagnostics,
+            out,
+            &mut tally,
+        );
+    }
+    log::debug!(target: LOG_TARGET,
+        "oversized tile: merged {absorbed} of {} features and dropped {} sources \
+         ({} merged features carrying {} sources){}",
+        ordered.len(),
+        tally.dropped,
+        tally.dropped_merged,
+        tally.dropped_merged_sources,
+        if tally.over_limit > 0 {
+            "; single remaining feature still over the limit, written as is"
+        } else {
+            ""
+        },
+    );
+    tally.undrawn = undrawn(&out);
+    let mut fitted = TileMvt {
+        oversized: true,
+        valve: tally,
+        ..out
+    };
+    if opts.feature_id.is_some() {
+        account_merged_sources(&merged, &kept, &ordered, &mut fitted);
+    }
+    fitted
 }
 
 /// Re-encode the exhausted merge valve's survivors on coarser grids, then
@@ -663,8 +868,8 @@ pub(super) fn merge_to_fit(
 pub(super) fn reduce_merged_to_fit(
     gzip_cache: &Arc<TileGzipCache>,
     kept: &mut Vec<&coalesce_valve::Merged<'_>>,
-    tb: &TileBounds,
-    (opts, layers): (&ExportOptions, &[(u16, String)]),
+    (tb, extent, drawn): (&TileBounds, u32, &mut Option<Drawn>),
+    (opts, layers): (&ExportOptions, &[JoinedLayer]),
     diagnostics: &crate::diagnostics::Diagnostics,
     mut out: TileMvt,
     tally: &mut ValveTally,
@@ -675,21 +880,39 @@ pub(super) fn reduce_merged_to_fit(
     // then drop whole features. A lone feature still over the cap at that
     // floor is kept with a warning, without splitting it into its sources.
     let mut reduced = opts.clone();
+    reduced.extent = extent;
+    let encode = |kept: &[&coalesce_valve::Merged<'_>], grid: &_, drawn: Option<&Drawn>| match drawn
+    {
+        None => build_tile_layers(gzip_cache, layers, kept, tb, grid, diagnostics),
+        Some(drawn) => {
+            let opts = &*at_extent(opts, drawn.extent);
+            build_tile_layers_with(gzip_cache, layers, kept, opts, |m| drawn.of(m, opts.extent))
+        }
+    };
+    // The order they draw in.
+    let order = kept.clone();
     let mut fit = tile_fit(&mut out, opts).unwrap_or(f64::INFINITY);
     // A coarser grid only moves points; a point tile is dropped as the drop
     // valve drops it.
-    let points_only = kept
-        .iter()
-        .all(|m| matches!(m.geometry(), Geometry::Point(_) | Geometry::MultiPoint(_)));
+    let points_only = kept.iter().all(|m| {
+        matches!(
+            m.own_geometry(),
+            Geometry::Point(_) | Geometry::MultiPoint(_)
+        )
+    });
     while fit < 1.0 && reduced.extent > MIN_VALVE_EXTENT && !points_only {
         reduced.extent = (reduced.extent >> 1).max(MIN_VALVE_EXTENT);
         tally.passes += 1;
         let traced = trace_pass("halve", tally.passes, u64::from(reduced.extent));
         drop(out);
-        // Plain encode quantizes, unions and cleans geometry on this grid.
-        // Never reuse the original grid's QuantizedPolygons or fill.
         (out, fit) = fit_pass(traced, &reduced, (kept.len(), 0), || {
-            build_tile_layers(gzip_cache, layers, kept, tb, &reduced, &[], diagnostics)
+            if let Some(last) = drawn.take() {
+                kept.sort_unstable_by_key(|m| m.members[0]);
+                let grid = (tb, reduced.extent);
+                *drawn = Some(Drawn::draw(Some(&last), kept, grid, diagnostics));
+                kept.clone_from(&order);
+            }
+            encode(kept, &reduced, drawn.as_ref())
         });
     }
     while fit < 1.0 && kept.len() > 1 {
@@ -717,20 +940,20 @@ pub(super) fn reduce_merged_to_fit(
         let traced = trace_pass("drop_merged", tally.passes, kept.len() as u64);
         drop(out);
         (out, fit) = fit_pass(traced, &reduced, (kept.len(), 0), || {
-            build_tile_layers(gzip_cache, layers, kept, tb, &reduced, &[], diagnostics)
+            encode(kept, &reduced, drawn.as_ref())
         });
     }
     tally.over_limit = usize::from(fit < 1.0);
     tally.over_limit_merged = fit < 1.0 && kept.len() == 1 && kept[0].absorbed > 0;
     tally.reduced_extent = (reduced.extent < opts.extent).then_some(reduced.extent);
     if let Some(extent) = tally.reduced_extent {
-        log::debug!(target: LOG_TARGET, "tile bounds {tb:?} written at extent {extent}");
+        log::debug!(target: LOG_TARGET, "tile bounds {tb:?} drawn on a grid of {extent}");
     }
     out
 }
 
-/// The merge valve's per-source loss owner, after the final encode (including
-/// fill). The encoder tracks targets; propagate their encode losses to absorbed
+/// The merge valve's per-source loss owner, after the final encode. The
+/// encoder tracks targets; propagate their encode losses to absorbed
 /// sources, otherwise classify kept merges as merged and dropped features'
 /// sources as valve-dropped, whether or not the backstop ran.
 pub(super) fn account_merged_sources(
@@ -758,52 +981,38 @@ pub(super) fn account_merged_sources(
     }
 }
 
-/// The survivors of the oversized-tile valve, **in the order they are drawn**.
-///
-/// Two separate decisions, deliberately kept apart: [`select_kept_members`]
-/// decides *which* features survive, ranking sized geometry by vertex count;
-/// this then restores the caller's draw order over them. Emitting the
-/// selection ranking as the draw order would silently override a pinned
-/// `--feature-order` — and only on oversized tiles, i.e. exactly the dense
-/// ones a caller pins an order for. The default [`FeatureOrder::Input`] keeps
-/// the vertex-count order, which is the pre-#280 behaviour and byte-identical
-/// to it.
-pub(super) fn shed_to_fit<'a, M: TileFeature + std::borrow::Borrow<Member>>(
-    members: &'a [M],
-    keep: usize,
-    opts: &ExportOptions,
-) -> Vec<&'a M> {
-    let mut kept = select_kept_members(members, keep);
-    if let FeatureOrder::Column { name, descending } = &opts.feature_order {
-        kept.sort_by(|a, b| {
-            compare_by_feature_order((*a).borrow(), (*b).borrow(), name, *descending)
-        });
+/// `members` by their places, the last the size valve drops first: see
+/// [`drop_order`]. Points rank by the point and not the tile, so a point a tile
+/// keeps is kept by its child tiles too when they keep as large a share, and
+/// neighbouring tiles agree across their edge (#768).
+pub(super) fn order_to_drop<M: TileFeature>(members: &[M]) -> Vec<usize> {
+    let mut order = drop_order::DropOrder::default();
+    let places = |line: &geo::LineString<f64>| line.0.clone().into_iter().map(|c| (c.x, c.y));
+    for m in members {
+        match m.own_geometry() {
+            Geometry::Point(_) | Geometry::MultiPoint(_) => order.point(m.rank()),
+            Geometry::Line(l) => {
+                order.line([[l.start, l.end].into_iter().map(|c| (c.x, c.y))].into_iter())
+            }
+            Geometry::LineString(line) => order.line(std::iter::once(places(line))),
+            Geometry::MultiLineString(lines) => order.line(lines.0.iter().map(places)),
+            _ => order.polygon(m.rank(), m.size()),
+        }
     }
-    kept
+    order.finish()
 }
 
-/// Choose which `keep` of `members` survive the oversized-tile drop pass.
-///
-/// * **Sized geometries** (lines / polygons): keep the `keep` largest by
-///   coordinate count ([`select_kept_by_size`]). The biggest features carry
-///   the tile's visual signal; this is the pre-#280 behaviour and is
-///   byte-identical to it.
-/// * **Point-dominated tiles** (every member ≤ 1 coordinate — the #259 dot-fill
-///   recipe collapses dense polygons to centroid points): vertex count carries
-///   no signal, so keep the `keep` best-ranked points ([`select_kept_by_rank`],
-///   [`point_rank`]). The rank belongs to the point, not the tile, so a point
-///   a tile keeps is kept by its child tiles too when they keep as large a
-///   share, and neighbouring tiles agree across their edge (#768). A stride
-///   counted from each tile's own first member replaced ~95% of the visible
-///   points from z3 to z4 on France points; tippecanoe replaces none.
-///
-/// `keep` is clamped to `1..=members.len()`.
+/// Of `members`, the first `keep` of `order` ([`order_to_drop`]), in their own
+/// order: what is left draws as it would in a tile that keeps all.
+pub(super) fn keep_first<'a, M>(members: &'a [M], order: &[usize], keep: usize) -> Vec<&'a M> {
+    let mut kept = order[..keep.clamp(1, order.len())].to_vec();
+    kept.sort_unstable();
+    kept.into_iter().map(|i| &members[i]).collect()
+}
+
+/// [`keep_first`] of members put in order for this once.
 pub(super) fn select_kept_members<M: TileFeature>(members: &[M], keep: usize) -> Vec<&M> {
-    if is_point_like(members) {
-        select_kept_by_rank(members, keep, TileFeature::rank)
-    } else {
-        select_kept_by_size(members, keep, |m| m.geometry().coords_count())
-    }
+    keep_first(members, &order_to_drop(members), keep)
 }
 
 /// A point's fixed thinning rank (#768): its input row, bit-reversed. Keeping
@@ -821,11 +1030,7 @@ pub(crate) fn point_rank(input_row: u64) -> u64 {
 
 /// The `keep` members of lowest `rank`, in member order (ties by position).
 /// `keep` is clamped to `1..=members.len()`.
-pub(crate) fn select_kept_by_rank<M>(
-    members: &[M],
-    keep: usize,
-    rank: impl Fn(&M) -> u64,
-) -> Vec<&M> {
+fn select_kept_by_rank<M>(members: &[M], keep: usize, rank: impl Fn(&M) -> u64) -> Vec<&M> {
     let keep = keep.clamp(1, members.len().max(1));
     let mut order: Vec<(u64, usize)> = members
         .iter()
@@ -839,22 +1044,6 @@ pub(crate) fn select_kept_by_rank<M>(
     let mut kept: Vec<usize> = order.into_iter().map(|(_, i)| i).collect();
     kept.sort_unstable();
     kept.into_iter().map(|i| &members[i]).collect()
-}
-
-/// The `keep` largest members by `size`, largest first (a stable sort, so
-/// equal sizes keep member order). `keep` is clamped to `1..=members.len()`.
-/// Shared by overview members and decoded joined-tile features, which have
-/// geometry commands rather than source coordinates.
-pub(crate) fn select_kept_by_size<M>(
-    members: &[M],
-    keep: usize,
-    size: impl Fn(&M) -> usize,
-) -> Vec<&M> {
-    let keep = keep.clamp(1, members.len());
-    let mut ranked: Vec<&M> = members.iter().collect();
-    ranked.sort_by_key(|m| std::cmp::Reverse(size(m)));
-    ranked.truncate(keep);
-    ranked
 }
 
 #[cfg(test)]
@@ -874,16 +1063,17 @@ mod diagnostic_row_alignment {
             Geometry::Point(geo::Point::new(0., 0.)),
         ]
         .into_iter()
+        .zip(GapBox::stepping(std::iter::repeat(1)))
         .enumerate()
-        .map(|(row, geom)| Member {
+        .map(|(row, (geom, bbox))| Member {
             key: 0,
             seq: row as u64,
             rank: point_rank(row as u64),
-            geom: geom.into(),
+            geom,
             props: SharedProps::new(vec![]),
             id: Some(100 + row as u64),
-            gap: if row == 0 { GAP_NONE } else { 1 },
-            band: 0,
+            bbox,
+            layer: 0,
         })
         .collect();
         let mut opts = ExportOptions {
@@ -893,21 +1083,15 @@ mod diagnostic_row_alignment {
             ..Default::default()
         };
         let cache = test_gzip_cache();
-        let tb = TileCoord::new(0, 0, 0).bounds();
+        let tb = tile_box(TileCoord::new(0, 0, 0));
         let ordered: Vec<_> = members.iter().collect();
-        let merged = coalesce_valve::coalesce_members(&ordered, 2);
+        let groups = vec![vec![0, 1], vec![2], vec![3]];
+        let merged = coalesce_valve::Merged::all(&ordered, groups);
         // Exactly enough room for the merged lines and one unmerged point.
-        let singles_limit = build_mvt(
-            &cache,
-            &merged[..2],
-            &tb,
-            &opts,
-            &[],
-            &Diagnostics::default(),
-        )
-        .data
-        .len();
-        let merged_limit = build_mvt(&cache, &merged, &tb, &opts, &[], &Diagnostics::default())
+        let singles_limit = build_mvt(&cache, &merged[..2], &tb, &opts, &Diagnostics::default())
+            .data
+            .len();
+        let merged_limit = build_mvt(&cache, &merged, &tb, &opts, &Diagnostics::default())
             .data
             .len();
         for (limit, dropped, backstop) in [
@@ -917,19 +1101,11 @@ mod diagnostic_row_alignment {
         ] {
             opts.tile_size_limit = Some(limit);
             let diagnostics = Diagnostics::default();
-            let mvt = encode_tile(
-                &cache,
-                &members,
-                &tb,
-                &opts,
-                &[],
-                &mut FillTally::default(),
-                &diagnostics,
-            );
+            let mvt = encode_tile(&cache, &members, &tb, &opts, &diagnostics);
             assert_eq!(mvt.valve.reduced_extent.is_some(), backstop);
             assert_eq!(mvt.valve.merged, 1);
             assert_eq!(mvt.valve.dropped, dropped);
-            assert!(mvt.source_ids.contains(&0), "merged feature is kept");
+            assert!(mvt.source_ids.contains(&1), "merged feature is kept");
             account_sources(&members, &mvt, 0, &opts, &diagnostics).unwrap();
             let losses = diagnostics.source_losses().unwrap();
             let actual: Vec<_> = losses
@@ -940,7 +1116,8 @@ mod diagnostic_row_alignment {
                     (loss.id, loss.cause)
                 })
                 .collect();
-            let mut expected = vec![(1, SourceLossCause::Merged)];
+            // The later of two equal lines covers the other.
+            let mut expected = vec![(0, SourceLossCause::Merged)];
             if dropped == 2 {
                 expected.push((2, SourceLossCause::ValveDropped));
             }
@@ -980,7 +1157,7 @@ mod diagnostic_row_alignment {
                 Some(1),
                 0,
                 1,
-                vec![(1, SourceLossCause::Merged)],
+                vec![(0, SourceLossCause::Merged)],
             ),
             (
                 vec![point(), point()],
@@ -997,7 +1174,7 @@ mod diagnostic_row_alignment {
                 2,
                 1,
                 vec![
-                    (1, SourceLossCause::Merged),
+                    (0, SourceLossCause::Merged),
                     (2, SourceLossCause::ValveDropped),
                     (3, SourceLossCause::ValveDropped),
                 ],
@@ -1005,16 +1182,17 @@ mod diagnostic_row_alignment {
         ] {
             let members: Vec<_> = geoms
                 .into_iter()
+                .zip(GapBox::stepping(std::iter::repeat(1)))
                 .enumerate()
-                .map(|(row, geom)| Member {
+                .map(|(row, (geom, bbox))| Member {
                     key: 0,
                     seq: row as u64,
                     rank: point_rank(row as u64),
-                    geom: geom.into(),
+                    geom,
                     props: SharedProps::new(vec![]),
                     id: Some(100 + row as u64),
-                    gap: if row == 0 { GAP_NONE } else { 1 },
-                    band: 0,
+                    bbox,
+                    layer: 0,
                 })
                 .collect();
             let opts = ExportOptions {
@@ -1029,10 +1207,8 @@ mod diagnostic_row_alignment {
             let mvt = encode_tile(
                 &cache,
                 &members,
-                &TileCoord::new(0, 0, 0).bounds(),
+                &tile_box(TileCoord::new(0, 0, 0)),
                 &opts,
-                &[],
-                &mut FillTally::default(),
                 &Diagnostics::default(),
             );
             assert_eq!(
@@ -1049,7 +1225,6 @@ mod diagnostic_row_alignment {
                 members,
                 0,
                 &opts,
-                None,
                 &ExportTimers::default(),
                 &diagnostics,
             )
@@ -1100,11 +1275,11 @@ mod diagnostic_row_alignment {
                     key: 0,
                     seq: row as u64,
                     rank: point_rank(row as u64),
-                    geom: geom.into(),
+                    geom,
                     id: Some(7),
                     props: SharedProps::new(vec![]),
-                    gap: GAP_NONE,
-                    band: 0,
+                    bbox: GapBox::NONE,
+                    layer: 0,
                 }
             })
             .collect();
@@ -1119,7 +1294,6 @@ mod diagnostic_row_alignment {
                 compressed_tile_size_limit: None,
                 ..Default::default()
             },
-            None,
             &ExportTimers::default(),
             &diagnostics,
         )
@@ -1134,105 +1308,5 @@ mod diagnostic_row_alignment {
             losses.iter().next().unwrap().unwrap().cause,
             crate::diagnostics::SourceLossCause::Quantized
         );
-    }
-
-    /// A tile whose own features all quantize away is not written, so a
-    /// #750 fill drawn for it must not count its host as emitted: an
-    /// emission cancels the host's recorded loss. `features` excludes the fill, while
-    /// `source_ids` includes it, which is what the `features > 0` guard in
-    /// `encode_members` separates.
-    #[test]
-    fn mutation_regression_fill_of_an_empty_tile_does_not_emit_its_host() {
-        use crate::diagnostics::{Diagnostics, SourceLossCause};
-
-        let triangle = Geometry::Polygon(geo::Polygon::new(
-            geo::LineString::from(vec![
-                (0.0, 0.0),
-                (0.000001, 0.0),
-                (0.000001, 0.000001),
-                (0.0, 0.0),
-            ]),
-            vec![],
-        ));
-        let members = vec![Member {
-            key: 0,
-            seq: 0,
-            rank: point_rank(0),
-            geom: triangle.into(),
-            props: SharedProps::new(vec![]),
-            id: Some(7),
-            gap: GAP_NONE,
-            band: 0,
-        }];
-        let fills = coverage_fill::tests::test_fill_map([(
-            0,
-            0,
-            vec![vec![vec![
-                (0, 0),
-                (1000, 0),
-                (1000, 1000),
-                (0, 1000),
-                (0, 0),
-            ]]],
-        )]);
-        let opts = ExportOptions {
-            feature_id: Some("id".into()),
-            tile_size_limit: None,
-            compressed_tile_size_limit: None,
-            ..Default::default()
-        };
-        let diagnostics = Diagnostics::default();
-        // The host was already lost upstream; an emission would cancel that.
-        diagnostics
-            .source_member_loss(0, 7, 0, SourceLossCause::ClipDropped)
-            .unwrap();
-        let tiles = encode_members(
-            &test_gzip_cache(),
-            members,
-            0,
-            &opts,
-            Some(&fills),
-            &ExportTimers::default(),
-            &diagnostics,
-        )
-        .unwrap();
-        assert!(tiles.iter().all(|t| t.feature_count == 0), "no own feature");
-        let losses = diagnostics.source_losses().unwrap();
-        let causes: Vec<_> = losses.iter().map(|l| l.unwrap().cause).collect();
-        assert_eq!(causes, vec![SourceLossCause::ClipDropped]);
-    }
-
-    #[test]
-    fn export_decode_keeps_null_geometry_rows_aligned_with_feature_ids() {
-        let input = tempfile::NamedTempFile::new().unwrap();
-        crate::overview::testutil::write_input(
-            input.path(),
-            &[None, Some(Geometry::Point(geo::Point::new(12.0, 34.0)))],
-            true,
-            None,
-        );
-        let source = crate::input::InputSource::from_path(input.path()).unwrap();
-        let batch = source
-            .open()
-            .unwrap()
-            .build()
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        let schema = batch.schema();
-        let diagnostics = crate::diagnostics::Diagnostics::default();
-        let geoms = decode_batch_geometries(
-            &batch,
-            &schema,
-            geometry_index(&schema).unwrap(),
-            Crs::Epsg4326,
-            &ExportTimers::default(),
-            &diagnostics,
-        )
-        .unwrap();
-        assert_eq!(geoms.len(), 2, "null rows must retain their source ID slot");
-        assert_eq!(geoms[0].coords_count(), 0);
-        assert_eq!(geoms[1], Geometry::Point(geo::Point::new(12.0, 34.0)));
     }
 }

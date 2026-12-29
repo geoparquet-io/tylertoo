@@ -9,12 +9,31 @@ use crate::mvt::PropertyValue;
 /// Each chunk has its own name table (deduplicated by content in the spill);
 /// only `data` is allocated per row.
 /// Each schema column has a tag (0 = absent). Text lengths are fixed u32s; numeric payloads preserve their exact little-endian bits.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(super) struct PackedProps {
-    // Private: the trusted scan walks one tag per name, so a row must never
-    // be re-paired with a table of another width.
+    // Private: the scan walks one tag per name, so a row must never be
+    // re-paired with a table of another width.
     names: Arc<[Arc<str>]>,
-    data: Arc<[u8]>,
+    /// The row is `at` of `data`, which a tile's members share (#922).
+    data: Arc<Vec<u8>>,
+    at: std::ops::Range<usize>,
+}
+
+impl PartialEq for PackedProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.names == other.names && self.bytes() == other.bytes()
+    }
+}
+
+/// A packed row's bytes: proof that this module's writers made them, or its
+/// [`validate`] passed them.
+#[derive(Clone, Copy)]
+pub(super) struct RowBytes<'a>(&'a [u8]);
+
+impl<'a> RowBytes<'a> {
+    pub(super) fn get(self) -> &'a [u8] {
+        self.0
+    }
 }
 
 impl PackedProps {
@@ -27,62 +46,54 @@ impl PackedProps {
         for value in values {
             append_value(&mut data, value.as_ref().map(PropertyValue::as_ref)).unwrap();
         }
-        Self {
-            names,
-            data: data.into(),
-        }
+        // SAFETY: `append_value` wrote the whole row.
+        unsafe { Self::whole(names, data) }
+    }
+
+    /// The row that is all of `data`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::part_of`].
+    unsafe fn whole(names: Arc<[Arc<str>]>, data: Vec<u8>) -> Self {
+        let at = 0..data.len();
+        // SAFETY: passed on to the caller.
+        unsafe { Self::part_of(names, Arc::new(data), at) }
+    }
+
+    /// The row `at` of `data`, written under a table as wide as `names`.
+    ///
+    /// # Safety
+    ///
+    /// `data[at]` must be all the bytes of one [`RowBytes`], or have passed
+    /// [`validate`]: the scan takes its text for UTF-8. Another table can only
+    /// end that scan early or panic, as the row's own tags and lengths lead it.
+    pub(super) unsafe fn part_of(
+        names: Arc<[Arc<str>]>,
+        data: Arc<Vec<u8>>,
+        at: std::ops::Range<usize>,
+    ) -> Self {
+        Self { names, data, at }
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_bytes(&self) -> RowBytes<'_> {
+        RowBytes(self.bytes())
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
-        &self.data
+        &self.data[self.at.clone()]
     }
 
+    #[cfg(test)]
     pub(super) fn names(&self) -> &Arc<[Arc<str>]> {
         &self.names
-    }
-
-    /// The only constructor for bytes read from the process-private spill.
-    pub(super) fn from_spill(
-        names: Arc<[Arc<str>]>,
-        data: Arc<[u8]>,
-    ) -> Result<Self, super::ExportError> {
-        let row = Self { names, data };
-        row.validate()?;
-        Ok(row)
     }
 
     pub(super) fn iter(&self) -> PackedIter<'_> {
         PackedIter {
             names: self.names.iter(),
-            bytes: &self.data,
-        }
-    }
-
-    pub(super) fn validate(&self) -> Result<(), super::ExportError> {
-        let corrupt = super::spill_corrupt;
-        let mut cur = super::SpillCursor::new(&self.data);
-        for _ in self.names.iter() {
-            match cur.u8()? {
-                0 => {}
-                1 => {
-                    let len = cur.u32()? as usize;
-                    std::str::from_utf8(cur.take(len)?).map_err(|_| corrupt())?;
-                }
-                2 => {
-                    cur.take(4)?;
-                }
-                3..=5 => {
-                    cur.take(8)?;
-                }
-                6 if cur.u8()? > 1 => return Err(corrupt()),
-                6 => {}
-                _ => return Err(corrupt()),
-            }
-        }
-        if cur.is_empty() {
-            Ok(())
-        } else {
-            Err(corrupt())
+            bytes: self.bytes(),
         }
     }
 
@@ -101,6 +112,36 @@ impl PackedProps {
         self.iter()
             .map(|(k, v)| (Arc::from(k), v.to_owned()))
             .collect()
+    }
+}
+
+/// Check a row read from the process-private spill: the one way for its bytes
+/// back into a [`PackedProps`].
+pub(super) fn validate(names: &[Arc<str>], row: &[u8]) -> Result<(), super::ExportError> {
+    let corrupt = super::spill_corrupt;
+    let mut cur = super::SpillCursor::new(row);
+    for _ in names {
+        match cur.u8()? {
+            0 => {}
+            1 => {
+                let len = cur.u32()? as usize;
+                std::str::from_utf8(cur.take(len)?).map_err(|_| corrupt())?;
+            }
+            2 => {
+                cur.take(4)?;
+            }
+            3..=5 => {
+                cur.take(8)?;
+            }
+            6 if cur.u8()? > 1 => return Err(corrupt()),
+            6 => {}
+            _ => return Err(corrupt()),
+        }
+    }
+    if cur.is_empty() {
+        Ok(())
+    } else {
+        Err(corrupt())
     }
 }
 
@@ -133,9 +174,9 @@ impl<'a> Iterator for PackedIter<'a> {
                     let len = u32::from_le_bytes(self.fixed()) as usize;
                     let (text, tail) = self.bytes.split_at(len);
                     self.bytes = tail;
-                    // SAFETY: private immutable bytes come only from typed
-                    // writers or from_spill's complete validation. This scan
-                    // reads the same fixed lengths used at that boundary.
+                    // SAFETY: `PackedProps::part_of` holds one whole row that a
+                    // typed writer made or `validate` passed. This scan reads
+                    // the same fixed lengths, from the row's start.
                     PropertyRef::String(unsafe { trusted_text(text) })
                 }
                 2 => PropertyRef::Float(f32::from_bits(u32::from_le_bytes(self.fixed()))),
@@ -206,7 +247,7 @@ pub(super) fn wire_len(len: usize) -> Result<u32, super::ExportError> {
 ///
 /// # Safety
 /// `bytes` must be exactly a string payload written from a valid `&str`, or
-/// checked by `PackedProps::from_spill`, and must not have changed since.
+/// checked by [`validate`], and must not have changed since.
 #[inline]
 unsafe fn trusted_text(bytes: &[u8]) -> &str {
     // SAFETY: the caller carries the row's UTF-8 construction/validation proof.
@@ -265,14 +306,10 @@ mod tests {
             ("u".into(), PropertyValue::UInt(u64::MAX)),
             ("b".into(), PropertyValue::Bool(true)),
         ]);
-        row.validate().unwrap();
+        validate(&row.names, row.bytes()).unwrap();
         for end in 0..row.data.len() {
-            let truncated = PackedProps {
-                names: row.names.clone(),
-                data: Arc::from(&row.data[..end]),
-            };
             assert!(
-                truncated.validate().is_err(),
+                validate(&row.names, &row.data[..end]).is_err(),
                 "accepted truncation at {end}"
             );
         }
@@ -283,11 +320,7 @@ mod tests {
             vec![6, 2],
             vec![0, 0],
         ] {
-            let bad = PackedProps {
-                names: Arc::from(vec![Arc::from("s")]),
-                data: bytes.into(),
-            };
-            assert!(bad.validate().is_err());
+            assert!(validate(&[Arc::from("s")], &bytes).is_err());
         }
     }
 
@@ -340,13 +373,11 @@ mod tests {
     #[test]
     fn spill_reload_validates_utf8_before_trusted_iteration() {
         let names: Arc<[Arc<str>]> = Arc::from(vec![Arc::from("s")]);
-        assert!(
-            PackedProps::from_spill(names.clone(), Arc::from([1u8, 1, 0, 0, 0, 0xff])).is_err()
-        );
+        assert!(validate(&names, &[1u8, 1, 0, 0, 0, 0xff]).is_err());
         let row = PackedProps::pack(names.clone(), [Some(PropertyValue::String("héllo".into()))]);
-        let back = PackedProps::from_spill(names, row.data.clone()).unwrap();
+        validate(&names, row.bytes()).unwrap();
         assert_eq!(
-            back.iter().collect::<Vec<_>>(),
+            row.iter().collect::<Vec<_>>(),
             vec![("s", PropertyRef::String("héllo"))]
         );
     }
@@ -380,9 +411,9 @@ mod tests {
         values[1999] = Some(PropertyValue::Bool(true));
         let row = PackedProps::pack(names.clone(), values);
         assert_eq!(row.bytes().len(), 2000 + 8 + (4 + 3) + 1);
-        let back = PackedProps::from_spill(names, Arc::from(row.bytes())).unwrap();
+        validate(&names, row.bytes()).unwrap();
         assert_eq!(
-            back.iter().collect::<Vec<_>>(),
+            row.iter().collect::<Vec<_>>(),
             vec![
                 ("c0", PropertyRef::Int(1)),
                 ("c1234", PropertyRef::String("mid")),
@@ -415,8 +446,8 @@ mod tests {
                 Some(PropertyValue::UInt(u64::MAX)),
             ],
         );
-        let back = PackedProps::from_spill(names, Arc::from(row.bytes())).unwrap();
-        let got: Vec<_> = back.iter().map(|(_, v)| v).collect();
+        validate(&names, row.bytes()).unwrap();
+        let got: Vec<_> = row.iter().map(|(_, v)| v).collect();
         assert_eq!(got[0], PropertyRef::String(""));
         let bits = |v: &PropertyRef<'_>| match *v {
             PropertyRef::Float(f) => u64::from(f.to_bits()),
@@ -461,7 +492,9 @@ mod tests {
             for value in 0..=255u8 {
                 let mut bad = row.bytes().to_vec();
                 bad[at] = value;
-                if let Ok(ok) = PackedProps::from_spill(names.clone(), bad.into()) {
+                if validate(&names, &bad).is_ok() {
+                    // SAFETY: just validated.
+                    let ok = unsafe { PackedProps::whole(names.clone(), bad) };
                     // The trusted scan of a validated row stays in bounds.
                     ok.iter().for_each(drop);
                 }
@@ -470,7 +503,7 @@ mod tests {
         for width in [0, 1, 4, 6, 9] {
             let other: Arc<[Arc<str>]> = (0..width).map(|i| Arc::from(format!("n{i}"))).collect();
             assert!(
-                PackedProps::from_spill(other, Arc::from(row.bytes())).is_err(),
+                validate(&other, row.bytes()).is_err(),
                 "a table of {width} accepted a row written for 5"
             );
         }
@@ -493,7 +526,7 @@ mod tests {
         }
 
         /// The packed codec reproduces any row bit for bit, in schema order,
-        /// through the spill's validating constructor.
+        /// and passes the spill's validation.
         fn same(a: &PropertyRef<'_>, b: &PropertyValue) -> bool {
             match (a, b) {
                 (PropertyRef::String(x), PropertyValue::String(y)) => *x == y,
@@ -512,13 +545,13 @@ mod tests {
                 let names: Arc<[Arc<str>]> =
                     (0..values.len()).map(|i| Arc::from(format!("c{i}"))).collect();
                 let row = PackedProps::pack(names.clone(), values.clone());
-                let back = PackedProps::from_spill(names, Arc::from(row.bytes())).unwrap();
+                validate(&names, row.bytes()).unwrap();
                 let want: Vec<_> = values
                     .iter()
                     .enumerate()
                     .filter_map(|(i, v)| v.as_ref().map(|v| (format!("c{i}"), v)))
                     .collect();
-                let got: Vec<_> = back.iter().collect();
+                let got: Vec<_> = row.iter().collect();
                 prop_assert_eq!(got.len(), want.len());
                 for ((gn, gv), (wn, wv)) in got.iter().zip(&want) {
                     prop_assert_eq!(*gn, wn.as_str());

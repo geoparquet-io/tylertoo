@@ -26,6 +26,7 @@ impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::AccountingError
 pub tylertoo_core::AccumulateOp::Max
 pub tylertoo_core::AccumulateOp::Mean
 pub tylertoo_core::AccumulateOp::Min
+pub tylertoo_core::AccumulateOp::PctCell
 pub tylertoo_core::AccumulateOp::Sum
 impl tylertoo_core::AccumulateOp
 pub fn tylertoo_core::AccumulateOp::as_str(self) -> &'static str
@@ -142,6 +143,8 @@ impl core::marker::UnsafeUnpin for tylertoo_core::BakeError
 impl !core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::BakeError
 impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::BakeError
 #[non_exhaustive] pub enum tylertoo_core::BandSpecError
+#[non_exhaustive] pub tylertoo_core::BandSpecError::BadCellResolution
+pub tylertoo_core::BandSpecError::BadCellResolution::spec: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::BandSpecError::BadMaxZoom
 pub tylertoo_core::BandSpecError::BadMaxZoom::spec: alloc::string::String
 pub tylertoo_core::BandSpecError::BadMaxZoom::zoom: alloc::string::String
@@ -205,6 +208,10 @@ impl core::hash::Hash for tylertoo_core::CellSystem
 pub fn tylertoo_core::CellSystem::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::Copy for tylertoo_core::CellSystem
 impl core::marker::StructuralPartialEq for tylertoo_core::CellSystem
+impl serde_core::ser::Serialize for tylertoo_core::CellSystem
+pub fn tylertoo_core::CellSystem::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::CellSystem
+pub fn tylertoo_core::CellSystem::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for tylertoo_core::CellSystem
 impl core::marker::Send for tylertoo_core::CellSystem
 impl core::marker::Sync for tylertoo_core::CellSystem
@@ -335,7 +342,6 @@ pub tylertoo_core::ConfigError::ClassRankIncomplete
 pub tylertoo_core::ConfigError::ClassRankNotFinite::class: core::option::Option<alloc::string::String>
 pub tylertoo_core::ConfigError::ClassRankNotFinite::rank: f64
 pub tylertoo_core::ConfigError::ClassRankSpelledTwice
-pub tylertoo_core::ConfigError::CoalescePartitioningUnsupported
 #[non_exhaustive] pub tylertoo_core::ConfigError::CoarseShardHasNoZoom
 pub tylertoo_core::ConfigError::CoarseShardHasNoZoom::min_zoom: u8
 pub tylertoo_core::ConfigError::CoarseShardHasNoZoom::pivot: u8
@@ -344,6 +350,9 @@ pub tylertoo_core::ConfigError::EntryZoomConflict
 #[non_exhaustive] pub tylertoo_core::ConfigError::FeatureIdAccumulated
 pub tylertoo_core::ConfigError::FeatureIdAccumulated::name: alloc::string::String
 pub tylertoo_core::ConfigError::FeatureIdAccumulated::op: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ConfigError::FeatureIdColumn
+pub tylertoo_core::ConfigError::FeatureIdColumn::column: alloc::string::String
+pub tylertoo_core::ConfigError::FeatureIdColumn::reason: tylertoo_core::FeatureIdColumnProblem
 #[non_exhaustive] pub tylertoo_core::ConfigError::FeatureIdColumnExcluded
 pub tylertoo_core::ConfigError::FeatureIdColumnExcluded::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConfigError::FeatureOrderColumnExcluded
@@ -368,6 +377,9 @@ pub tylertoo_core::ConfigError::MetadataTooLarge(alloc::string::String)
 pub tylertoo_core::ConfigError::OptionIgnored::command: &'static str
 pub tylertoo_core::ConfigError::OptionIgnored::option: &'static str
 pub tylertoo_core::ConfigError::OptionIgnored::reason: &'static str
+#[non_exhaustive] pub tylertoo_core::ConfigError::OptionRemoved
+pub tylertoo_core::ConfigError::OptionRemoved::option: &'static str
+pub tylertoo_core::ConfigError::OptionRemoved::reason: &'static str
 pub tylertoo_core::ConfigError::Output(tylertoo_core::OutputNotWritable)
 #[non_exhaustive] pub tylertoo_core::ConfigError::OutputExists
 pub tylertoo_core::ConfigError::OutputExists::kind: tylertoo_core::OutputKind
@@ -375,16 +387,28 @@ pub tylertoo_core::ConfigError::OutputExists::path: std::path::PathBuf
 #[non_exhaustive] pub tylertoo_core::ConfigError::OutputIsDirectory
 pub tylertoo_core::ConfigError::OutputIsDirectory::kind: tylertoo_core::OutputKind
 pub tylertoo_core::ConfigError::OutputIsDirectory::path: std::path::PathBuf
+#[non_exhaustive] pub tylertoo_core::ConfigError::PivotAtMinZoom
+pub tylertoo_core::ConfigError::PivotAtMinZoom::min_zoom: u8
+pub tylertoo_core::ConfigError::PivotAtMinZoom::pivot: u8
+#[non_exhaustive] pub tylertoo_core::ConfigError::PivotPastMaxZoom
+pub tylertoo_core::ConfigError::PivotPastMaxZoom::max_zoom: u8
+pub tylertoo_core::ConfigError::PivotPastMaxZoom::pivot: u8
 pub tylertoo_core::ConfigError::PlanOnlyDataShard
 pub tylertoo_core::ConfigError::PlanOnlyWithoutSavePlan
 pub tylertoo_core::ConfigError::SavePlanWithPlan
+pub tylertoo_core::ConfigError::ShardPinsMaxZoom
 #[non_exhaustive] pub tylertoo_core::ConfigError::ShardPivotMismatch
 pub tylertoo_core::ConfigError::ShardPivotMismatch::pivot: u8
 pub tylertoo_core::ConfigError::ShardPivotMismatch::range_pivot: u8
+#[non_exhaustive] pub tylertoo_core::ConfigError::ShardsConflict
+pub tylertoo_core::ConfigError::ShardsConflict::option: &'static str
+pub tylertoo_core::ConfigError::ShardsConflict::reason: &'static str
 pub tylertoo_core::ConfigError::SpillDirNotDirectory(std::path::PathBuf)
 #[non_exhaustive] pub tylertoo_core::ConfigError::SpillDirNotWritable
 pub tylertoo_core::ConfigError::SpillDirNotWritable::dir: std::path::PathBuf
 pub tylertoo_core::ConfigError::SpillDirNotWritable::reason: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ConfigError::StringPropertyExcluded
+pub tylertoo_core::ConfigError::StringPropertyExcluded::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConfigError::TileBufferTooWide
 pub tylertoo_core::ConfigError::TileBufferTooWide::buffer: u32
 pub tylertoo_core::ConfigError::TileBufferTooWide::max: u32
@@ -423,6 +447,9 @@ pub tylertoo_core::ConvertError::AccumulateColumnMissing::name: alloc::string::S
 #[non_exhaustive] pub tylertoo_core::ConvertError::AccumulateColumnNotNumeric
 pub tylertoo_core::ConvertError::AccumulateColumnNotNumeric::data_type: alloc::string::String
 pub tylertoo_core::ConvertError::AccumulateColumnNotNumeric::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ConvertError::AccumulateSumOverflow
+pub tylertoo_core::ConvertError::AccumulateSumOverflow::data_type: alloc::string::String
+pub tylertoo_core::ConvertError::AccumulateSumOverflow::name: alloc::string::String
 pub tylertoo_core::ConvertError::AccumulateWithoutCluster
 #[non_exhaustive] pub tylertoo_core::ConvertError::AllFeaturesOutOfRange
 pub tylertoo_core::ConvertError::AllFeaturesOutOfRange::crs: tylertoo_core::Crs
@@ -440,6 +467,10 @@ pub tylertoo_core::ConvertError::AutoZoomNoSignal::sampled: usize
 pub tylertoo_core::ConvertError::BudgetExceeded::available: u64
 pub tylertoo_core::ConvertError::BudgetExceeded::needed: u64
 pub tylertoo_core::ConvertError::BudgetExceeded::phase: &'static str
+#[non_exhaustive] pub tylertoo_core::ConvertError::CellTableColumn
+pub tylertoo_core::ConvertError::CellTableColumn::name: alloc::string::String
+pub tylertoo_core::ConvertError::CellTableColumn::option: &'static str
+pub tylertoo_core::ConvertError::CellTableColumn::problem: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConvertError::ClassRankColumnMissing
 pub tylertoo_core::ConvertError::ClassRankColumnMissing::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConvertError::ClassRankColumnNotString
@@ -450,7 +481,6 @@ pub tylertoo_core::ConvertError::ClusterCategoriesColumn::name: alloc::string::S
 pub tylertoo_core::ConvertError::ClusterCategoriesColumn::problem: alloc::string::String
 pub tylertoo_core::ConvertError::ClusterCategoriesWithoutCluster
 pub tylertoo_core::ConvertError::ClusterInvariant(alloc::string::String)
-pub tylertoo_core::ConvertError::ClusterPartitioningUnsupported
 pub tylertoo_core::ConvertError::CoalescedCountColumnPresent
 pub tylertoo_core::ConvertError::Config(tylertoo_core::ConfigError)
 pub tylertoo_core::ConvertError::Core(tylertoo_core::Error)
@@ -465,18 +495,22 @@ pub tylertoo_core::ConvertError::NoGeometryColumn::input: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConvertError::NothingAtOrBelowCeiling
 pub tylertoo_core::ConvertError::NothingAtOrBelowCeiling::ceiling: u8
 pub tylertoo_core::ConvertError::Output(tylertoo_core::OutputNotWritable)
+#[non_exhaustive] pub tylertoo_core::ConvertError::Pass1MemoryExceeded
+pub tylertoo_core::ConvertError::Pass1MemoryExceeded::bytes_per_row: u64
+pub tylertoo_core::ConvertError::Pass1MemoryExceeded::cluster_sums: u32
+pub tylertoo_core::ConvertError::Pass1MemoryExceeded::coalesce_max_level_rows: core::option::Option<usize>
+pub tylertoo_core::ConvertError::Pass1MemoryExceeded::estimated_bytes: u64
+pub tylertoo_core::ConvertError::Pass1MemoryExceeded::limit_bytes: u64
+pub tylertoo_core::ConvertError::Pass1MemoryExceeded::rows: u64
+pub tylertoo_core::ConvertError::Pass1MemoryExceeded::streamed: bool
 pub tylertoo_core::ConvertError::PointCountColumnPresent
 pub tylertoo_core::ConvertError::Properties(tylertoo_core::PropertySelectionError)
 pub tylertoo_core::ConvertError::RankingConflict
-#[non_exhaustive] pub tylertoo_core::ConvertError::RowGroupCeilingUnreachable
-pub tylertoo_core::ConvertError::RowGroupCeilingUnreachable::ceiling: usize
-pub tylertoo_core::ConvertError::RowGroupCeilingUnreachable::levels: usize
 #[non_exhaustive] pub tylertoo_core::ConvertError::SortKeyColumnMissing
 pub tylertoo_core::ConvertError::SortKeyColumnMissing::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConvertError::UnsupportedCrs
 pub tylertoo_core::ConvertError::UnsupportedCrs::crs: alloc::string::String
 pub tylertoo_core::ConvertError::UnsupportedCrs::input: alloc::string::String
-pub tylertoo_core::ConvertError::VerbatimPartitioningUnsupported
 pub tylertoo_core::ConvertError::Writer(tylertoo_core::WriterError)
 #[non_exhaustive] pub tylertoo_core::ConvertError::ZoomAboveCeiling
 pub tylertoo_core::ConvertError::ZoomAboveCeiling::asked: alloc::string::String
@@ -666,6 +700,15 @@ pub tylertoo_core::Diagnostic::Advisory::count: usize
 pub tylertoo_core::Diagnostic::Advisory::message: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::Diagnostic::AntimeridianSuspect
 pub tylertoo_core::Diagnostic::AntimeridianSuspect::count: usize
+#[non_exhaustive] pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated
+pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::count: usize
+pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::input: alloc::string::String
+pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::observed_bytes: u64
+pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::parts: usize
+pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::predicted_bytes: u64
+#[non_exhaustive] pub tylertoo_core::Diagnostic::CellIdMissing
+pub tylertoo_core::Diagnostic::CellIdMissing::count: usize
+pub tylertoo_core::Diagnostic::CellIdMissing::total: usize
 #[non_exhaustive] pub tylertoo_core::Diagnostic::ClipGuardDropped
 pub tylertoo_core::Diagnostic::ClipGuardDropped::count: usize
 #[non_exhaustive] pub tylertoo_core::Diagnostic::CoveringRejected
@@ -697,6 +740,15 @@ pub tylertoo_core::Diagnostic::EncodeQuantized::count: usize
 pub tylertoo_core::Diagnostic::ExtentReduced::count: usize
 pub tylertoo_core::Diagnostic::ExtentReduced::min_extent: u32
 pub tylertoo_core::Diagnostic::ExtentReduced::zoom: u8
+#[non_exhaustive] pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent
+pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent::available: alloc::vec::Vec<alloc::string::String>
+pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent::count: usize
+pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent::layer: alloc::string::String
+pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::Diagnostic::FeaturesReduced
+pub tylertoo_core::Diagnostic::FeaturesReduced::count: usize
+pub tylertoo_core::Diagnostic::FeaturesReduced::merged: usize
+pub tylertoo_core::Diagnostic::FeaturesReduced::valve: tylertoo_core::SizeValve
 #[non_exhaustive] pub tylertoo_core::Diagnostic::FullResolutionFallback
 pub tylertoo_core::Diagnostic::FullResolutionFallback::count: usize
 #[non_exhaustive] pub tylertoo_core::Diagnostic::InvalidAfterEncode
@@ -721,6 +773,24 @@ pub tylertoo_core::Diagnostic::OutOfRange::exemplars: alloc::vec::Vec<tylertoo_c
 #[non_exhaustive] pub tylertoo_core::Diagnostic::PolygonRepaired
 pub tylertoo_core::Diagnostic::PolygonRepaired::count: usize
 pub tylertoo_core::Diagnostic::PolygonRepaired::kind: tylertoo_core::PolygonRepairKind
+#[non_exhaustive] pub tylertoo_core::Diagnostic::PolygonsAsPoints
+pub tylertoo_core::Diagnostic::PolygonsAsPoints::count: usize
+pub tylertoo_core::Diagnostic::PolygonsAsPoints::zooms: alloc::collections::btree::set::BTreeSet<u8>
+#[non_exhaustive] pub tylertoo_core::Diagnostic::PropertyMinZoomNotApplied
+pub tylertoo_core::Diagnostic::PropertyMinZoomNotApplied::band: alloc::string::String
+pub tylertoo_core::Diagnostic::PropertyMinZoomNotApplied::count: usize
+pub tylertoo_core::Diagnostic::PropertyMinZoomNotApplied::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::Diagnostic::PropertyMinZoomPastBand
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastBand::band: alloc::string::String
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastBand::count: usize
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastBand::end: u8
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastBand::name: alloc::string::String
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastBand::zoom: u8
+#[non_exhaustive] pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop::count: usize
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop::name: alloc::string::String
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop::top: u8
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop::zoom: u8
 #[non_exhaustive] pub tylertoo_core::Diagnostic::PropertySkipped
 pub tylertoo_core::Diagnostic::PropertySkipped::count: usize
 pub tylertoo_core::Diagnostic::PropertySkipped::data_type: alloc::string::String
@@ -743,6 +813,11 @@ pub tylertoo_core::Diagnostic::SavedPlan::count: usize
 pub tylertoo_core::Diagnostic::SavedPlan::diagnostics: alloc::vec::Vec<tylertoo_core::Diagnostic>
 #[non_exhaustive] pub tylertoo_core::Diagnostic::SharedBordersUnpinned
 pub tylertoo_core::Diagnostic::SharedBordersUnpinned::count: usize
+#[non_exhaustive] pub tylertoo_core::Diagnostic::StringPropertyNotApplied
+pub tylertoo_core::Diagnostic::StringPropertyNotApplied::band: alloc::string::String
+pub tylertoo_core::Diagnostic::StringPropertyNotApplied::count: usize
+pub tylertoo_core::Diagnostic::StringPropertyNotApplied::kept: core::option::Option<alloc::string::String>
+pub tylertoo_core::Diagnostic::StringPropertyNotApplied::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::Diagnostic::TilesOverLimit
 pub tylertoo_core::Diagnostic::TilesOverLimit::count: usize
 pub tylertoo_core::Diagnostic::TilesOverLimit::largest: alloc::vec::Vec<tylertoo_core::LargestTile>
@@ -766,12 +841,19 @@ pub tylertoo_core::Diagnostic::ValveDropped::count: usize
 pub tylertoo_core::Diagnostic::ValveFloorsShed::count: usize
 pub tylertoo_core::Diagnostic::ValveFloorsShed::predictor: bool
 pub tylertoo_core::Diagnostic::ValveFloorsShed::scope: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::Diagnostic::WideFeatureId
+pub tylertoo_core::Diagnostic::WideFeatureId::count: usize
+pub tylertoo_core::Diagnostic::WideFeatureId::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::Diagnostic::WideIntegerProperty
+pub tylertoo_core::Diagnostic::WideIntegerProperty::count: usize
+pub tylertoo_core::Diagnostic::WideIntegerProperty::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::Diagnostic::Wrapped
 pub tylertoo_core::Diagnostic::Wrapped::context: core::option::Option<tylertoo_core::RangeContext>
 pub tylertoo_core::Diagnostic::Wrapped::count: usize
 pub tylertoo_core::Diagnostic::Wrapped::exemplars: alloc::vec::Vec<tylertoo_core::OutOfRangeExemplar>
 impl tylertoo_core::Diagnostic
 pub fn tylertoo_core::Diagnostic::count(&self) -> usize
+pub fn tylertoo_core::Diagnostic::is_detail(&self) -> bool
 pub fn tylertoo_core::Diagnostic::is_user_warning(&self) -> bool
 impl core::clone::Clone for tylertoo_core::Diagnostic
 pub fn tylertoo_core::Diagnostic::clone(&self) -> tylertoo_core::Diagnostic
@@ -888,10 +970,6 @@ impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ErrorKind
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ErrorKind
 #[non_exhaustive] pub enum tylertoo_core::ExportError
 pub tylertoo_core::ExportError::Accounting(tylertoo_core::AccountingError)
-#[non_exhaustive] pub tylertoo_core::ExportError::BudgetExceeded
-pub tylertoo_core::ExportError::BudgetExceeded::available: u64
-pub tylertoo_core::ExportError::BudgetExceeded::needed: u64
-pub tylertoo_core::ExportError::BudgetExceeded::phase: &'static str
 pub tylertoo_core::ExportError::Config(tylertoo_core::ConfigError)
 pub tylertoo_core::ExportError::Core(tylertoo_core::Error)
 #[non_exhaustive] pub tylertoo_core::ExportError::CoveringProperty
@@ -905,6 +983,9 @@ pub tylertoo_core::ExportError::DeclaredMinZoomTooFine::declared: u8
 #[non_exhaustive] pub tylertoo_core::ExportError::FeatureIdColumn
 pub tylertoo_core::ExportError::FeatureIdColumn::column: alloc::string::String
 pub tylertoo_core::ExportError::FeatureIdColumn::reason: tylertoo_core::FeatureIdColumnProblem
+#[non_exhaustive] pub tylertoo_core::ExportError::FeatureOrderColumn
+pub tylertoo_core::ExportError::FeatureOrderColumn::available: alloc::string::String
+pub tylertoo_core::ExportError::FeatureOrderColumn::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ExportError::InvalidFeatureId
 pub tylertoo_core::ExportError::InvalidFeatureId::column: alloc::string::String
 pub tylertoo_core::ExportError::InvalidFeatureId::level: usize
@@ -957,9 +1038,12 @@ pub tylertoo_core::ExportError::TileExceedsMemory::zoom: u8
 #[non_exhaustive] pub tylertoo_core::ExportError::UnknownProperty
 pub tylertoo_core::ExportError::UnknownProperty::available: alloc::string::String
 pub tylertoo_core::ExportError::UnknownProperty::name: alloc::string::String
-#[non_exhaustive] pub tylertoo_core::ExportError::UnsupportedCrs
-pub tylertoo_core::ExportError::UnsupportedCrs::crs: alloc::string::String
-pub tylertoo_core::ExportError::UnsupportedCrs::path: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ExportError::UnknownPropertyMinZoom
+pub tylertoo_core::ExportError::UnknownPropertyMinZoom::available: alloc::string::String
+pub tylertoo_core::ExportError::UnknownPropertyMinZoom::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ExportError::UnknownStringProperty
+pub tylertoo_core::ExportError::UnknownStringProperty::available: alloc::string::String
+pub tylertoo_core::ExportError::UnknownStringProperty::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ExportError::UnsupportedProperty
 pub tylertoo_core::ExportError::UnsupportedProperty::data_type: alloc::string::String
 pub tylertoo_core::ExportError::UnsupportedProperty::name: alloc::string::String
@@ -997,6 +1081,7 @@ impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::ExportError
 #[non_exhaustive] pub tylertoo_core::FeatureIdColumnProblem::Accumulated
 pub tylertoo_core::FeatureIdColumnProblem::Accumulated::op: alloc::string::String
 pub tylertoo_core::FeatureIdColumnProblem::ConflictsWithFeatureOrder
+pub tylertoo_core::FeatureIdColumnProblem::ConflictsWithStringProperty
 #[non_exhaustive] pub tylertoo_core::FeatureIdColumnProblem::NotFound
 pub tylertoo_core::FeatureIdColumnProblem::NotFound::available: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::FeatureIdColumnProblem::NotInteger
@@ -1104,8 +1189,6 @@ pub tylertoo_core::GeoParquetReadError::AtRows::error: alloc::boxed::Box<tylerto
 pub tylertoo_core::GeoParquetReadError::AtRows::start: usize
 #[non_exhaustive] pub tylertoo_core::GeoParquetReadError::CoveringFieldNotFloat64
 pub tylertoo_core::GeoParquetReadError::CoveringFieldNotFloat64::field: alloc::string::String
-#[non_exhaustive] pub tylertoo_core::GeoParquetReadError::CoveringNotF64Struct
-pub tylertoo_core::GeoParquetReadError::CoveringNotF64Struct::column: alloc::string::String
 pub tylertoo_core::GeoParquetReadError::CoveringNotStruct
 #[non_exhaustive] pub tylertoo_core::GeoParquetReadError::Decode
 pub tylertoo_core::GeoParquetReadError::Decode::message: alloc::string::String
@@ -1132,9 +1215,6 @@ pub tylertoo_core::GeoParquetReadError::PathNotFound::path: std::path::PathBuf
 #[non_exhaustive] pub tylertoo_core::GeoParquetReadError::ReadDirectory
 pub tylertoo_core::GeoParquetReadError::ReadDirectory::error: alloc::boxed::Box<tylertoo_core::InputError>
 pub tylertoo_core::GeoParquetReadError::ReadDirectory::path: std::path::PathBuf
-pub tylertoo_core::GeoParquetReadError::ResolvedSchemaEncode(serde_json::error::Error)
-pub tylertoo_core::GeoParquetReadError::ResolvedSchemaJson(serde_json::error::Error)
-pub tylertoo_core::GeoParquetReadError::ResolvedSchemaMismatch
 pub tylertoo_core::GeoParquetReadError::RowDomainExceeded
 #[non_exhaustive] pub tylertoo_core::GeoParquetReadError::Schema
 pub tylertoo_core::GeoParquetReadError::Schema::message: alloc::string::String
@@ -1195,6 +1275,9 @@ pub tylertoo_core::InputError::MissingListedInput::context: alloc::string::Strin
 pub tylertoo_core::InputError::MissingListedInput::input: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::InputError::NoParquetInputs
 pub tylertoo_core::InputError::NoParquetInputs::input: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::InputError::OldOverview
+pub tylertoo_core::InputError::OldOverview::input: alloc::string::String
+pub tylertoo_core::InputError::OldOverview::reason: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::InputError::Open
 pub tylertoo_core::InputError::Open::error: core::io::error::Error
 pub tylertoo_core::InputError::Open::input: alloc::string::String
@@ -1314,6 +1397,10 @@ impl core::marker::UnsafeUnpin for tylertoo_core::InvalidFeatureIdReason
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::InvalidFeatureIdReason
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::InvalidFeatureIdReason
 #[non_exhaustive] pub enum tylertoo_core::InvalidOption
+#[non_exhaustive] pub tylertoo_core::InvalidOption::AmbiguousColumn
+pub tylertoo_core::InvalidOption::AmbiguousColumn::column: alloc::string::String
+pub tylertoo_core::InvalidOption::AmbiguousColumn::columns: alloc::vec::Vec<alloc::string::String>
+pub tylertoo_core::InvalidOption::AmbiguousColumn::option: alloc::string::String
 pub tylertoo_core::InvalidOption::AutoMaxZoomNeedsZoomRange
 #[non_exhaustive] pub tylertoo_core::InvalidOption::BandCoversCanonical
 pub tylertoo_core::InvalidOption::BandCoversCanonical::band: tylertoo_core::RepresentationBand
@@ -1324,7 +1411,6 @@ pub tylertoo_core::InvalidOption::BandInverted::band: tylertoo_core::Representat
 pub tylertoo_core::InvalidOption::BandOutsidePlan::band: tylertoo_core::RepresentationBand
 pub tylertoo_core::InvalidOption::BandOutsidePlan::plan_max: u8
 pub tylertoo_core::InvalidOption::BandOutsidePlan::plan_min: u8
-pub tylertoo_core::InvalidOption::BandsNeedDuplicating
 pub tylertoo_core::InvalidOption::BandsNeedZoomRange
 #[non_exhaustive] pub tylertoo_core::InvalidOption::BandsOverlap
 pub tylertoo_core::InvalidOption::BandsOverlap::zoom: u8
@@ -1332,7 +1418,6 @@ pub tylertoo_core::InvalidOption::BandsOverlap::zoom: u8
 pub tylertoo_core::InvalidOption::CeilingBelowMinZoom::ceiling: u8
 pub tylertoo_core::InvalidOption::CeilingBelowMinZoom::min_zoom: u8
 pub tylertoo_core::InvalidOption::CeilingInPlanOnly
-pub tylertoo_core::InvalidOption::CeilingNeedsDuplicating
 pub tylertoo_core::InvalidOption::CeilingNeedsZoomRange
 pub tylertoo_core::InvalidOption::CeilingWithShardRange
 #[non_exhaustive] pub tylertoo_core::InvalidOption::DropGamma
@@ -1520,34 +1605,6 @@ impl core::marker::Unpin for tylertoo_core::MltProfile
 impl core::marker::UnsafeUnpin for tylertoo_core::MltProfile
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::MltProfile
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::MltProfile
-#[non_exhaustive] pub enum tylertoo_core::Mode
-pub tylertoo_core::Mode::Duplicating
-pub tylertoo_core::Mode::Partitioning
-impl tylertoo_core::Mode
-pub fn tylertoo_core::Mode::as_str(self) -> &'static str
-impl core::clone::Clone for tylertoo_core::Mode
-pub fn tylertoo_core::Mode::clone(&self) -> tylertoo_core::Mode
-impl core::cmp::Eq for tylertoo_core::Mode
-impl core::cmp::PartialEq for tylertoo_core::Mode
-pub fn tylertoo_core::Mode::eq(&self, &tylertoo_core::Mode) -> bool
-impl core::fmt::Debug for tylertoo_core::Mode
-pub fn tylertoo_core::Mode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for tylertoo_core::Mode
-impl core::marker::StructuralPartialEq for tylertoo_core::Mode
-impl core::str::traits::FromStr for tylertoo_core::Mode
-pub type tylertoo_core::Mode::Err = alloc::string::String
-pub fn tylertoo_core::Mode::from_str(&str) -> core::result::Result<Self, Self::Err>
-impl serde_core::ser::Serialize for tylertoo_core::Mode
-pub fn tylertoo_core::Mode::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::Mode
-pub fn tylertoo_core::Mode::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
-impl core::marker::Freeze for tylertoo_core::Mode
-impl core::marker::Send for tylertoo_core::Mode
-impl core::marker::Sync for tylertoo_core::Mode
-impl core::marker::Unpin for tylertoo_core::Mode
-impl core::marker::UnsafeUnpin for tylertoo_core::Mode
-impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::Mode
-impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::Mode
 #[non_exhaustive] pub enum tylertoo_core::OutputKind
 pub tylertoo_core::OutputKind::GeoParquet
 pub tylertoo_core::OutputKind::Pmtiles
@@ -1593,60 +1650,6 @@ impl core::marker::Unpin for tylertoo_core::OverviewCodec
 impl core::marker::UnsafeUnpin for tylertoo_core::OverviewCodec
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::OverviewCodec
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::OverviewCodec
-#[non_exhaustive] pub enum tylertoo_core::OverviewValidationError
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::CanonicalLevelMismatch
-pub tylertoo_core::OverviewValidationError::CanonicalLevelMismatch::actual: core::option::Option<i64>
-pub tylertoo_core::OverviewValidationError::CanonicalLevelMismatch::expected: i64
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::CanonicalLevelNotNull
-pub tylertoo_core::OverviewValidationError::CanonicalLevelNotNull::actual: i64
-pub tylertoo_core::OverviewValidationError::EmptyLevels
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::GsdNotDecreasing
-pub tylertoo_core::OverviewValidationError::GsdNotDecreasing::index: usize
-pub tylertoo_core::OverviewValidationError::GsdNotDecreasing::previous: f64
-pub tylertoo_core::OverviewValidationError::GsdNotDecreasing::value: f64
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::GsdNotPositive
-pub tylertoo_core::OverviewValidationError::GsdNotPositive::index: usize
-pub tylertoo_core::OverviewValidationError::GsdNotPositive::value: f64
-pub tylertoo_core::OverviewValidationError::InvalidVersion(alloc::string::String)
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::RowGroupFinalMismatch
-pub tylertoo_core::OverviewValidationError::RowGroupFinalMismatch::expected: i64
-pub tylertoo_core::OverviewValidationError::RowGroupFinalMismatch::final_value: i64
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::RowGroupNotIncreasing
-pub tylertoo_core::OverviewValidationError::RowGroupNotIncreasing::index: usize
-pub tylertoo_core::OverviewValidationError::RowGroupNotIncreasing::previous: i64
-pub tylertoo_core::OverviewValidationError::RowGroupNotIncreasing::value: i64
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::RowGroupOutOfRange
-pub tylertoo_core::OverviewValidationError::RowGroupOutOfRange::index: usize
-pub tylertoo_core::OverviewValidationError::RowGroupOutOfRange::num_row_groups: i64
-pub tylertoo_core::OverviewValidationError::RowGroupOutOfRange::value: i64
-pub tylertoo_core::OverviewValidationError::UnsupportedVersion(alloc::string::String)
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::ZoomNotIncreasing
-pub tylertoo_core::OverviewValidationError::ZoomNotIncreasing::index: usize
-pub tylertoo_core::OverviewValidationError::ZoomNotIncreasing::previous: u8
-pub tylertoo_core::OverviewValidationError::ZoomNotIncreasing::value: u8
-#[non_exhaustive] pub tylertoo_core::OverviewValidationError::ZoomPartial
-pub tylertoo_core::OverviewValidationError::ZoomPartial::index: usize
-impl core::clone::Clone for tylertoo_core::OverviewValidationError
-pub fn tylertoo_core::OverviewValidationError::clone(&self) -> tylertoo_core::OverviewValidationError
-impl core::cmp::PartialEq for tylertoo_core::OverviewValidationError
-pub fn tylertoo_core::OverviewValidationError::eq(&self, &tylertoo_core::OverviewValidationError) -> bool
-impl core::convert::From<tylertoo_core::OverviewValidationError> for tylertoo_core::ReaderError
-pub fn tylertoo_core::ReaderError::from(tylertoo_core::OverviewValidationError) -> Self
-impl core::convert::From<tylertoo_core::OverviewValidationError> for tylertoo_core::WriterError
-pub fn tylertoo_core::WriterError::from(tylertoo_core::OverviewValidationError) -> Self
-impl core::error::Error for tylertoo_core::OverviewValidationError
-impl core::fmt::Debug for tylertoo_core::OverviewValidationError
-pub fn tylertoo_core::OverviewValidationError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for tylertoo_core::OverviewValidationError
-pub fn tylertoo_core::OverviewValidationError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for tylertoo_core::OverviewValidationError
-impl core::marker::Freeze for tylertoo_core::OverviewValidationError
-impl core::marker::Send for tylertoo_core::OverviewValidationError
-impl core::marker::Sync for tylertoo_core::OverviewValidationError
-impl core::marker::Unpin for tylertoo_core::OverviewValidationError
-impl core::marker::UnsafeUnpin for tylertoo_core::OverviewValidationError
-impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::OverviewValidationError
-impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::OverviewValidationError
 #[non_exhaustive] pub enum tylertoo_core::PolygonRepairKind
 pub tylertoo_core::PolygonRepairKind::CollapsedRing
 pub tylertoo_core::PolygonRepairKind::DisconnectedInterior
@@ -1686,6 +1689,8 @@ pub tylertoo_core::PropertySelectionError::GeometryColumn::name: alloc::string::
 #[non_exhaustive] pub tylertoo_core::PropertySelectionError::RequiredByKnob
 pub tylertoo_core::PropertySelectionError::RequiredByKnob::knob: alloc::string::String
 pub tylertoo_core::PropertySelectionError::RequiredByKnob::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::PropertySelectionError::SecondGeometry
+pub tylertoo_core::PropertySelectionError::SecondGeometry::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::PropertySelectionError::UnknownInclude
 pub tylertoo_core::PropertySelectionError::UnknownInclude::available: alloc::string::String
 pub tylertoo_core::PropertySelectionError::UnknownInclude::name: alloc::string::String
@@ -1770,12 +1775,7 @@ impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::PyramidError
 pub tylertoo_core::ReaderError::Conformance(alloc::string::String)
 #[non_exhaustive] pub tylertoo_core::ReaderError::Footer
 pub tylertoo_core::ReaderError::Footer::path: alloc::string::String
-pub tylertoo_core::ReaderError::InvalidMetadata(tylertoo_core::OverviewValidationError)
-pub tylertoo_core::ReaderError::InvalidOverviewsJson(serde_json::error::Error)
 pub tylertoo_core::ReaderError::Io(core::io::error::Error)
-#[non_exhaustive] pub tylertoo_core::ReaderError::LevelOutOfRange
-pub tylertoo_core::ReaderError::LevelOutOfRange::level: usize
-pub tylertoo_core::ReaderError::LevelOutOfRange::num_levels: usize
 #[non_exhaustive] pub tylertoo_core::ReaderError::MissingOverviewsKey
 pub tylertoo_core::ReaderError::MissingOverviewsKey::path: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ReaderError::Open
@@ -1783,8 +1783,6 @@ pub tylertoo_core::ReaderError::Open::error: core::io::error::Error
 pub tylertoo_core::ReaderError::Open::path: alloc::string::String
 impl core::convert::From<core::io::error::Error> for tylertoo_core::ReaderError
 pub fn tylertoo_core::ReaderError::from(core::io::error::Error) -> Self
-impl core::convert::From<tylertoo_core::OverviewValidationError> for tylertoo_core::ReaderError
-pub fn tylertoo_core::ReaderError::from(tylertoo_core::OverviewValidationError) -> Self
 impl core::convert::From<tylertoo_core::ReaderError> for tylertoo_core::ExportError
 pub fn tylertoo_core::ExportError::from(tylertoo_core::ReaderError) -> Self
 impl core::error::Error for tylertoo_core::ReaderError
@@ -1800,6 +1798,39 @@ impl core::marker::Unpin for tylertoo_core::ReaderError
 impl core::marker::UnsafeUnpin for tylertoo_core::ReaderError
 impl !core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ReaderError
 impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::ReaderError
+#[non_exhaustive] pub enum tylertoo_core::RemoteStaging
+pub tylertoo_core::RemoteStaging::Auto
+pub tylertoo_core::RemoteStaging::Full
+pub tylertoo_core::RemoteStaging::Rolling
+impl tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::as_str(self) -> &'static str
+impl core::clone::Clone for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::clone(&self) -> tylertoo_core::RemoteStaging
+impl core::cmp::Eq for tylertoo_core::RemoteStaging
+impl core::cmp::PartialEq for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::eq(&self, &tylertoo_core::RemoteStaging) -> bool
+impl core::default::Default for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::default() -> tylertoo_core::RemoteStaging
+impl core::fmt::Debug for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for tylertoo_core::RemoteStaging
+impl core::marker::StructuralPartialEq for tylertoo_core::RemoteStaging
+impl core::str::traits::FromStr for tylertoo_core::RemoteStaging
+pub type tylertoo_core::RemoteStaging::Err = alloc::string::String
+pub fn tylertoo_core::RemoteStaging::from_str(&str) -> core::result::Result<Self, Self::Err>
+impl serde_core::ser::Serialize for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for tylertoo_core::RemoteStaging
+impl core::marker::Send for tylertoo_core::RemoteStaging
+impl core::marker::Sync for tylertoo_core::RemoteStaging
+impl core::marker::Unpin for tylertoo_core::RemoteStaging
+impl core::marker::UnsafeUnpin for tylertoo_core::RemoteStaging
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::RemoteStaging
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::RemoteStaging
 #[non_exhaustive] pub enum tylertoo_core::Representation
 pub tylertoo_core::Representation::Geometry
 pub tylertoo_core::Representation::Point
@@ -1946,6 +1977,31 @@ impl core::marker::Unpin for tylertoo_core::ShardRole
 impl core::marker::UnsafeUnpin for tylertoo_core::ShardRole
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ShardRole
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardRole
+#[non_exhaustive] pub enum tylertoo_core::ShardedError
+#[non_exhaustive] pub tylertoo_core::ShardedError::Directory
+pub tylertoo_core::ShardedError::Directory::dir: std::path::PathBuf
+pub tylertoo_core::ShardedError::Directory::what: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ShardedError::NotReady
+pub tylertoo_core::ShardedError::NotReady::missing: alloc::vec::Vec<alloc::string::String>
+#[non_exhaustive] pub tylertoo_core::ShardedError::Shards
+pub tylertoo_core::ShardedError::Shards::failed: alloc::vec::Vec<tylertoo_core::ShardFailure>
+pub tylertoo_core::ShardedError::Shards::shards: usize
+impl core::convert::From<tylertoo_core::ShardedError> for tylertoo_core::TilesError
+pub fn tylertoo_core::TilesError::from(tylertoo_core::ShardedError) -> Self
+impl core::error::Error for tylertoo_core::ShardedError
+impl core::fmt::Debug for tylertoo_core::ShardedError
+pub fn tylertoo_core::ShardedError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for tylertoo_core::ShardedError
+pub fn tylertoo_core::ShardedError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl tylertoo_core::Classify for tylertoo_core::ShardedError
+pub fn tylertoo_core::ShardedError::kind(&self) -> tylertoo_core::ErrorKind
+impl core::marker::Freeze for tylertoo_core::ShardedError
+impl core::marker::Send for tylertoo_core::ShardedError
+impl core::marker::Sync for tylertoo_core::ShardedError
+impl core::marker::Unpin for tylertoo_core::ShardedError
+impl core::marker::UnsafeUnpin for tylertoo_core::ShardedError
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ShardedError
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardedError
 #[non_exhaustive] pub enum tylertoo_core::SizeValve
 pub tylertoo_core::SizeValve::Drop
 pub tylertoo_core::SizeValve::Merge
@@ -1967,6 +2023,10 @@ impl core::marker::StructuralPartialEq for tylertoo_core::SizeValve
 impl core::str::traits::FromStr for tylertoo_core::SizeValve
 pub type tylertoo_core::SizeValve::Err = alloc::string::String
 pub fn tylertoo_core::SizeValve::from_str(&str) -> core::result::Result<Self, Self::Err>
+impl serde_core::ser::Serialize for tylertoo_core::SizeValve
+pub fn tylertoo_core::SizeValve::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::SizeValve
+pub fn tylertoo_core::SizeValve::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for tylertoo_core::SizeValve
 impl core::marker::Send for tylertoo_core::SizeValve
 impl core::marker::Sync for tylertoo_core::SizeValve
@@ -2098,6 +2158,7 @@ pub tylertoo_core::TilesError::Convert(tylertoo_core::ConvertError)
 pub tylertoo_core::TilesError::EmptyCoarseArchive(tylertoo_core::ExportError)
 pub tylertoo_core::TilesError::EmptyShardArchive(tylertoo_core::ExportError)
 pub tylertoo_core::TilesError::Export(tylertoo_core::ExportError)
+pub tylertoo_core::TilesError::ExportColumns(tylertoo_core::ExportError)
 #[non_exhaustive] pub tylertoo_core::TilesError::IntermediateCreate
 pub tylertoo_core::TilesError::IntermediateCreate::dir: std::path::PathBuf
 pub tylertoo_core::TilesError::IntermediateCreate::source: core::io::error::Error
@@ -2106,8 +2167,10 @@ pub tylertoo_core::TilesError::Layer::layer: alloc::string::String
 pub tylertoo_core::TilesError::Layer::source: alloc::boxed::Box<tylertoo_core::TilesError>
 pub tylertoo_core::TilesError::LayerColumn(tylertoo_core::LayerColumnError)
 pub tylertoo_core::TilesError::Merge(tylertoo_core::PyramidError)
+pub tylertoo_core::TilesError::MergeShards(alloc::boxed::Box<tylertoo_core::Error>)
 pub tylertoo_core::TilesError::Output(tylertoo_core::OutputNotWritable)
 pub tylertoo_core::TilesError::Shard(tylertoo_core::ShardError)
+pub tylertoo_core::TilesError::Sharded(tylertoo_core::ShardedError)
 impl core::convert::From<tylertoo_core::BakeError> for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::from(tylertoo_core::BakeError) -> Self
 impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::TilesError
@@ -2116,6 +2179,8 @@ impl core::convert::From<tylertoo_core::LayerColumnError> for tylertoo_core::Til
 pub fn tylertoo_core::TilesError::from(tylertoo_core::LayerColumnError) -> Self
 impl core::convert::From<tylertoo_core::OutputNotWritable> for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::from(tylertoo_core::OutputNotWritable) -> Self
+impl core::convert::From<tylertoo_core::ShardedError> for tylertoo_core::TilesError
+pub fn tylertoo_core::TilesError::from(tylertoo_core::ShardedError) -> Self
 impl core::error::Error for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
 impl core::fmt::Debug for tylertoo_core::TilesError
@@ -2231,23 +2296,14 @@ impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::WriteError
 #[non_exhaustive] pub tylertoo_core::WriterError::AllLevelsEmpty
 pub tylertoo_core::WriterError::AllLevelsEmpty::expected: usize
 pub tylertoo_core::WriterError::GeoParquet(alloc::string::String)
-#[non_exhaustive] pub tylertoo_core::WriterError::IncompleteLevels
-pub tylertoo_core::WriterError::IncompleteLevels::expected: usize
-pub tylertoo_core::WriterError::IncompleteLevels::written: usize
 pub tylertoo_core::WriterError::Io(core::io::error::Error)
 pub tylertoo_core::WriterError::Json(serde_json::error::Error)
-pub tylertoo_core::WriterError::LevelColumnExists
-#[non_exhaustive] pub tylertoo_core::WriterError::LevelOutOfOrder
-pub tylertoo_core::WriterError::LevelOutOfOrder::expected: usize
-pub tylertoo_core::WriterError::LevelOutOfOrder::got: usize
 pub tylertoo_core::WriterError::NoGeometryColumn
-pub tylertoo_core::WriterError::Validation(tylertoo_core::OverviewValidationError)
+pub tylertoo_core::WriterError::Overview(alloc::string::String)
 impl core::convert::From<core::io::error::Error> for tylertoo_core::WriterError
 pub fn tylertoo_core::WriterError::from(core::io::error::Error) -> Self
 impl core::convert::From<serde_json::error::Error> for tylertoo_core::WriterError
 pub fn tylertoo_core::WriterError::from(serde_json::error::Error) -> Self
-impl core::convert::From<tylertoo_core::OverviewValidationError> for tylertoo_core::WriterError
-pub fn tylertoo_core::WriterError::from(tylertoo_core::OverviewValidationError) -> Self
 impl core::convert::From<tylertoo_core::WriterError> for tylertoo_core::ConvertError
 pub fn tylertoo_core::ConvertError::from(tylertoo_core::WriterError) -> Self
 impl core::error::Error for tylertoo_core::WriterError
@@ -2357,6 +2413,7 @@ impl core::marker::UnsafeUnpin for tylertoo_core::BakedArchive
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::BakedArchive
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::BakedArchive
 #[non_exhaustive] pub struct tylertoo_core::Band
+pub tylertoo_core::Band::cell_resolution: core::option::Option<u8>
 pub tylertoo_core::Band::cells: core::option::Option<tylertoo_core::CellSystem>
 pub tylertoo_core::Band::input: std::path::PathBuf
 pub tylertoo_core::Band::layer: alloc::string::String
@@ -2365,6 +2422,7 @@ pub tylertoo_core::Band::min_zoom: u8
 impl tylertoo_core::Band
 pub fn tylertoo_core::Band::new(impl core::convert::Into<std::path::PathBuf>, impl core::convert::Into<alloc::string::String>, u8, u8) -> Self
 pub fn tylertoo_core::Band::parse(&str) -> core::result::Result<Self, tylertoo_core::BandSpecError>
+pub fn tylertoo_core::Band::with_cell_resolution(self, u8) -> Self
 pub fn tylertoo_core::Band::with_cells(self, tylertoo_core::CellSystem) -> Self
 impl core::clone::Clone for tylertoo_core::Band
 pub fn tylertoo_core::Band::clone(&self) -> tylertoo_core::Band
@@ -2456,6 +2514,10 @@ impl core::hash::Hash for tylertoo_core::CellBand
 pub fn tylertoo_core::CellBand::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::Copy for tylertoo_core::CellBand
 impl core::marker::StructuralPartialEq for tylertoo_core::CellBand
+impl serde_core::ser::Serialize for tylertoo_core::CellBand
+pub fn tylertoo_core::CellBand::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::CellBand
+pub fn tylertoo_core::CellBand::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for tylertoo_core::CellBand
 impl core::marker::Send for tylertoo_core::CellBand
 impl core::marker::Sync for tylertoo_core::CellBand
@@ -2515,9 +2577,8 @@ pub tylertoo_core::ConvertOptions::cluster: bool
 pub tylertoo_core::ConvertOptions::cluster_categories: core::option::Option<alloc::string::String>
 pub tylertoo_core::ConvertOptions::coalesce_junction_angle: f64
 pub tylertoo_core::ConvertOptions::coalesce_lines: bool
-pub tylertoo_core::ConvertOptions::coalesce_max_level_rows: usize
+pub tylertoo_core::ConvertOptions::coalesce_max_level_rows: core::option::Option<usize>
 pub tylertoo_core::ConvertOptions::coalesce_snap: f64
-pub tylertoo_core::ConvertOptions::cogp_compat_key: bool
 pub tylertoo_core::ConvertOptions::density: tylertoo_core::DensityBudgetConfig
 pub tylertoo_core::ConvertOptions::entry_zoom: core::option::Option<tylertoo_core::EntryZoomSpec>
 pub tylertoo_core::ConvertOptions::filter: core::option::Option<alloc::string::String>
@@ -2528,13 +2589,13 @@ pub tylertoo_core::ConvertOptions::levels: tylertoo_core::LevelPlan
 pub tylertoo_core::ConvertOptions::mask: core::option::Option<tylertoo_core::MaskSource>
 pub tylertoo_core::ConvertOptions::max_row_group_size: usize
 pub tylertoo_core::ConvertOptions::memory_limit: core::option::Option<usize>
-pub tylertoo_core::ConvertOptions::mode: tylertoo_core::Mode
 pub tylertoo_core::ConvertOptions::no_auto_rank: bool
 pub tylertoo_core::ConvertOptions::plan: core::option::Option<std::path::PathBuf>
 pub tylertoo_core::ConvertOptions::profile: tylertoo_core::MemoryProfile
 pub tylertoo_core::ConvertOptions::properties: tylertoo_core::PropertySelection
 pub tylertoo_core::ConvertOptions::read_batch_size: usize
 pub tylertoo_core::ConvertOptions::read_workers: usize
+pub tylertoo_core::ConvertOptions::remote_staging: tylertoo_core::RemoteStaging
 pub tylertoo_core::ConvertOptions::representation: alloc::vec::Vec<tylertoo_core::RepresentationBand>
 pub tylertoo_core::ConvertOptions::row_group_size_policy: tylertoo_core::RowGroupSizePolicy
 pub tylertoo_core::ConvertOptions::save_plan: core::option::Option<std::path::PathBuf>
@@ -2560,9 +2621,8 @@ pub fn tylertoo_core::ConvertOptions::with_cluster(self, bool) -> Self
 pub fn tylertoo_core::ConvertOptions::with_cluster_categories(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_coalesce_junction_angle(self, f64) -> Self
 pub fn tylertoo_core::ConvertOptions::with_coalesce_lines(self, bool) -> Self
-pub fn tylertoo_core::ConvertOptions::with_coalesce_max_level_rows(self, usize) -> Self
+pub fn tylertoo_core::ConvertOptions::with_coalesce_max_level_rows(self, core::option::Option<usize>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_coalesce_snap(self, f64) -> Self
-pub fn tylertoo_core::ConvertOptions::with_cogp_compat_key(self, bool) -> Self
 pub fn tylertoo_core::ConvertOptions::with_density(self, tylertoo_core::DensityBudgetConfig) -> Self
 pub fn tylertoo_core::ConvertOptions::with_entry_zoom(self, core::option::Option<tylertoo_core::EntryZoomSpec>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_filter(self, core::option::Option<alloc::string::String>) -> Self
@@ -2573,13 +2633,13 @@ pub fn tylertoo_core::ConvertOptions::with_levels(self, tylertoo_core::LevelPlan
 pub fn tylertoo_core::ConvertOptions::with_mask(self, core::option::Option<tylertoo_core::MaskSource>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_max_row_group_size(self, usize) -> Self
 pub fn tylertoo_core::ConvertOptions::with_memory_limit(self, core::option::Option<usize>) -> Self
-pub fn tylertoo_core::ConvertOptions::with_mode(self, tylertoo_core::Mode) -> Self
 pub fn tylertoo_core::ConvertOptions::with_no_auto_rank(self, bool) -> Self
 pub fn tylertoo_core::ConvertOptions::with_plan(self, core::option::Option<std::path::PathBuf>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_profile(self, tylertoo_core::MemoryProfile) -> Self
 pub fn tylertoo_core::ConvertOptions::with_properties(self, tylertoo_core::PropertySelection) -> Self
 pub fn tylertoo_core::ConvertOptions::with_read_batch_size(self, usize) -> Self
 pub fn tylertoo_core::ConvertOptions::with_read_workers(self, usize) -> Self
+pub fn tylertoo_core::ConvertOptions::with_remote_staging(self, tylertoo_core::RemoteStaging) -> Self
 pub fn tylertoo_core::ConvertOptions::with_representation(self, alloc::vec::Vec<tylertoo_core::RepresentationBand>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_row_group_size_policy(self, tylertoo_core::RowGroupSizePolicy) -> Self
 pub fn tylertoo_core::ConvertOptions::with_save_plan(self, core::option::Option<std::path::PathBuf>) -> Self
@@ -2611,13 +2671,13 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ConvertOptions
 pub tylertoo_core::ConvertReport::antimeridian_suspect_features: usize
 pub tylertoo_core::ConvertReport::crs_assumed_wgs84: bool
 pub tylertoo_core::ConvertReport::diagnostics: alloc::vec::Vec<tylertoo_core::Diagnostic>
+pub tylertoo_core::ConvertReport::drawn_features: usize
 pub tylertoo_core::ConvertReport::duration_secs: f64
 pub tylertoo_core::ConvertReport::effective_max_row_group_size: core::option::Option<usize>
 pub tylertoo_core::ConvertReport::geo_version: tylertoo_core::GeoVersion
 pub tylertoo_core::ConvertReport::input_features: usize
 pub tylertoo_core::ConvertReport::input_rows: usize
 pub tylertoo_core::ConvertReport::levels: alloc::vec::Vec<tylertoo_core::LevelReport>
-pub tylertoo_core::ConvertReport::mode: tylertoo_core::Mode
 pub tylertoo_core::ConvertReport::out_of_range_exemplars: alloc::vec::Vec<tylertoo_core::OutOfRangeExemplar>
 pub tylertoo_core::ConvertReport::out_of_range_features: usize
 pub tylertoo_core::ConvertReport::remote_fetch: core::option::Option<tylertoo_core::FetchStats>
@@ -2627,7 +2687,6 @@ pub tylertoo_core::ConvertReport::skipped_empty_levels: alloc::vec::Vec<tylertoo
 pub tylertoo_core::ConvertReport::source_losses: tylertoo_core::SourceLosses
 pub tylertoo_core::ConvertReport::source_row_ranges: alloc::vec::Vec<(u64, u64)>
 pub tylertoo_core::ConvertReport::total_compressed_bytes: i64
-pub tylertoo_core::ConvertReport::total_rows: usize
 pub tylertoo_core::ConvertReport::total_vertices: usize
 pub tylertoo_core::ConvertReport::unprojectable_features: usize
 pub tylertoo_core::ConvertReport::wrapped_features: usize
@@ -2693,11 +2752,13 @@ pub tylertoo_core::DensityBudgetConfig::drop_rate: f64
 pub tylertoo_core::DensityBudgetConfig::enabled: bool
 pub tylertoo_core::DensityBudgetConfig::gamma: f64
 pub tylertoo_core::DensityBudgetConfig::kinds: tylertoo_core::BudgetKinds
+pub tylertoo_core::DensityBudgetConfig::tile_target: usize
 impl tylertoo_core::DensityBudgetConfig
 pub fn tylertoo_core::DensityBudgetConfig::with_drop_rate(self, f64) -> Self
 pub fn tylertoo_core::DensityBudgetConfig::with_enabled(self, bool) -> Self
 pub fn tylertoo_core::DensityBudgetConfig::with_gamma(self, f64) -> Self
 pub fn tylertoo_core::DensityBudgetConfig::with_kinds(self, tylertoo_core::BudgetKinds) -> Self
+pub fn tylertoo_core::DensityBudgetConfig::with_tile_target(self, usize) -> Self
 impl core::clone::Clone for tylertoo_core::DensityBudgetConfig
 pub fn tylertoo_core::DensityBudgetConfig::clone(&self) -> tylertoo_core::DensityBudgetConfig
 impl core::default::Default for tylertoo_core::DensityBudgetConfig
@@ -2769,7 +2830,6 @@ impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::EntryZoomSpec
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::EntryZoomSpec
 #[non_exhaustive] pub struct tylertoo_core::ExportOptions
 pub tylertoo_core::ExportOptions::compressed_tile_size_limit: core::option::Option<usize>
-pub tylertoo_core::ExportOptions::coverage_fill: bool
 pub tylertoo_core::ExportOptions::extent: u32
 pub tylertoo_core::ExportOptions::feature_id: core::option::Option<alloc::string::String>
 pub tylertoo_core::ExportOptions::feature_order: tylertoo_core::FeatureOrder
@@ -2782,10 +2842,12 @@ pub tylertoo_core::ExportOptions::mlt_profile: tylertoo_core::MltProfile
 pub tylertoo_core::ExportOptions::partition_wave: usize
 pub tylertoo_core::ExportOptions::profile: tylertoo_core::MemoryProfile
 pub tylertoo_core::ExportOptions::properties: tylertoo_core::PropertySelection
+pub tylertoo_core::ExportOptions::property_min_zooms: alloc::vec::Vec<tylertoo_core::PropertyMinZoom>
 pub tylertoo_core::ExportOptions::shared_nodes: bool
 pub tylertoo_core::ExportOptions::simple_clip_fastpath: bool
 pub tylertoo_core::ExportOptions::size_valve: tylertoo_core::SizeValve
 pub tylertoo_core::ExportOptions::spill_dir: core::option::Option<std::path::PathBuf>
+pub tylertoo_core::ExportOptions::string_properties: alloc::vec::Vec<alloc::string::String>
 pub tylertoo_core::ExportOptions::tile_buffer: u32
 pub tylertoo_core::ExportOptions::tile_format: tylertoo_core::TileFormat
 pub tylertoo_core::ExportOptions::tile_range: core::option::Option<tylertoo_core::TileRange>
@@ -2799,7 +2861,6 @@ impl tylertoo_core::ExportOptions
 pub fn tylertoo_core::ExportOptions::verbatim(self) -> Self
 impl tylertoo_core::ExportOptions
 pub fn tylertoo_core::ExportOptions::with_compressed_tile_size_limit(self, core::option::Option<usize>) -> Self
-pub fn tylertoo_core::ExportOptions::with_coverage_fill(self, bool) -> Self
 pub fn tylertoo_core::ExportOptions::with_extent(self, u32) -> Self
 pub fn tylertoo_core::ExportOptions::with_feature_id(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::ExportOptions::with_feature_order(self, tylertoo_core::FeatureOrder) -> Self
@@ -2812,10 +2873,12 @@ pub fn tylertoo_core::ExportOptions::with_mlt_profile(self, tylertoo_core::MltPr
 pub fn tylertoo_core::ExportOptions::with_partition_wave(self, usize) -> Self
 pub fn tylertoo_core::ExportOptions::with_profile(self, tylertoo_core::MemoryProfile) -> Self
 pub fn tylertoo_core::ExportOptions::with_properties(self, tylertoo_core::PropertySelection) -> Self
+pub fn tylertoo_core::ExportOptions::with_property_min_zooms(self, alloc::vec::Vec<tylertoo_core::PropertyMinZoom>) -> Self
 pub fn tylertoo_core::ExportOptions::with_shared_nodes(self, bool) -> Self
 pub fn tylertoo_core::ExportOptions::with_simple_clip_fastpath(self, bool) -> Self
 pub fn tylertoo_core::ExportOptions::with_size_valve(self, tylertoo_core::SizeValve) -> Self
 pub fn tylertoo_core::ExportOptions::with_spill_dir(self, core::option::Option<std::path::PathBuf>) -> Self
+pub fn tylertoo_core::ExportOptions::with_string_properties(self, alloc::vec::Vec<alloc::string::String>) -> Self
 pub fn tylertoo_core::ExportOptions::with_tile_buffer(self, u32) -> Self
 pub fn tylertoo_core::ExportOptions::with_tile_format(self, tylertoo_core::TileFormat) -> Self
 pub fn tylertoo_core::ExportOptions::with_tile_range(self, core::option::Option<tylertoo_core::TileRange>) -> Self
@@ -2850,7 +2913,6 @@ pub tylertoo_core::ExportReport::encode_quantized_features: usize
 pub tylertoo_core::ExportReport::max_zoom: u8
 pub tylertoo_core::ExportReport::merged_features: usize
 pub tylertoo_core::ExportReport::min_zoom: u8
-pub tylertoo_core::ExportReport::mode: alloc::string::String
 pub tylertoo_core::ExportReport::over_limit_tiles: usize
 pub tylertoo_core::ExportReport::oversized_tiles: usize
 pub tylertoo_core::ExportReport::skipped_property_columns: alloc::vec::Vec<tylertoo_core::SkippedPropertyColumn>
@@ -2983,6 +3045,25 @@ impl core::marker::Unpin for tylertoo_core::LargestTile
 impl core::marker::UnsafeUnpin for tylertoo_core::LargestTile
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::LargestTile
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::LargestTile
+#[non_exhaustive] pub struct tylertoo_core::LayerPlanReport
+pub tylertoo_core::LayerPlanReport::layer: alloc::string::String
+pub tylertoo_core::LayerPlanReport::plan: tylertoo_core::PlanReport
+impl core::clone::Clone for tylertoo_core::LayerPlanReport
+pub fn tylertoo_core::LayerPlanReport::clone(&self) -> tylertoo_core::LayerPlanReport
+impl core::cmp::PartialEq for tylertoo_core::LayerPlanReport
+pub fn tylertoo_core::LayerPlanReport::eq(&self, &tylertoo_core::LayerPlanReport) -> bool
+impl core::fmt::Debug for tylertoo_core::LayerPlanReport
+pub fn tylertoo_core::LayerPlanReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for tylertoo_core::LayerPlanReport
+impl serde_core::ser::Serialize for tylertoo_core::LayerPlanReport
+pub fn tylertoo_core::LayerPlanReport::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl core::marker::Freeze for tylertoo_core::LayerPlanReport
+impl core::marker::Send for tylertoo_core::LayerPlanReport
+impl core::marker::Sync for tylertoo_core::LayerPlanReport
+impl core::marker::Unpin for tylertoo_core::LayerPlanReport
+impl core::marker::UnsafeUnpin for tylertoo_core::LayerPlanReport
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::LayerPlanReport
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::LayerPlanReport
 #[non_exhaustive] pub struct tylertoo_core::LayerReport
 pub tylertoo_core::LayerReport::input_rows: u64
 pub tylertoo_core::LayerReport::layer: alloc::string::String
@@ -3126,6 +3207,7 @@ pub tylertoo_core::PlanReport::duration_secs: f64
 pub tylertoo_core::PlanReport::entry_zoom: core::option::Option<alloc::string::String>
 pub tylertoo_core::PlanReport::input_features: usize
 pub tylertoo_core::PlanReport::input_rows: usize
+pub tylertoo_core::PlanReport::layers: alloc::vec::Vec<tylertoo_core::LayerPlanReport>
 pub tylertoo_core::PlanReport::levels: alloc::vec::Vec<tylertoo_core::PlanLevelReport>
 pub tylertoo_core::PlanReport::lines: usize
 pub tylertoo_core::PlanReport::pass1_secs: f64
@@ -3154,6 +3236,30 @@ impl core::marker::Unpin for tylertoo_core::PlanReport
 impl core::marker::UnsafeUnpin for tylertoo_core::PlanReport
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::PlanReport
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::PlanReport
+pub struct tylertoo_core::PropertyMinZoom
+impl core::clone::Clone for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::clone(&self) -> tylertoo_core::PropertyMinZoom
+impl core::cmp::PartialEq for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::eq(&self, &tylertoo_core::PropertyMinZoom) -> bool
+impl core::fmt::Debug for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for tylertoo_core::PropertyMinZoom
+impl core::str::traits::FromStr for tylertoo_core::PropertyMinZoom
+pub type tylertoo_core::PropertyMinZoom::Err = alloc::string::String
+pub fn tylertoo_core::PropertyMinZoom::from_str(&str) -> core::result::Result<Self, alloc::string::String>
+impl serde_core::ser::Serialize for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+impl core::marker::Freeze for tylertoo_core::PropertyMinZoom
+impl core::marker::Send for tylertoo_core::PropertyMinZoom
+impl core::marker::Sync for tylertoo_core::PropertyMinZoom
+impl core::marker::Unpin for tylertoo_core::PropertyMinZoom
+impl core::marker::UnsafeUnpin for tylertoo_core::PropertyMinZoom
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::PropertyMinZoom
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::PropertyMinZoom
 #[non_exhaustive] pub struct tylertoo_core::PropertySelection
 pub tylertoo_core::PropertySelection::exclude: alloc::vec::Vec<alloc::string::String>
 pub tylertoo_core::PropertySelection::exclude_all: bool
@@ -3190,20 +3296,24 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::PropertySelection
 #[non_exhaustive] pub struct tylertoo_core::PyramidOptions
 pub tylertoo_core::PyramidOptions::accumulate: alloc::vec::Vec<tylertoo_core::AccumulateSpec>
 pub tylertoo_core::PyramidOptions::allow_missing_zooms: bool
+pub tylertoo_core::PyramidOptions::cell_column: core::option::Option<alloc::string::String>
 pub tylertoo_core::PyramidOptions::cluster_categories: core::option::Option<alloc::string::String>
 pub tylertoo_core::PyramidOptions::convert: tylertoo_core::ConvertOptions
 pub tylertoo_core::PyramidOptions::export: tylertoo_core::ExportOptions
 pub tylertoo_core::PyramidOptions::metadata: tylertoo_core::TilesetMetadata
+pub tylertoo_core::PyramidOptions::weight_column: core::option::Option<alloc::string::String>
 pub tylertoo_core::PyramidOptions::work_dir: core::option::Option<std::path::PathBuf>
 impl tylertoo_core::PyramidOptions
 pub fn tylertoo_core::PyramidOptions::new(bool) -> Self
 impl tylertoo_core::PyramidOptions
 pub fn tylertoo_core::PyramidOptions::with_accumulate(self, alloc::vec::Vec<tylertoo_core::AccumulateSpec>) -> Self
 pub fn tylertoo_core::PyramidOptions::with_allow_missing_zooms(self, bool) -> Self
+pub fn tylertoo_core::PyramidOptions::with_cell_column(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::PyramidOptions::with_cluster_categories(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::PyramidOptions::with_convert(self, tylertoo_core::ConvertOptions) -> Self
 pub fn tylertoo_core::PyramidOptions::with_export(self, tylertoo_core::ExportOptions) -> Self
 pub fn tylertoo_core::PyramidOptions::with_metadata(self, tylertoo_core::TilesetMetadata) -> Self
+pub fn tylertoo_core::PyramidOptions::with_weight_column(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::PyramidOptions::with_work_dir(self, core::option::Option<std::path::PathBuf>) -> Self
 impl core::clone::Clone for tylertoo_core::PyramidOptions
 pub fn tylertoo_core::PyramidOptions::clone(&self) -> tylertoo_core::PyramidOptions
@@ -3336,6 +3446,23 @@ impl core::marker::Unpin for tylertoo_core::ShardBinding
 impl core::marker::UnsafeUnpin for tylertoo_core::ShardBinding
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ShardBinding
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardBinding
+#[non_exhaustive] pub struct tylertoo_core::ShardFailure
+pub tylertoo_core::ShardFailure::log: std::path::PathBuf
+pub tylertoo_core::ShardFailure::shard: usize
+pub tylertoo_core::ShardFailure::why: alloc::string::String
+impl core::clone::Clone for tylertoo_core::ShardFailure
+pub fn tylertoo_core::ShardFailure::clone(&self) -> tylertoo_core::ShardFailure
+impl core::fmt::Debug for tylertoo_core::ShardFailure
+pub fn tylertoo_core::ShardFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for tylertoo_core::ShardFailure
+pub fn tylertoo_core::ShardFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for tylertoo_core::ShardFailure
+impl core::marker::Send for tylertoo_core::ShardFailure
+impl core::marker::Sync for tylertoo_core::ShardFailure
+impl core::marker::Unpin for tylertoo_core::ShardFailure
+impl core::marker::UnsafeUnpin for tylertoo_core::ShardFailure
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ShardFailure
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardFailure
 #[non_exhaustive] pub struct tylertoo_core::ShardInput
 pub tylertoo_core::ShardInput::num_rows: i64
 pub tylertoo_core::ShardInput::path: alloc::string::String
@@ -3415,12 +3542,12 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardRange
 #[non_exhaustive] pub struct tylertoo_core::SimplifyOptions
 pub tylertoo_core::SimplifyOptions::cascade: bool
 pub tylertoo_core::SimplifyOptions::collapse: tylertoo_core::CollapseMode
-pub tylertoo_core::SimplifyOptions::factor: f64
+pub tylertoo_core::SimplifyOptions::factor: core::option::Option<f64>
 pub tylertoo_core::SimplifyOptions::shared_nodes: bool
 impl tylertoo_core::SimplifyOptions
 pub fn tylertoo_core::SimplifyOptions::with_cascade(self, bool) -> Self
 pub fn tylertoo_core::SimplifyOptions::with_collapse(self, tylertoo_core::CollapseMode) -> Self
-pub fn tylertoo_core::SimplifyOptions::with_factor(self, f64) -> Self
+pub fn tylertoo_core::SimplifyOptions::with_factor(self, core::option::Option<f64>) -> Self
 pub fn tylertoo_core::SimplifyOptions::with_shared_nodes(self, bool) -> Self
 impl core::clone::Clone for tylertoo_core::SimplifyOptions
 pub fn tylertoo_core::SimplifyOptions::clone(&self) -> tylertoo_core::SimplifyOptions
@@ -3713,9 +3840,6 @@ pub tylertoo_core::ZoomReport::dropped_merged_features: usize
 pub tylertoo_core::ZoomReport::dropped_merged_sources: usize
 pub tylertoo_core::ZoomReport::encode_dropped_features: usize
 pub tylertoo_core::ZoomReport::encode_quantized_features: usize
-pub tylertoo_core::ZoomReport::fill_polygons: usize
-pub tylertoo_core::ZoomReport::fill_shed: usize
-pub tylertoo_core::ZoomReport::fill_vertices: usize
 pub tylertoo_core::ZoomReport::level: usize
 pub tylertoo_core::ZoomReport::level_feature_count: usize
 pub tylertoo_core::ZoomReport::max_valve_passes: u32
@@ -3775,6 +3899,8 @@ impl tylertoo_core::Classify for tylertoo_core::LayerColumnError
 pub fn tylertoo_core::LayerColumnError::kind(&self) -> tylertoo_core::ErrorKind
 impl tylertoo_core::Classify for tylertoo_core::PyramidError
 pub fn tylertoo_core::PyramidError::kind(&self) -> tylertoo_core::ErrorKind
+impl tylertoo_core::Classify for tylertoo_core::ShardedError
+pub fn tylertoo_core::ShardedError::kind(&self) -> tylertoo_core::ErrorKind
 impl tylertoo_core::Classify for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::kind(&self) -> tylertoo_core::ErrorKind
 impl tylertoo_core::Classify for tylertoo_core::WriteError
