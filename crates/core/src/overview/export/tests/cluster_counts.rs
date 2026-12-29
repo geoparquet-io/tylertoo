@@ -65,24 +65,28 @@ fn lies_in(points: &[Point], id: f64, (z, x, y): (u8, u32, u32), rounded: bool) 
     (tile(at_x), tile(at_y)) == (i64::from(x), i64::from(y))
 }
 
-/// What each zoom's tiles say, by layer, read back from the archive, of the
-/// features that are `points` in the source.
-fn said(path: &Path, points: &[Point], buffered: bool) -> BTreeMap<(u8, String), Said> {
+/// Each tile of the archive, as MVT.
+fn raw_tiles(path: &Path) -> Vec<(TileCoord, Vec<u8>)> {
     let index = crate::archive_index::ArchiveIndex::open(path).unwrap();
-    let mut out: BTreeMap<(u8, String), Said> = BTreeMap::new();
-    for tile in index.tiles() {
+    let tiles = index.tiles().map(|tile| {
         let tile = tile.unwrap();
         let gz = index.read_range(tile.range).unwrap();
-        let raw = crate::compression::decompress_capped(
-            &gz,
-            Compression::Gzip,
-            crate::compression::MAX_TILE_BYTES,
-        )
-        .unwrap();
+        let most = crate::compression::MAX_TILE_BYTES;
+        let raw = crate::compression::decompress_capped(&gz, Compression::Gzip, most).unwrap();
         let raw = match index.header().tile_type {
             crate::pmtiles_writer::TileType::Mlt => crate::tile_format::mlt_to_mvt(&raw).unwrap(),
             _ => raw,
         };
+        (TileCoord::new(tile.x, tile.y, tile.z), raw)
+    });
+    tiles.collect()
+}
+
+/// What each zoom's tiles say, by layer, read back from the archive, of the
+/// features that are `points` in the source.
+fn said(path: &Path, points: &[Point], buffered: bool) -> BTreeMap<(u8, String), Said> {
+    let mut out: BTreeMap<(u8, String), Said> = BTreeMap::new();
+    for (tile, raw) in raw_tiles(path) {
         for layer in decode_tile(&raw).layers {
             let total = out.entry((tile.z, layer.name.clone())).or_default();
             let inside = 0..layer.extent.unwrap_or(4096) as i32;
@@ -326,28 +330,123 @@ fn mlt_tiles_count_every_point() {
     assert_said(&said, &source(&points));
 }
 
-/// A square drawn as a point is a feature of the tile, but no point: its
-/// count goes to none.
+/// A square drawn as a point counts as the one it is drawn as: what its zoom
+/// says does not depend on the limit.
 #[test]
-fn polygons_drawn_as_points_are_not_counted_as_points() {
+fn polygons_drawn_as_points_stay_counted() {
     let points = towns(1500);
     let squares: Vec<_> = points.iter().map(|p| (p.0, p.1, 1e-3)).collect();
     let mut convert = clustered();
     convert.simplify.collapse = crate::overview::simplify::CollapseMode::Point;
     convert.density.enabled = false;
-    let (said, dropped) = tiled((&points, &squares), &convert, &capped(3000));
+    convert.assign.polygon_visibility = 0.0;
+    let dir = tempfile::tempdir().unwrap();
+    let [src, ov, out] = ["src.parquet", "ov.parquet", "out.pmtiles"].map(|f| dir.path().join(f));
+    write_source(&src, &points, &squares);
+    convert_to_overviews(&src, &ov, &convert).unwrap();
+    let counts = |export: &ExportOptions| {
+        let report = export_pmtiles(&ov, &out, export).unwrap();
+        let mut counts = BTreeMap::<u8, i64>::new();
+        for (tile, raw) in raw_tiles(&out) {
+            for layer in decode_tile(&raw).layers {
+                let key = layer.keys.iter().position(|k| k == "point_count").unwrap();
+                for f in &layer.features {
+                    let at = crate::mvt::parts(&f.geometry)[0][0];
+                    let inside = [at.0, at.1].iter().all(|v| (0..4096).contains(v));
+                    if f.r#type() == GeomType::Point && inside {
+                        let tag = f.tags.chunks(2).find(|t| t[0] as usize == key).unwrap();
+                        *counts.entry(tile.z).or_default() +=
+                            number(&layer.values[tag[1] as usize]) as i64;
+                    }
+                }
+            }
+        }
+        (
+            counts,
+            report
+                .zooms
+                .iter()
+                .map(|z| z.valve_dropped_features)
+                .sum::<usize>(),
+        )
+    };
+    let (whole, none) = counts(&capped(100_000_000));
+    let (thinned, dropped) = counts(&ExportOptions {
+        size_valve: SizeValve::Drop,
+        ..capped(3000)
+    });
+    assert_eq!(none, 0);
     assert!(dropped > 0);
-    for (z, said) in said {
-        assert_eq!(said.count, 1500, "z{z}");
+    assert_eq!(whole[&0], 3000);
+    assert_eq!(whole, thinned);
+}
+
+/// `--feature-order` goes by the counts the tile shows, not those from before
+/// the limit.
+#[test]
+fn features_are_ordered_by_the_counts_they_show() {
+    let points = towns(3000);
+    for (order, descending) in [("point_count:asc", false), ("point_count:desc", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let [src, ov, out] =
+            ["src.parquet", "ov.parquet", "out.pmtiles"].map(|f| dir.path().join(f));
+        write_source(&src, &points, &[]);
+        convert_to_overviews(&src, &ov, &clustered()).unwrap();
+        let export = ExportOptions {
+            feature_order: order.parse().unwrap(),
+            ..capped(4000)
+        };
+        let report = export_pmtiles(&ov, &out, &export).unwrap();
+        assert!(report.zooms.iter().any(|z| z.valve_dropped_features > 0));
+        for (tile, raw) in raw_tiles(&out) {
+            for layer in decode_tile(&raw).layers {
+                let key = layer.keys.iter().position(|k| k == "point_count").unwrap();
+                let count = |f: &crate::vector_tile::tile::Feature| {
+                    let tag = f.tags.chunks(2).find(|t| t[0] as usize == key).unwrap();
+                    number(&layer.values[tag[1] as usize]) as i64
+                };
+                let mut counts: Vec<i64> = layer.features.iter().map(count).collect();
+                if descending {
+                    counts.reverse();
+                }
+                assert!(counts.is_sorted(), "{order} {tile:?}: {counts:?}");
+            }
+        }
+    }
+}
+
+/// A copy of a neighbour's point does not stay beside the one that must.
+#[test]
+fn a_tile_that_never_fits_keeps_its_own_point_alone() {
+    let (mut members, columns) = counted_tile(&[(-10, 10, 1), (100, 100, 2), (200, 200, 3)], 1);
+    let options = ExportOptions {
+        tile_size_limit: Some(1),
+        compressed_tile_size_limit: None,
+        ..ExportOptions::default()
+    };
+    for size_valve in [SizeValve::Drop, SizeValve::Merge] {
+        let options = ExportOptions {
+            size_valve,
+            ..options.clone()
+        };
+        let mut encoding = TileEncoding::single(&options);
+        encoding.counted = Some(&*columns);
+        let tile = encode_tile_layers(
+            &test_gzip_cache(),
+            &mut members,
+            &tile_box(TileCoord::new(3, 3, 3)),
+            &encoding,
+            &crate::diagnostics::Diagnostics::silent(),
+        );
+        let layers = decode_tile(&tile.data).layers;
+        assert_eq!(layers[0].features.len(), 1, "{size_valve:?}");
+        let count = layers[0].features[0].tags[1] as usize;
+        assert_eq!(number(&layers[0].values[count]), 5.0);
     }
 }
 
 /// Members of one tile, some in its buffer, with what their clusters count.
-fn counted_tile(
-    points: &[(i32, i32, i64)],
-    layers: u16,
-    shapes: &[u64],
-) -> (Vec<Member>, Arc<ClusterColumns>) {
+fn counted_tile(points: &[(i32, i32, i64)], layers: u16) -> (Vec<Member>, Arc<ClusterColumns>) {
     let tb = tile_box(TileCoord::new(3, 3, 3));
     let unit = (tb.lng_max - tb.lng_min) / 4096.0;
     let member = |(seq, &(x, y, n)): (u64, &(i32, i32, i64))| {
@@ -370,7 +469,6 @@ fn counted_tile(
     let columns = ClusterColumns {
         count: "point_count".into(),
         aggregates: vec![("point_count".into(), AccumulateOp::Sum)],
-        shapes: shapes.to_vec(),
     };
     ((0..).zip(points).map(member).collect(), Arc::new(columns))
 }
@@ -385,10 +483,8 @@ proptest! {
         layers in 1u16..4,
         limit in prop::option::of(1usize..3000),
         floor in prop::option::of(1u64..64),
-        shapes in prop::collection::btree_set(0u64..200, 0..20),
     ) {
-        let shapes: Vec<u64> = shapes.into_iter().collect();
-        let (members, columns) = counted_tile(&points, layers, &shapes);
+        let (members, columns) = counted_tile(&points, layers);
         let options = ExportOptions {
             tile_size_limit: limit,
             compressed_tile_size_limit: None,
@@ -400,7 +496,7 @@ proptest! {
                 .map(|i| JoinedLayer {
                     name: format!("l{i}"),
                     order: FeatureOrder::Input,
-                    counted: counted.map(|c| (c.clone(), 0)),
+                    counted: counted.cloned(),
                 })
                 .collect();
             let mut encoding = TileEncoding::single(&options);
@@ -421,8 +517,7 @@ proptest! {
 
         let counts = |row: u64| {
             let (x, y, _) = points[row as usize];
-            let inside = (0..4096).contains(&x) && (0..4096).contains(&y);
-            inside && !shapes.contains(&row)
+            (0..4096).contains(&x) && (0..4096).contains(&y)
         };
         let layer = |row: u64| (row % u64::from(layers)) as usize;
         let mut want = vec![0; usize::from(layers)];

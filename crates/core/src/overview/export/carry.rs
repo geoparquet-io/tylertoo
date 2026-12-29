@@ -11,22 +11,15 @@ pub(super) struct ClusterColumns {
     pub(super) count: String,
     /// The count and the category counts too, as sums.
     pub(super) aggregates: Vec<(String, AccumulateOp)>,
-    /// The input rows that are no points, though a coarse level may draw one
-    /// for them. Ascending.
-    pub(super) shapes: Vec<u64>,
 }
 
 impl ClusterColumns {
-    /// Of the file `reader`; `None` if it has no clusters.
+    /// Of a file with `clustering`; `None` if it has no clusters.
     pub(super) fn of(
-        (reader, band): (&OverviewFile, BandRead<'_>),
+        clustering: Option<&crate::overview::level::ClusteringProvenance>,
         published: &PublishedNames,
-    ) -> Result<Option<Self>, ExportError> {
-        let made = reader.meta().generalization.as_ref();
-        let clustering = made.and_then(|g| Some((g, g.clustering.as_ref()?)));
-        let Some((made, clustering)) = clustering.filter(|(_, c)| c.enabled) else {
-            return Ok(None);
-        };
+    ) -> Option<Self> {
+        let clustering = clustering.filter(|c| c.enabled)?;
         let name = |column: &str| published.publish(column).to_string();
         let count = name(&clustering.point_count_column);
         let categories = clustering.categories.iter();
@@ -36,45 +29,11 @@ impl ClusterColumns {
             .chain(accumulated.filter_map(|a| Some((name(&a.column), AccumulateOp::parse(&a.op)?))))
             .chain(categories.map(|c| (name(&c), AccumulateOp::Sum)))
             .collect();
-        let mut bands = made.representation.iter().flatten();
-        let as_points =
-            made.collapse.as_deref() == Some("point") || bands.any(|b| b.repr == "point");
-        let shapes = match as_points {
-            true => shapes(reader, band)?,
-            false => Vec::new(),
-        };
-        Ok(Some(Self {
-            count,
-            aggregates,
-            shapes,
-        }))
+        Some(Self { count, aggregates })
     }
 }
 
-/// The input rows the finest level draws as no point.
-fn shapes(reader: &OverviewFile, band: BandRead<'_>) -> Result<Vec<u64>, ExportError> {
-    let finest = reader.num_levels() - 1;
-    let mut rows = Vec::new();
-    read_overview(
-        band,
-        finest,
-        &reader.row_groups(finest, None),
-        Some(&[]),
-        ReadPass::Scan,
-        BAND_READ_AHEAD_BATCHES,
-        |batch, _| {
-            let packed = batch.column(batch.num_columns() - 1).as_binary::<i32>();
-            let drawn = file::input_rows(&batch).iter().zip(packed);
-            rows.extend(drawn.filter_map(|(&row, bytes)| {
-                (!crate::world::is_packed_point(bytes?)).then_some(row)
-            }));
-            Ok(ReadFlow::Continue)
-        },
-    )?;
-    Ok(rows)
-}
-
-/// A clustered point that lies in the tile itself, not in its buffer: the one
+/// A point drawn in the tile itself, not in its buffer: the one
 /// tile of its zoom that answers for its count.
 struct Counted<'a> {
     layer: u16,
@@ -89,7 +48,7 @@ struct Counted<'a> {
 pub(super) struct Carry<'a> {
     /// By layer and `seq`.
     points: Vec<Counted<'a>>,
-    /// Of each layer, the point that is never dropped: the best ranked.
+    /// Of each layer, the point that is never dropped: the best ranked. Ascending.
     held: Vec<(u16, u64)>,
 }
 
@@ -121,27 +80,17 @@ impl<'a> Carry<'a> {
         let mut best: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
         let mut points = Vec::new();
         for m in members {
-            let (columns, base) = match opts.layers.get(usize::from(m.layer)) {
-                Some(layer) => match &layer.counted {
-                    Some((columns, base)) => (&**columns, *base),
-                    None => continue,
-                },
-                None => match opts.counted {
-                    Some(columns) => (columns, 0),
-                    None => continue,
-                },
+            let columns = match opts.layers.get(usize::from(m.layer)) {
+                Some(layer) => layer.counted.as_deref(),
+                None => opts.counted,
             };
+            let Some(columns) = columns else { continue };
             let at = match &m.geom {
                 Geometry::Point(p) => Some(p).filter(|p| inside(p)),
                 Geometry::MultiPoint(points) => points.0.iter().find(|p| inside(p)),
                 _ => None,
             };
-            let Some(at) = at.filter(|_| {
-                let row = m.seq.checked_sub(base);
-                row.is_some_and(|row| columns.shapes.binary_search(&row).is_err())
-            }) else {
-                continue;
-            };
+            let Some(at) = at else { continue };
             let held = best.entry(m.layer).or_insert((m.rank, m.seq));
             *held = (*held).min((m.rank, m.seq));
             points.push(Counted {
@@ -160,7 +109,8 @@ impl<'a> Carry<'a> {
     }
 
     fn holds<M: TileFeature>(&self, m: &M) -> bool {
-        !self.held.is_empty() && self.held.contains(&(m.layer(), m.source_row()))
+        let key = (m.layer(), m.source_row());
+        self.held.binary_search(&key).is_ok()
     }
 
     /// `kept` of `members`, in their order, with those that must stay.
@@ -179,7 +129,7 @@ impl<'a> Carry<'a> {
     }
 
     /// Put first in `order`, places in `members` by [`order_to_drop`], what
-    /// must stay, and with `lone` what was first. How many those are.
+    /// must stay. How many those are; with `lone` at least the first.
     pub(super) fn hold<M: TileFeature>(
         &self,
         members: &[M],
@@ -189,10 +139,10 @@ impl<'a> Carry<'a> {
         if self.held.is_empty() {
             return usize::from(lone);
         }
-        let first = order.first().copied().filter(|_| lone);
-        let stays = |i: usize| Some(i) == first || self.holds(&members[i]);
-        order.sort_by_key(|&i| !stays(i));
-        order.partition_point(|&i| stays(i))
+        let stays = |i: usize| self.holds(&members[i]);
+        order.sort_by_cached_key(|&i| !stays(i));
+        let held = order.partition_point(|&i| stays(i));
+        held.max(usize::from(lone))
     }
 
     /// `kept`, each point with what the dropped ones nearest to it said.
@@ -290,10 +240,11 @@ impl Counted<'_> {
     }
 }
 
-/// A number, and as an integer if it is one. A `--string-property` is text.
+/// A number, and as an integer if it is one; NaN is none, as in convert's
+/// tables. A `--string-property` is text.
 fn number(value: PropertyRef<'_>) -> Option<(f64, Option<i128>)> {
     let whole = |n: i128| Some((n as f64, Some(n)));
-    match value {
+    let number = match value {
         PropertyRef::Int(n) => whole(n.into()),
         PropertyRef::UInt(n) => whole(n.into()),
         PropertyRef::Float(v) => Some((v.into(), None)),
@@ -303,7 +254,8 @@ fn number(value: PropertyRef<'_>) -> Option<(f64, Option<i128>)> {
             Err(_) => Some((s.parse().ok()?, None)),
         },
         PropertyRef::Bool(_) => None,
-    }
+    };
+    number.filter(|(v, _)| !v.is_nan())
 }
 
 /// One aggregate being joined.
@@ -443,6 +395,18 @@ mod tests {
         assert_eq!(of(AccumulateOp::Sum, text), Some(String("12".into())));
     }
 
+    #[test]
+    fn nan_joins_nothing() {
+        use PropertyValue::{Double, Float, String};
+        for nan in [Double(f64::NAN), Float(f32::NAN), String("NaN".into())] {
+            let values = [(nan.clone(), 1), (Double(2.0), 1), (Double(4.0), 1)];
+            let of = |op| total(op, &values);
+            assert_eq!(of(AccumulateOp::Sum), Some(Double(6.0)));
+            assert_eq!(of(AccumulateOp::Mean), Some(Double(3.0)));
+            assert_eq!(total(AccumulateOp::Sum, &[(nan, 1)]), None);
+        }
+    }
+
     /// A mean has the weight of the points it is of.
     #[test]
     fn means_join_by_count() {
@@ -454,5 +418,7 @@ mod tests {
         );
         assert_eq!(mean(&[(Int(1), 1), (Int(4), 1)]), Some(Int(3)));
         assert_eq!(mean(&[]), None);
+        let huge = [(Double(1.0), u64::MAX), (Double(1.0), u64::MAX)];
+        assert_eq!(mean(&huge), Some(Double(1.0)));
     }
 }

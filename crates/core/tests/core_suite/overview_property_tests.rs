@@ -146,7 +146,8 @@ fn features(max: usize) -> impl Strategy<Value = Vec<AssignFeature>> {
 }
 
 /// An [`AssignConfig`] that passes `convert::validate_options`: finite
-/// positive thinning factors, finite non-negative visibility gates.
+/// thinning factors, positive but for the points', and finite non-negative
+/// visibility gates.
 fn assign_config() -> impl Strategy<Value = AssignConfig> {
     (
         prop_oneof![1 => Just(0.0), 4 => 0.1..64.0f64],

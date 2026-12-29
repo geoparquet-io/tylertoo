@@ -98,8 +98,8 @@ pub(super) enum OrderKey<'a> {
 }
 
 impl<'a> OrderKey<'a> {
-    pub(super) fn of<G>(m: &'a Member<G>, name: &str) -> Self {
-        let Some((_, v)) = m.props.iter().find(|(k, _)| *k == name) else {
+    pub(super) fn of(props: &'a SharedProps, name: &str) -> Self {
+        let Some((_, v)) = props.iter().find(|(k, _)| *k == name) else {
             return Self::Missing;
         };
         match v {
@@ -191,7 +191,7 @@ pub(super) fn compare_by_feature_order<G>(
     name: &str,
     descending: bool,
 ) -> std::cmp::Ordering {
-    let ord = OrderKey::of(a, name).cmp(&OrderKey::of(b, name));
+    let ord = OrderKey::of(&a.props, name).cmp(&OrderKey::of(&b.props, name));
     let ord = if descending { ord.reverse() } else { ord };
     ord.then_with(|| a.seq.cmp(&b.seq))
 }
@@ -591,8 +591,8 @@ impl<T: TileFeature + ?Sized> TileFeature for &T {
 pub(super) struct JoinedLayer {
     pub(super) name: String,
     pub(super) order: FeatureOrder,
-    /// What its clusters count, and the `seq` its input's first row has.
-    pub(super) counted: Option<(Arc<ClusterColumns>, u64)>,
+    /// What its clusters count (#992).
+    pub(super) counted: Option<Arc<ClusterColumns>>,
 }
 
 /// The valve's export options and optional joint layer mapping. A normal
@@ -947,7 +947,7 @@ impl<'a> JoinedTileFitter<'a> {
                 layers.push(JoinedLayer {
                     name: source.options.layer_name.clone(),
                     order: source.options.feature_order.clone(),
-                    counted: columns.published.clusters.clone().map(|c| (c, seq_base)),
+                    counted: columns.published.clusters.clone(),
                 });
                 let mut next_seq = seq_base;
                 for (bucket, runs) in buckets.iter_mut().zip(collected) {
@@ -1165,8 +1165,34 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
 ) -> TileMvt {
     match carry.carried(members) {
         None => build_layers(cache, layers, members, opts, encode),
-        Some(carried) => build_layers(cache, layers, &carried, opts, |m| encode(m.member)),
+        Some(mut carried) => {
+            order_again(&mut carried, layers, &opts.feature_order);
+            build_layers(cache, layers, &carried, opts, |m| encode(m.member))
+        }
     }
+}
+
+/// Each layer's features by its `--feature-order`, whose column may be one
+/// that [`Carry::carried`] changed.
+fn order_again<M: TileFeature>(features: &mut [M], layers: &[JoinedLayer], single: &FeatureOrder) {
+    let order = |m: &M| {
+        layers
+            .get(usize::from(m.layer()))
+            .map_or(single, |l| &l.order)
+    };
+    if (features.iter()).all(|m| matches!(order(m), FeatureOrder::Input)) {
+        return;
+    }
+    features.sort_by(|a, b| {
+        a.layer().cmp(&b.layer()).then_with(|| {
+            let FeatureOrder::Column { name, descending } = order(a) else {
+                return std::cmp::Ordering::Equal;
+            };
+            let [x, y] = [a, b].map(|m| OrderKey::of(m.properties(), name));
+            let by = if *descending { y.cmp(&x) } else { x.cmp(&y) };
+            by.then_with(|| a.source_row().cmp(&b.source_row()))
+        })
+    });
 }
 
 fn build_layers<M: TileFeature>(

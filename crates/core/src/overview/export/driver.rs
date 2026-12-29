@@ -388,7 +388,7 @@ pub(super) fn resolve_export_columns(
     let (mut published, mut feature_id) =
         resolve_moved_columns(selected, (schema, geom_idx), clustering, options)?;
     published.exact_negatives = options.tile_format == TileFormat::Mlt;
-    published.clusters = ClusterColumns::of((reader, band), &published)?.map(Arc::new);
+    published.clusters = ClusterColumns::of(clustering, &published).map(Arc::new);
     let ruled = published.min_zoom_columns(schema, geom_idx, options)?;
     published.set_min_zooms(reader.meta(), level_zooms, options, &ruled);
     published.withhold_counter_at_canonical(reader.meta(), &options.properties);

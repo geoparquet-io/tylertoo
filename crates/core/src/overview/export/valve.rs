@@ -521,8 +521,8 @@ fn settled(fitted: Option<&ValvePass<'_>>, (left, size): (f64, f64), keep: usize
 /// A tile under its limit is encoded exactly as [`drop_to_fit`] would. When
 /// joining cannot go any further and the tile is still over, the features that
 /// can join nothing are dropped as the drop valve does. Then halve the extent
-/// to 512 before dropping joined features. Only a lone feature
-/// that still exceeds the cap can be written over it, with a warning.
+/// to 512 before dropping joined features. Only a lone feature,
+/// or the points [`Carry`] holds, can be written over it, with a warning.
 #[expect(
     clippy::too_many_lines,
     reason = "the search and its fallback share the tile's state"
@@ -853,7 +853,7 @@ pub(super) fn merge_to_fit(
         tally.dropped_merged,
         tally.dropped_merged_sources,
         if tally.over_limit > 0 {
-            "; single remaining feature still over the limit, written as is"
+            "; what must stay is still over the limit, written as is"
         } else {
             ""
         },
@@ -871,7 +871,8 @@ pub(super) fn merge_to_fit(
 }
 
 /// Re-encode the exhausted merge valve's survivors on coarser grids, then
-/// drop whole features at the floor. Only a lone feature may stay over.
+/// drop whole features at the floor. Only a lone feature, or the points
+/// [`Carry`] holds, may stay over.
 pub(super) fn reduce_merged_to_fit(
     gzip_cache: &Arc<TileGzipCache>,
     kept: &mut Vec<&coalesce_valve::Merged<'_>>,

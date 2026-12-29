@@ -444,7 +444,8 @@ impl AggState {
         self.sum += other.sum;
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
-        self.count += other.count;
+        // The export weighs by a count read from the file.
+        self.count = self.count.saturating_add(other.count);
     }
 
     pub(crate) fn finalize(&self, op: AccumulateOp) -> Option<f64> {
