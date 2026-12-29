@@ -3,7 +3,6 @@ pub(super) mod arrow;
 use std::sync::Arc;
 
 use crate::mvt::PropertyRef;
-#[cfg(test)]
 use crate::mvt::PropertyValue;
 
 /// Each chunk has its own name table (deduplicated by content in the spill);
@@ -88,6 +87,20 @@ impl PackedProps {
     #[cfg(test)]
     pub(super) fn names(&self) -> &Arc<[Arc<str>]> {
         &self.names
+    }
+
+    /// This row, with `values` in place of its own under those names.
+    pub(super) fn with_values(&self, values: &[(&str, PropertyValue)]) -> Self {
+        let mut data = Vec::with_capacity(self.at.len());
+        let mut own = self.iter().peekable();
+        for name in self.names.iter() {
+            let had = own.next_if(|(k, _)| *k == &**name).map(|(_, v)| v);
+            let new = values.iter().find(|(k, _)| *k == &**name);
+            let value = new.map(|(_, v)| v.as_ref()).or(had);
+            append_value(&mut data, value).expect("a text no longer than it was, or a number's");
+        }
+        // SAFETY: `append_value` wrote a value for each of `names`.
+        unsafe { Self::whole(self.names.clone(), data) }
     }
 
     pub(super) fn iter(&self) -> PackedIter<'_> {

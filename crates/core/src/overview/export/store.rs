@@ -1016,7 +1016,9 @@ pub(super) fn encode_wave_from_store(
         ctx.gzip_cache,
         bucket_runs(runs, wave)?,
         ctx.zoom,
-        &TileEncoding::single(ctx.opts).with_floors(ctx.floors),
+        &TileEncoding::single(ctx.opts)
+            .with_floors(ctx.floors)
+            .counting(ctx.published),
         ctx.timers,
         diagnostics,
     )

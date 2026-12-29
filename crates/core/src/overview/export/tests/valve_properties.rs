@@ -244,6 +244,7 @@ impl Case {
         let layers = (0..self.layers).map(|i| JoinedLayer {
             name: format!("l{i}"),
             order: FeatureOrder::Input,
+            counted: None,
         });
         let layers: Vec<_> = layers.filter(|_| self.layers > 1).collect();
         let mut encoding = TileEncoding::single(&options);

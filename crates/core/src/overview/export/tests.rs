@@ -10,6 +10,7 @@ use geoarrow_array::GeoArrowArray;
 use super::plane::lonlat::{boxed, buffer_deg, placed, plane};
 use super::*;
 
+mod cluster_counts;
 mod tile_shapes;
 mod valve_properties;
 
@@ -7981,7 +7982,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     let plain = drop_members_to_fit(
         &test_gzip_cache(),
         &on_pairs,
-        &TileEncoding::single(&opts),
+        (&TileEncoding::single(&opts), &Carry::default()),
         |m| m.encode(&tb, opts.extent, &Default::default()),
     );
     assert_eq!(alone.data, plain.data);
@@ -10171,13 +10172,21 @@ fn joined_layer_encoder_groups_members_once() {
     let layers = ["a", "b", "a", "b", "empty"].map(|name| JoinedLayer {
         name: name.into(),
         order: FeatureOrder::Input,
+        counted: None,
     });
     let cache = test_gzip_cache();
     let opts = ExportOptions::default();
     let bounds = tile_box(TileCoord::new(0, 0, 0));
     let diagnostics = crate::diagnostics::Diagnostics::silent();
     JOINT_LAYER_READS.with(|n| n.set(0));
-    let actual = build_tile_layers(&cache, &layers, &members, &bounds, &opts, &diagnostics);
+    let actual = build_tile_layers(
+        &cache,
+        (&layers, &Carry::default()),
+        &members,
+        &bounds,
+        &opts,
+        &diagnostics,
+    );
     assert_eq!(JOINT_LAYER_READS.with(std::cell::Cell::get), members.len());
     let mut expected = Vec::new();
     for (layer, name) in [(0, "a"), (1, "b")] {
@@ -10209,11 +10218,12 @@ fn joined_tile_leaves_out_a_layer_that_draws_nothing() {
     let layers = ["drawn", "speck"].map(|name| JoinedLayer {
         name: name.into(),
         order: FeatureOrder::Input,
+        counted: None,
     });
     let build = |members: &[Member]| {
         build_tile_layers(
             &test_gzip_cache(),
-            &layers,
+            (&layers, &Carry::default()),
             members,
             &tile_box(TileCoord::new(0, 0, 0)),
             &ExportOptions::default(),

@@ -1306,29 +1306,51 @@ pub fn reader_metadata(metadata: Arc<ParquetMetaData>) -> Result<ReaderMetadata,
 ///   copied from one input to an output read back as other bytes, or not at
 ///   all.
 fn plain_field(field: &arrow_schema::FieldRef) -> arrow_schema::FieldRef {
-    let plain = plain_type(field.data_type());
-    if plain == *field.data_type() {
-        return field.clone();
-    }
-    Arc::new(field.as_ref().clone().with_data_type(plain))
+    byte_field(field, ByteRepresentation::Plain)
 }
 
-fn plain_type(data_type: &arrow_schema::DataType) -> arrow_schema::DataType {
+#[derive(Clone, Copy)]
+enum ByteRepresentation {
+    Plain,
+    Wide,
+}
+
+fn byte_field(
+    field: &arrow_schema::FieldRef,
+    representation: ByteRepresentation,
+) -> arrow_schema::FieldRef {
+    let data_type = byte_type(field.data_type(), representation);
+    if data_type == *field.data_type() {
+        return field.clone();
+    }
+    Arc::new(field.as_ref().clone().with_data_type(data_type))
+}
+
+fn byte_type(
+    data_type: &arrow_schema::DataType,
+    representation: ByteRepresentation,
+) -> arrow_schema::DataType {
     use arrow_schema::DataType;
-    match data_type {
-        DataType::Utf8View => DataType::Utf8,
-        DataType::BinaryView => DataType::Binary,
-        DataType::Dictionary(key, value) => match plain_type(value) {
-            string @ (DataType::Utf8 | DataType::LargeUtf8) => {
-                DataType::Dictionary(key.clone(), Box::new(string))
+    use ByteRepresentation::{Plain, Wide};
+    let child = |field| byte_field(field, representation);
+    match (data_type, representation) {
+        (DataType::Utf8View, Plain) => DataType::Utf8,
+        (DataType::BinaryView, Plain) => DataType::Binary,
+        (DataType::Utf8 | DataType::LargeUtf8, Wide) => DataType::Utf8View,
+        (DataType::Binary | DataType::LargeBinary, Wide) => DataType::BinaryView,
+        (DataType::Dictionary(key, value), _) => {
+            match (byte_type(value, representation), representation) {
+                (string @ (DataType::Utf8 | DataType::LargeUtf8), Plain) => {
+                    DataType::Dictionary(key.clone(), Box::new(string))
+                }
+                (value, _) => value,
             }
-            plain => plain,
-        },
-        DataType::List(f) => DataType::List(plain_field(f)),
-        DataType::LargeList(f) => DataType::LargeList(plain_field(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(plain_field(f), *n),
-        DataType::Map(f, sorted) => DataType::Map(plain_field(f), *sorted),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(plain_field).collect()),
+        }
+        (DataType::List(f), _) => DataType::List(child(f)),
+        (DataType::LargeList(f), _) => DataType::LargeList(child(f)),
+        (DataType::FixedSizeList(f, n), _) => DataType::FixedSizeList(child(f), *n),
+        (DataType::Map(f, sorted), _) => DataType::Map(child(f), *sorted),
+        (DataType::Struct(fields), _) => DataType::Struct(fields.iter().map(child).collect()),
         _ => data_type.clone(),
     }
 }
@@ -1710,12 +1732,7 @@ pub fn check_byte_array_ceiling(batch: &RecordBatch) -> Result<(), ArrowError> {
 /// Decode byte arrays as views, so repeated dictionary entries remain shared
 /// until a bounded prefix is converted back to the input schema.
 fn wide_field(field: &arrow_schema::FieldRef) -> arrow_schema::FieldRef {
-    Arc::new(
-        field
-            .as_ref()
-            .clone()
-            .with_data_type(wide_type(field.data_type())),
-    )
+    byte_field(field, ByteRepresentation::Wide)
 }
 
 fn projected_field(
@@ -1879,18 +1896,7 @@ fn add_listed_values(
 }
 
 fn wide_type(data_type: &arrow_schema::DataType) -> arrow_schema::DataType {
-    use arrow_schema::DataType;
-    match data_type {
-        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
-        DataType::Binary | DataType::LargeBinary => DataType::BinaryView,
-        DataType::Dictionary(_, value) => wide_type(value),
-        DataType::List(f) => DataType::List(wide_field(f)),
-        DataType::LargeList(f) => DataType::LargeList(wide_field(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(wide_field(f), *n),
-        DataType::Map(f, sorted) => DataType::Map(wide_field(f), *sorted),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(wide_field).collect()),
-        _ => data_type.clone(),
-    }
+    byte_type(data_type, ByteRepresentation::Wide)
 }
 
 fn batch_overflow(batch: &RecordBatch, schema: &SchemaRef, limit: u64) -> Option<(String, u64)> {

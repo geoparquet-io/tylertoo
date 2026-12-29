@@ -365,8 +365,7 @@ def sources(draw: st.DrawFn, zoom: int | None = None) -> Source:
     )
 
 
-# Clustering is left out: with thinning off, dropped polygons or an entry
-# ladder it can fail the build (#992).
+# The source-value oracle does not expect computed cluster properties.
 _OPTIONS = st.fixed_dictionaries(
     {
         "min_zoom": st.integers(0, 9),
@@ -524,6 +523,21 @@ def check_part(
     assert fine, f"{source.wkt[:400]}: not drawn at {lost.wkt[:400]}"
 
 
+def _finest_drawn(
+    archive: Archive, zoom: int, unit: int
+) -> dict[tuple[int, int], list[tuple[Any, Any]]]:
+    drawn: dict[tuple[int, int], list[tuple[Any, Any]]] = defaultdict(list)
+    for (z, x, y), extent, feature in archive.features():
+        if z == zoom:
+            assert extent == unit
+            shape = sg.shape(feature["geometry"])
+            shape = affinity.translate(shape, x * unit, y * unit)
+            tile = affinity.translate(sg.box(0, 0, unit, unit), x * unit, y * unit)
+            for dimension, parts in _by_dimension(shape).items():
+                drawn[feature["id"], dimension] += [(part, tile) for part in parts]
+    return drawn
+
+
 def check_geometry(archive: Archive, source: Source, options: dict[str, Any]) -> None:
     """The finest zoom draws every source geometry, and nothing else.
 
@@ -532,15 +546,7 @@ def check_geometry(archive: Archive, source: Source, options: dict[str, Any]) ->
     unit = options["extent"]
     simplify = options.get("max_zoom_simplify_factor")
     factors = (0, 0.25, 0) if simplify is None else [simplify] * 3
-    drawn: dict[tuple[int, int], list[tuple[Any, Any]]] = defaultdict(list)
-    for (z, x, y), extent, feature in archive.features():
-        if z == source.zoom:
-            assert extent == unit
-            shape = sg.shape(feature["geometry"])
-            shape = affinity.translate(shape, x * unit, y * unit)
-            tile = affinity.translate(sg.box(0, 0, unit, unit), x * unit, y * unit)
-            for dimension, parts in _by_dimension(shape).items():
-                drawn[feature["id"], dimension] += [(part, tile) for part in parts]
+    drawn = _finest_drawn(archive, source.zoom, unit)
     size = unit << source.zoom
     for fid, geometry in zip(source.ids, source.geometries, strict=True):
         shape = to_units(geometry or sg.Point(), size)
@@ -771,6 +777,7 @@ def test_shards_draw_the_same_tiles(
     assume(source.zoom and source.drawable())
     pivot = data.draw(st.integers(1, source.zoom))
     options |= {"layer_name": "l", "min_zoom": min(options["min_zoom"], pivot - 1)}
+    options["cluster"] = data.draw(st.booleans())
     whole = read_archive(build(source, options)[1])
     split = {"shards": shards, "pivot": pivot}
     sharded = read_archive(build(source, options | split)[1])

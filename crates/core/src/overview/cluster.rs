@@ -445,7 +445,8 @@ impl AggState {
         self.sum += other.sum;
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
-        self.count += other.count;
+        // The export weighs by a count read from the file.
+        self.count = self.count.saturating_add(other.count);
     }
 
     pub(crate) fn finalize(&self, op: AccumulateOp) -> Option<f64> {
@@ -517,21 +518,14 @@ pub fn build_cluster_tables_summing(
         return tables;
     }
 
-    // Thinning off (`--verbatim`, or `--point-thinning 0`) makes every cell
-    // guard below fail, so no cluster table is built and every `point_count`
-    // defaults to 1. That answer is CORRECT — with no thinning every point
-    // survives at every level, so every cluster genuinely is a singleton — but
-    // the run still appends the column and records `clustering.enabled: true`
-    // in the footer, which overstates what happened. Say so rather than
-    // leaving the caller to infer it from a column of 1s.
-    if config.point_thinning == 0.0 {
-        log::warn!(
-            "--cluster with point thinning off: every point survives at every \
-             level, so every cluster is a singleton and every point_count is 1. \
-             The point_count column and the clustering provenance are still \
-             written. Set --point-thinning above 0 to actually cluster."
-        );
+    // With thinning off the density budget still leaves points out: they join
+    // a point nearby, by cells as wide as the level's GSD.
+    let unthinned = config.point_thinning == 0.0;
+    let mut config = *config;
+    if unthinned {
+        config.point_thinning = 1.0;
     }
+    let config = &config;
 
     let exact = specs_past_f64(sums);
 
@@ -558,6 +552,13 @@ pub fn build_cluster_tables_summing(
             |p| usize::from(min_levels[p]) <= level,
             sums,
             &exact,
+        );
+    }
+    if unthinned && tables.iter().all(ClusterTable::is_empty) {
+        log::warn!(
+            "--cluster with point thinning off: every point survives at every \
+             level, so every point_count is 1. Set --point-thinning above 0 to \
+             actually cluster."
         );
     }
 
@@ -1927,11 +1928,8 @@ mod tests {
             prop_assert!(tables[3].is_empty());
             for (level, &gsd) in gsds.iter().enumerate().take(3) {
                 let present = |p: usize| usize::from(min_levels[p]) <= level;
-                let want = if thinning > 0.0 {
-                    reference_table(&features, &present, &config, gsd * thinning, sums)
-                } else {
-                    ClusterTable::default()
-                };
+                let factor = if thinning > 0.0 { thinning } else { 1.0 };
+                let want = reference_table(&features, &present, &config, gsd * factor, sums);
                 prop_assert_eq!(&tables[level], &want);
                 let bits = |t: &ClusterTable| -> Vec<_> {
                     t.aggregates.iter().map(|a| a.map(|a| a.as_f64().to_bits())).collect()

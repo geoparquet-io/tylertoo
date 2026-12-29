@@ -52,6 +52,9 @@ Use these tylertoo options for familiar tippecanoe flags:
 `tiles` and `convert()` take the whole preset; `overview` takes the convert rows, and `export-pmtiles` takes the export rows. `pyramid` takes no preset.
 You cannot combine the preset with `--verbatim`. The algorithms still differ, so matching settings do not guarantee matching tiles.
 
+With `--cluster`, tylertoo counts points hidden by the tile size valve in surviving clusters.
+Tippecanoe's `--cluster-distance` and `--cluster-densest-as-needed` add to `point_count`; `--drop-densest-as-needed` does not.
+
 --8<-- "crates/cli/docs/tippecanoe-tables.md:preset"
 
 --8<-- "examples/tippecanoe/README.md"
