@@ -1034,9 +1034,7 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
     // Of a clip's slivers the grid shows nothing, but they join too.
     prop_assert_eq!(
         report.total_tile_features + lost + report.encode_quantized_features,
-        all.total_tile_features + all.encode_quantized_features,
-        "{:?}",
-        report
+        all.total_tile_features + all.encode_quantized_features
     );
     prop_assert!(whole.keys().eq(fitted.keys()), "a tile is gone");
     let points = case.kind == 0;

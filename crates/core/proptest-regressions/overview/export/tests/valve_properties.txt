@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 96fe0b053caee67cee9647be1c6c17c1a3410bb672e867e894b1cd915f29e7d2 # shrinks to Towns { towns: [(0, 13, 82, 86)], kind: 2, region: 8, drop: false, scope: Smooth, step: 1.25, limit: 86625, gzip: false, split: (1774, 2230, 2) }
+cc 34f193598fd6c38684b3ff3667ed3912f15bd62a07eaa9ed6545b8e541a1420c # shrinks to Towns { towns: [(62, 158, 32, 30), (25, 82, 70, 112)], kind: 2, region: 256, drop: false, scope: Zoom, step: 2.0, limit: 90453, gzip: true, split: (1302, 4465, 7) }
+cc c3e9eeb4b16285203fddf6140ce44b2d798809881e518ac3588915044a32ceb6 # shrinks to Towns { towns: [(145, 45, 48, 120)], kind: 2, region: 8, drop: false, scope: Smooth, step: 1.25, limit: 85476, gzip: true, split: (2590, 3335, 3) }

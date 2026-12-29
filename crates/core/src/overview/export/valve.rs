@@ -863,7 +863,11 @@ pub(super) fn merge_to_fit(
             return mvt;
         }
         let quiet = crate::diagnostics::Diagnostics::silent();
-        let mut alone = coalesce_valve::Merged::none(&ordered);
+        // As `units` holds them.
+        let mut alone = match &pieces {
+            Some(pieces) => coalesce_valve::Merged::all(&ordered, pieces.clone()),
+            None => coalesce_valve::Merged::none(&ordered),
+        };
         alone.iter_mut().for_each(|m| m.source = source.as_ref());
         let mut feats: Vec<_> = alone.iter().collect();
         draw_order(&mut feats);
@@ -872,6 +876,17 @@ pub(super) fn merge_to_fit(
             Some(units) => units.of(m, opts.extent),
         });
         out.valve.passes += mvt.valve.passes;
+        if pieces.is_some() {
+            out.oversized |= opts.floor.own;
+            out.valve.merged = ordered.len() - alone.len();
+            out.valve.undrawn = undrawn(&out);
+            if opts.feature_id.is_some() {
+                let losses = out.source_losses.iter().map(|&(seq, _)| seq);
+                let kept: HashSet<_> = out.source_ids.iter().copied().chain(losses).collect();
+                feats.retain(|m| kept.contains(&m.target.seq));
+                account_merged_sources(&alone, &feats, &ordered, &mut out);
+            }
+        }
         out
     };
     let over = match pass {

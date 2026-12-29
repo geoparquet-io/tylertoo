@@ -8842,6 +8842,55 @@ fn a_capped_tile_keeps_a_feature_that_shows() {
     }
 }
 
+/// #768: a floor joins the outlines of a tile, and then nothing shows of them
+/// on a coarser grid or beside those that never did. What the tile falls back
+/// to is the joined ones, all told of.
+#[test]
+fn a_piece_floor_leaves_every_member_accounted_for() {
+    let tb = tile_box(TileCoord::new(512, 511, 10));
+    // Cells of one unit of the grid, or slivers of none, side by side.
+    for (height, shows) in [(0.000_1, true), (0.000_000_1, false)] {
+        let members = || -> Vec<_> {
+            let cell = |i: u64| {
+                let x = 0.1 + i as f64 * 0.000_1;
+                let geom = placed(&rect_polygon(x, 0.2, x + 0.000_1, 0.2 + height));
+                Member {
+                    key: tile_key(512, 511, 10),
+                    seq: i,
+                    rank: point_rank(i),
+                    bbox: GapBox::of(&geom),
+                    geom,
+                    props: SharedProps::new(vec![(Arc::from("n"), PropertyValue::UInt(7))]),
+                    id: Some(i),
+                    layer: 0,
+                }
+            };
+            (0..40).map(cell).collect()
+        };
+        for cap in [60, 100, 100_000] {
+            let opts = ExportOptions {
+                tile_size_limit: Some(cap),
+                feature_id: Some("id".into()),
+                ..Default::default()
+            };
+            let mut encoding = TileEncoding::single(&opts);
+            encoding.floor.pieces = 1 << 10;
+            let diagnostics = crate::diagnostics::Diagnostics::default();
+            let cache = test_gzip_cache();
+            let tile = merge_to_fit(&cache, &mut members(), &tb, &encoding, &diagnostics);
+            let case = format!("shows {shows}, cap {cap}: {:?}", tile.valve);
+            assert_eq!(tile.features > 0, shows, "{case}");
+            assert_eq!(tile.unencodable, 0, "{case}");
+            let lost = tile.valve.merged + tile.valve.dropped;
+            assert_eq!(tile.features + tile.quantized + lost, 40, "{case}");
+            // Of slivers no tile shows anything, so it lost none.
+            let (joined, left_out) = tile.valve.lost();
+            let all = if shows { 40 } else { 0 };
+            assert_eq!(tile.features + joined + left_out, all, "{case}");
+        }
+    }
+}
+
 /// The encoded tiles of `members` at z10, under a cap that merges.
 fn capped_tiles(members: Vec<Member>, cap: usize) -> Vec<(u64, Vec<u8>)> {
     let opts = ExportOptions {
