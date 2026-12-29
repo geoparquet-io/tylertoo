@@ -1536,10 +1536,13 @@ fn rows_bytes(array: &dyn arrow_array::Array, start: usize, end: usize) -> u64 {
     let n = (end - start) as u64;
     let each = |bytes: u64| n.saturating_mul(bytes);
     let payload = |from: i64, to: i64| each(17).saturating_add((to - from) as u64);
-    // A view's low 32 bits are its value's length.
+    // A view's low 32 bits are its value's length. The decoder can leave the
+    // view of a real value in a null slot, which casts to no payload.
     let views = |v: &[u128]| {
-        v.iter()
-            .fold(each(17), |b, v| b.saturating_add(u64::from(*v as u32)))
+        let nulls = array.nulls().filter(|nulls| nulls.null_count() > 0);
+        let valid = |i: usize| nulls.is_none_or(|nulls| nulls.is_valid(start + i));
+        let held = v.iter().enumerate().filter(|(i, _)| valid(*i));
+        held.fold(each(17), |b, (_, v)| b.saturating_add(u64::from(*v as u32)))
     };
     let child = |own: u64, values: &dyn arrow_array::Array, from: usize, to: usize| {
         each(own).saturating_add(rows_bytes(values, from, to))
@@ -2512,7 +2515,10 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
     ///
     /// Returns a [`ParquetError`] if planning or construction fails.
     pub fn build(self) -> Result<UntrustedBatchReader, ParquetError> {
-        let limit = byte_array_limit();
+        self.build_under(byte_array_limit())
+    }
+
+    fn build_under(self, limit: u64) -> Result<UntrustedBatchReader, ParquetError> {
         let (rows, join_rows) = batch_plan(
             &self.metadata,
             self.row_groups.as_deref(),
@@ -4550,6 +4556,113 @@ mod tests {
                 }
                 proptest::prop_assert_eq!(at, refused.unwrap_or(rows.len()));
             }
+        }
+    }
+
+    /// Every value a column holds, and its bytes, at each depth.
+    fn values_and_bytes(column: &dyn arrow_array::Array) -> (u64, u64) {
+        use arrow_array::cast::AsArray;
+        use arrow_schema::DataType;
+        let len = column.len() as u64;
+        let nested = |children: &[arrow_array::ArrayRef]| {
+            let sums = children.iter().map(|c| values_and_bytes(c));
+            sums.fold((len, 8 * len), |a, b| (a.0 + b.0, a.1 + b.1))
+        };
+        match column.data_type() {
+            DataType::List(_) => nested(&[Arc::clone(column.as_list::<i32>().values())]),
+            DataType::LargeList(_) => nested(&[Arc::clone(column.as_list::<i64>().values())]),
+            DataType::FixedSizeList(..) => {
+                nested(&[Arc::clone(column.as_fixed_size_list().values())])
+            }
+            DataType::Struct(_) => nested(column.as_struct().columns()),
+            // Text is 49 bytes at the most, a view's 16 included.
+            _ => (len, 65 * len),
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(192))]
+
+        /// Any table of lists, structs, narrow dictionaries and nulls comes
+        /// back in order and whole, the same on one decode thread as on
+        /// three, however it is cut into row groups and whatever bounds a
+        /// batch; and the batches are no smaller than the bounds make them
+        /// (#848, #857, #858).
+        #[test]
+        fn any_table_reads_whole_in_batches_the_bounds_fill(
+            seed: u64,
+            groups in proptest::collection::vec(
+                proptest::collection::vec(1usize..90, 1..4), 1..6),
+            batch_rows in proptest::sample::select(vec![1usize, 7, 64, 1024]),
+            limit in proptest::sample::select(vec![8192u64, 1 << 15, BYTE_ARRAY_BATCH_LIMIT]),
+            dictionary: bool,
+        ) {
+            let table = crate::test_support::random_table(seed, &groups.concat());
+            let mut file = Vec::new();
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut file, table[0].schema(), Some(props))
+                    .unwrap();
+            let mut rest = table.iter();
+            for group in &groups {
+                rest.by_ref().take(group.len()).for_each(|b| writer.write(b).unwrap());
+                writer.flush().unwrap();
+            }
+            writer.close().unwrap();
+            let file = Bytes::from(file);
+
+            let read = |threads: usize| {
+                let reader = open_parquet(file.clone())
+                    .unwrap()
+                    .with_batch_rows(batch_rows)
+                    .with_decode_threads(threads)
+                    .build_under(limit)
+                    .unwrap();
+                reader.collect::<Result<Vec<_>, _>>()
+            };
+            let batches = read(1).unwrap();
+            proptest::prop_assert_eq!(&read(3).unwrap(), &batches);
+
+            let mut wanted = table.iter().map(|b| b.slice(0, b.num_rows()));
+            let mut source = wanted.next();
+            for batch in &batches {
+                proptest::prop_assert!((1..=batch_rows).contains(&batch.num_rows()));
+                let mut at = 0;
+                while at < batch.num_rows() {
+                    let from = source.take().expect("no more rows than were written");
+                    let n = from.num_rows().min(batch.num_rows() - at);
+                    proptest::prop_assert_eq!(batch.slice(at, n), from.slice(0, n));
+                    at += n;
+                    source = match from.num_rows() - n {
+                        0 => wanted.next(),
+                        left => Some(from.slice(n, left)),
+                    };
+                }
+            }
+            proptest::prop_assert!(source.is_none(), "rows are missing");
+
+            // The bytes and values of a row of the heaviest group.
+            let mut rest = table.iter();
+            let heaviest = groups.iter().map(|group| {
+                let batches: Vec<_> = rest.by_ref().take(group.len()).collect();
+                let columns = batches.iter().flat_map(|b| b.columns());
+                let sums = columns.map(|c| values_and_bytes(c));
+                let (values, bytes) = sums.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                let rows = group.iter().sum::<usize>() as u64;
+                (values.div_ceil(rows), bytes.div_ceil(rows))
+            });
+            let (values, bytes) = heaviest.fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+            let rows = groups.iter().flatten().sum::<usize>() as u64;
+            let most = 2
+                + rows / batch_rows as u64
+                + 4 * rows * bytes / limit
+                + 2 * rows * values / 128;
+            proptest::prop_assert!(
+                batches.len() as u64 <= most,
+                "{} batches of {} rows, not {}", batches.len(), rows, most
+            );
         }
     }
 
