@@ -331,14 +331,6 @@ fn assert_tiles_draw(g: &Geometry<f64>, zoom: u8, tile_buffer: u32) -> Result<()
     };
     let g = &on_plane(g, zoom);
     let (tiles, counted) = draw(g, zoom, &opts)?;
-    // A point is drawn wherever it is counted.
-    if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) && tiles.len() != counted.len() {
-        return Err(format!(
-            "{} tiles of {} counted",
-            tiles.len(),
-            counted.len()
-        ));
-    }
     let source = Source::of(g, zoom);
     let buffer = f64::from(tile_buffer) * EXTENT / 256.0;
 
@@ -373,6 +365,21 @@ fn assert_tiles_draw(g: &Geometry<f64>, zoom: u8, tile_buffer: u32) -> Result<()
     let (got, want) = (sorted(got), sorted(want));
     if got != want {
         return Err(format!("points: {got:?}, not {want:?}"));
+    }
+
+    // A point is drawn wherever it is counted. North or south of the world and
+    // its buffer there is no tile: such a point is counted in the edge row
+    // (rows are clamped) and drawn nowhere, as in tippecanoe.
+    if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+        let world = EXTENT * f64::from(1u32 << zoom);
+        let north = source.points.iter().any(|p| p.1 < -buffer);
+        let south = source.points.iter().any(|p| p.1 > world + buffer);
+        for (x, y) in counted.iter().map(|&key| key_to_xy(key, zoom)) {
+            let beyond = (y == 0 && north) || (i64::from(y) == last && south);
+            if !tiles.contains_key(&(x, y)) && !beyond {
+                return Err(format!("{x}/{y} is counted, not drawn"));
+            }
+        }
     }
 
     // Nothing past the buffer, and no line where the source has none.
