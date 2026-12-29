@@ -34,6 +34,7 @@ use geo_traits::{
 
 use crate::input::InputSource;
 use crate::input_set::ConvertSource;
+use crate::resolved_schema::is_geoarrow;
 use serde::Serialize;
 
 use crate::shard::TileRange;
@@ -6549,11 +6550,6 @@ pub(super) fn source_geometry_schema(
     Ok(Schema::new(
         fields.collect::<Result<Vec<_>, ConvertError>>()?,
     ))
-}
-
-fn is_geoarrow(field: &Field) -> bool {
-    let name = field.metadata().get("ARROW:extension:name");
-    name.is_some_and(|n| n.starts_with("geoarrow"))
 }
 
 fn is_bytes(field: &Field) -> bool {

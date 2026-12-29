@@ -176,8 +176,8 @@ impl PartMeta {
     fn new(resolved: crate::resolved_schema::ResolvedSchema, reader: ReaderMetadata) -> Self {
         let parquet = reader.metadata();
         PartMeta {
+            schema: resolved.schema_ref().clone(),
             resolved: Arc::new(resolved),
-            schema: reader.schema().clone(),
             num_rows: parquet.file_metadata().num_rows(),
             decoded_bytes: parquet.memory_size() as u64,
             row_group_rows: parquet
@@ -2097,7 +2097,7 @@ impl Iterator for SourceStream<'_> {
                         };
                         return Some(
                             self.resolved[self.part_idx]
-                                .in_working_crs(batch)
+                                .as_resolved(batch)
                                 .map_err(InputError::Arrow),
                         );
                     }
