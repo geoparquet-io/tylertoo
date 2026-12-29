@@ -52,6 +52,9 @@
 # reappears, `quick`/CI's Test job silently keep skipping it instead of
 # needing a matching CI edit.
 #
+# `many_*_slow` are the many-case twins of property tests that `quick` runs
+# with a few cases.
+#
 # `valve_work_per_pass_is_bounded_slow_1m` is an ignored, manual million-
 # parcel valve diagnostic. Keep it in both slow filters even when explicitly
 # enabling ignored tests, so quick runs do not pick it up.
@@ -81,6 +84,7 @@ not (
   | binary(oversized_row)
   | test(=pmtiles_clustered::header_clustered_flag_matches_the_actual_entry_layout)
   | test(=leaf_directory_integration::test_real_data_conversion_keeps_the_root_directory_small)
+  | test(/::many_.*_slow$/)
   | test(valve_work_per_pass_is_bounded_slow_1m)
   | test(valve_encode_peak_live_bytes_matches_price)
   | test(large_polygon_regression)
@@ -111,6 +115,7 @@ filter = """
   | binary(oversized_row)
   | test(=pmtiles_clustered::header_clustered_flag_matches_the_actual_entry_layout)
   | test(=leaf_directory_integration::test_real_data_conversion_keeps_the_root_directory_small)
+  | test(/::many_.*_slow$/)
   | test(valve_work_per_pass_is_bounded_slow_1m)
   | test(valve_encode_peak_live_bytes_matches_price)
   | test(large_polygon_regression)

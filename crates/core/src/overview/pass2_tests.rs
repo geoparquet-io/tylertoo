@@ -261,7 +261,7 @@ fn verbatim((input, crs): (&Path, Crs), out: &Path, finest: &RecordBatch) {
     }
 }
 
-pub(super) fn zooms(min_zoom: u8, max_zoom: u8) -> ConvertOptions {
+pub(crate) fn zooms(min_zoom: u8, max_zoom: u8) -> ConvertOptions {
     ConvertOptions {
         levels: LevelPlan::ZoomRange { min_zoom, max_zoom },
         ..Default::default()
@@ -1318,7 +1318,7 @@ fn a_shard_writes_the_levels_it_owns() {
 }
 
 /// `cases` of a property, or `PROPTEST_CASES`; a failure shrinks for a minute.
-pub(super) fn cases(cases: u32) -> ProptestConfig {
+pub(crate) fn cases(cases: u32) -> ProptestConfig {
     let asked = std::env::var("PROPTEST_CASES").ok();
     ProptestConfig {
         cases: asked.and_then(|n| n.parse().ok()).unwrap_or(cases),
@@ -1474,28 +1474,28 @@ const NAMES: [&str; 17] = [
 /// A source: any geometries in any CRS, columns under any name, in any parts
 /// and row groups. Its `id` counts the rows of all parts.
 #[derive(Debug, Clone)]
-pub(super) struct Input {
+pub(crate) struct Input {
     pub(super) geoms: Vec<Option<Geometry<f64>>>,
     /// Lon/lat when `None`.
     pub(super) crs: Option<&'static str>,
     pub(super) others: Vec<(&'static str, Column)>,
     /// What the last part says of its second geometries, unless as the others.
     odd: Option<Declared>,
-    rows_a_group: usize,
+    pub(super) rows_a_group: usize,
     parts: usize,
 }
 
 /// An [`Input`] on disk.
-pub(super) struct Written {
+pub(crate) struct Written {
     /// What to convert: a file, or a folder of parts.
-    pub(super) path: PathBuf,
+    pub(crate) path: PathBuf,
     /// Every row in one file.
-    pub(super) whole: PathBuf,
+    pub(crate) whole: PathBuf,
     /// The CRS a conversion reads it in; `None` when it reprojects.
     crs: Option<Crs>,
 }
 
-pub(super) fn input(rows: std::ops::Range<usize>) -> impl Strategy<Value = Input> {
+pub(crate) fn input(rows: std::ops::Range<usize>) -> impl Strategy<Value = Input> {
     let declared = || {
         prop::sample::select(vec![
             Declared::Plain,
@@ -1539,7 +1539,7 @@ pub(super) fn input(rows: std::ops::Range<usize>) -> impl Strategy<Value = Input
 }
 
 impl Input {
-    pub(super) fn write(&self, dir: &Path) -> Written {
+    pub(crate) fn write(&self, dir: &Path) -> Written {
         let to_crs = |c: geo::Coord<f64>| match self.crs {
             None => c,
             Some("EPSG:3857") => crate::world::lnglat_to_metres(c.x, c.y).into(),
