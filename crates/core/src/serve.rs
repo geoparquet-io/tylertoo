@@ -48,7 +48,7 @@ pub enum ServeError {
     #[non_exhaustive]
     ReservedName { path: PathBuf },
     /// An archive did not open.
-    #[error("could not open {}: {error}", path.display())]
+    #[error("could not open {}: {error}", crate::input::redact_path(path))]
     #[non_exhaustive]
     Open { path: PathBuf, error: crate::Error },
     /// The address could not be bound.

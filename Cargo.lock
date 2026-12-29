@@ -4845,6 +4845,7 @@ dependencies = [
  "indicatif",
  "log",
  "mimalloc",
+ "proptest",
  "rayon",
  "serde",
  "serde_json",
