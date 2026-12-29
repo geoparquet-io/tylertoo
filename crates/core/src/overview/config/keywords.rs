@@ -723,6 +723,7 @@ pub fn doc_constant(name: &str) -> Option<String> {
         "AUTO_MAX_ZOOM_CEILING" => auto_zoom::AUTO_MAX_ZOOM_CEILING.to_string(),
         "MAX_CLUSTER_CATEGORIES" => cluster::MAX_CLUSTER_CATEGORIES.to_string(),
         "WORKER_THREADS_MAX" => convert::WORKER_THREADS_MAX.to_string(),
+        "WORKER_THREADS_CEILING_MIN" => convert::WORKER_THREADS_CEILING_MIN.to_string(),
         "READ_WORKERS_MAX" => convert::READ_WORKERS_MAX.to_string(),
         "MAX_EXACT_DOUBLE_INTEGER" => crate::tile_format::MAX_EXACT_DOUBLE_INTEGER.to_string(),
         "U32_BITS" => u32::BITS.to_string(),

@@ -693,7 +693,7 @@ pub struct ConvertOptions {
         feature = "cli",
         arg(long, value_name = "N", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {WORKER_THREADS_MAX} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or 256 if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {WORKER_THREADS_MAX} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or {WORKER_THREADS_CEILING_MIN} if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub workers: Option<usize>,
     /// Bytes of memory the run may use (#876), in place of the detected
     /// figure (the smaller of the cgroup headroom and `MemAvailable`).
@@ -1236,12 +1236,15 @@ pub fn resolve_worker_threads(profile: MemoryProfile, workers: Option<usize>) ->
     )
 }
 
+/// The least [`worker_threads_ceiling`], however few the cores.
+pub(super) const WORKER_THREADS_CEILING_MIN: usize = 256;
+
 /// The most workers a caller gets on `cores` cores.
 ///
 /// An idle Rayon worker looks for work in every other's queue, so a pool costs
 /// the square of its width.
 pub(super) fn worker_threads_ceiling(cores: usize) -> usize {
-    cores.saturating_mul(4).max(256)
+    cores.saturating_mul(4).max(WORKER_THREADS_CEILING_MIN)
 }
 
 /// The worker count the caller chose: `workers`, else a positive
