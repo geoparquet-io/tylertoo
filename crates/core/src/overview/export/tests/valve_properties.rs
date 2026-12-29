@@ -252,9 +252,8 @@ impl Case {
             (
                 encoding.floor.merge,
                 encoding.floor.drop,
-                encoding.floor.pieces,
                 encoding.floor.own,
-            ) = (floor, floor, floor, own);
+            ) = (floor, floor, own);
         }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
         pool.build().unwrap().install(|| {
@@ -837,6 +836,9 @@ struct Towns {
     kind: u8,
     /// Cells a side of the squares that share an attribute value.
     region: usize,
+    /// Rows from the top of each tile with jagged borders; the rest are plain.
+    /// So a tile's first members need not cost what the others do.
+    jagged: i64,
     drop: bool,
     scope: ValveScope,
     step: f64,
@@ -865,6 +867,7 @@ fn towns() -> impl Strategy<Value = Towns> {
         (
             prop::sample::select(vec![0u8, 1, 2, 2, 2]),
             prop::sample::select(vec![8usize, 32, 256]),
+            prop::sample::select(vec![24i64, 48, 96, 96]),
         ),
         (
             proptest::bool::weighted(0.4),
@@ -875,10 +878,11 @@ fn towns() -> impl Strategy<Value = Towns> {
         (100usize..3_000, 200usize..5_000, 1u64..9),
     )
         .prop_map(
-            |(towns, (kind, region), (drop, scope, step), (limit, gzip), split)| Towns {
+            |(towns, (kind, region, jagged), (drop, scope, step), (limit, gzip), split)| Towns {
                 towns,
                 kind,
                 region,
+                jagged,
                 drop,
                 scope,
                 step,
@@ -891,8 +895,11 @@ fn towns() -> impl Strategy<Value = Towns> {
 
 /// The side of a cell between two of its corners, without the last: a jagged
 /// line, the same from both ends, so that a border costs by its length.
-fn border(from: (i64, i64), to: (i64, i64)) -> Vec<(f64, f64)> {
+fn border(from: (i64, i64), to: (i64, i64), jagged: i64) -> Vec<(f64, f64)> {
     let ((x0, y0), (x1, y1)) = (from.min(to), from.max(to));
+    if y0.min(y1) % 96 >= jagged {
+        return vec![(from.0 as f64, from.1 as f64)];
+    }
     let off = |i: i64| ((x0 * 7 + y0 * 13 + (x1 - x0) * 5 + i * 11) % 9 - 4) as f64 / 30.0;
     let mut line: Vec<_> = (0..4)
         .map(|i| {
@@ -941,7 +948,9 @@ impl Towns {
                     let (x, y) = (2 * x as i64 + y as i64 % 2, y as i64);
                     let corners = [(0, 0), (0, 1), (1, 1), (2, 1), (2, 0), (1, 0), (0, 0)];
                     let corners = corners.map(|(dx, dy)| (x + dx, y + dy));
-                    let sides = corners.windows(2).flat_map(|ends| border(ends[0], ends[1]));
+                    let sides = corners
+                        .windows(2)
+                        .flat_map(|ends| border(ends[0], ends[1], self.jagged));
                     let mut ring: Vec<_> = sides.map(|(x, y)| at(x / 2.0, y)).collect();
                     ring.push(ring[0]);
                     geo::Polygon::new(ring.into(), vec![]).into()
@@ -971,6 +980,22 @@ impl Towns {
 
 /// The features of each tile of a build.
 type Block = BTreeMap<(u8, u32, u32), Vec<Shown>>;
+
+/// The share of its limit that each tile fills.
+fn fills(
+    tiles: &BTreeMap<u64, Vec<u8>>,
+    limit: usize,
+    gzip: Option<usize>,
+) -> BTreeMap<(u8, u32, u32), f64> {
+    let fill = |(&id, gzipped): (&u64, &Vec<u8>)| {
+        let tile = crate::compression::decompress(gzipped, Compression::Gzip).unwrap();
+        let of = |size: usize, limit: usize| size as f64 / limit as f64;
+        let gzip = gzip.map_or(0.0, |limit| of(gzipped.len(), limit));
+        let at = crate::pmtiles_writer::tile_id_to_zxy(id).unwrap();
+        (at, of(tile.len(), limit).max(gzip))
+    };
+    tiles.iter().map(fill).collect()
+}
 
 fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseError> {
     use crate::overview::{convert::convert_to_overviews, once_shard_tests::tiles, pass2_tests};
@@ -1024,6 +1049,7 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
         });
         (block.collect(), over)
     };
+    let fills = fills(&fitted, case.limit, capped.compressed_tile_size_limit);
     let ((whole, _), (fitted, over)) = (decode(&whole), decode(&fitted));
     prop_assert_eq!(over, report.over_limit_tiles);
     // All but the outlines of lines, which none of them may lose, can go.
@@ -1034,9 +1060,7 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
     // Of a clip's slivers the grid shows nothing, but they join too.
     prop_assert_eq!(
         report.total_tile_features + lost + report.encode_quantized_features,
-        all.total_tile_features + all.encode_quantized_features,
-        "{:?}",
-        report
+        all.total_tile_features + all.encode_quantized_features
     );
     prop_assert!(whole.keys().eq(fitted.keys()), "a tile is gone");
     let points = case.kind == 0;
@@ -1101,21 +1125,13 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
         }
     }
 
-    // A tile is thinned at most so much harder than the one beside it. A floor
-    // joins whole cells, so what two like floors leave of them differs more
-    // than the floors. Lines and what the drop valve does to polygons have no
-    // floor that shows. The fade ends 8 tiles out, so a floor of over
-    // `step ^ 9` pixels fades faster.
-    let fade = |pieces: f64| {
-        let area = (4096.0 / 96.0_f64).powi(2) * pieces;
-        case.step.max((area / 64.0).powf(1.0 / 9.0))
-    };
-    let most = |thinned: f64| match (case.kind, case.drop, case.scope) {
-        (_, _, ValveScope::Tile) | (1, ..) | (2, true, _) => f64::INFINITY,
-        (0, _, ValveScope::Smooth) => 1.1 * case.step,
-        (0, ..) => 1.1,
-        (_, _, ValveScope::Smooth) => 3.0 * fade(thinned),
-        _ => 3.0,
+    // A tile is thinned at most so much harder than the one beside it. Lines,
+    // and polygons whose outlines are too large, have no floor that shows
+    // (#768).
+    let most = match (case.kind, case.scope) {
+        (0, ValveScope::Smooth) => 1.1 * case.step,
+        (0, ValveScope::Zoom) => 1.1,
+        _ => f64::INFINITY,
     };
     let parts = |shown: &[Shown]| -> f64 {
         let parts = |f: &Shown| crate::mvt::parts(&f.geometry).len() as f64;
@@ -1132,7 +1148,7 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
             if let (Some(a), Some(b)) = (thinned(at), thinned(&beside)) {
                 uneven |= a != b;
                 prop_assert!(
-                    a.max(b) <= most(a.max(b)) * a.min(b),
+                    a.max(b) <= most * a.min(b),
                     "{:?} is thinned {} times, {:?} {} times",
                     at,
                     a,
@@ -1141,6 +1157,24 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
                 );
             }
         }
+    }
+
+    // Nothing but its own size holds back the tile thinned most, so of polygons
+    // it is well filled.
+    for z in [BLOCK.2, BLOCK.2 + 1] {
+        let at = whole.keys().filter(|at| at.0 == z);
+        let of = |at| thinned(at).map(|by| (by, at));
+        let Some((by, at)) = at.filter_map(of).max_by(|a, b| a.0.total_cmp(&b.0)) else {
+            continue;
+        };
+        let fill = fills[at];
+        prop_assert!(
+            by == 1.0 || case.kind != 2 || fill >= 0.7,
+            "{:?} is thinned {} times and fills {} of its limit",
+            at,
+            by,
+            fill
+        );
     }
 
     // Neither rows in a group nor shards show.
@@ -1176,7 +1210,7 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
 }
 
 /// Next to each other, tiles are thinned about alike, whatever the shape of
-/// the towns they share, and each fits, blanks nothing and tells what it lost.
+/// the towns they share, and each fits, fills its limit, blanks nothing and tells what it lost.
 #[test]
 fn any_block_of_tiles_is_thinned_without_steps() {
     let config = ProptestConfig {
@@ -1184,12 +1218,13 @@ fn any_block_of_tiles_is_thinned_without_steps() {
         ..super::super::super::pass2_tests::cases(1)
     };
     let reached = Default::default();
-    // One town over four tiles, most of it in one; the seeds have the polygons.
-    for (kind, drop) in [(0, false), (1, true)] {
+    // One town over four tiles, most of it in one.
+    for (kind, drop) in [(0, false), (1, true), (2, false)] {
         let town = Towns {
             towns: vec![(84, 84, 110, 110)],
             kind,
             region: 32,
+            jagged: if kind == 2 { 48 } else { 96 },
             drop,
             scope: ValveScope::Smooth,
             step: 1.25,

@@ -291,7 +291,12 @@ jobs:
           PROPTEST_CASES: "500"
         run: |
           echo "PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED PROPTEST_CASES=$PROPTEST_CASES" | tee -a "$GITHUB_STEP_SUMMARY"
-          cargo nt --locked --cargo-profile ci --profile properties --no-fail-fast
+          block='test(any_block_of_tiles_is_thinned_without_steps)'
+          failed=0
+          cargo nt --locked --cargo-profile ci --profile properties --no-fail-fast -E "not $block" || failed=1
+          # Each of its cases is 5 builds of a block of tiles.
+          PROPTEST_CASES=100 cargo nt --locked --cargo-profile ci --profile properties -E "$block" || failed=1
+          exit "$failed"
 
       - name: Python properties
         if: ${{ !cancelled() }}

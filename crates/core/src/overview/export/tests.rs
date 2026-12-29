@@ -3888,7 +3888,6 @@ fn spans_that_do_not_meet_are_sampled_apart() {
             key: 0,
             row,
             last,
-            count: 0,
         }
     });
     let group = |row_group| file::GroupRows {
@@ -3948,7 +3947,6 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
             key: tile_key(x, y, 2),
             row: rows(tile).next().unwrap(),
             last: rows(tile).next_back().unwrap(),
-            count: 0,
         })
         .collect();
     for sample in [1, 90, 900, 10_000] {
@@ -4064,7 +4062,6 @@ fn sampling_unsorted_rows_tests_each_row_against_its_own_tiles() {
             key,
             row: 0,
             last: rows - 1,
-            count: 0,
         })
         .collect();
     assert!(tiles.len() > 500, "{}", tiles.len());
@@ -4136,7 +4133,7 @@ proptest::proptest! {
         }).collect();
         picks.sort_unstable();
         let tiles: Vec<_> = picks.iter().map(|&(row, last, _, key)| {
-            valve_predict::SampleAt { level: 0, key, row, last, count: 0 }
+            valve_predict::SampleAt { level: 0, key, row, last }
         }).collect();
         let serve: Vec<_> = picks.iter().map(|p| p.2).enumerate().collect();
         let mut rows = MemberRows::new(&tiles, &serve, (&opts, zoom));
@@ -7918,17 +7915,13 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     // Every priced tile at its own encode's raw and gzipped bytes a
     // member, as `valve_sample_bytes` prices it.
     let cache = test_gzip_cache();
-    let mut bytes: HashMap<(usize, u64), MemberCost> = HashMap::new();
+    let mut bytes: HashMap<(usize, u64), MemberBytes> = HashMap::new();
     for (rows, (z, x, y)) in [(&dense, a), (&pairs, b), (&sparse, west)] {
         let m = members(rows);
         let mut mvt = encode(&m, &uncapped, None, (z, x, y));
         let n = m.len() as f64;
         let gz = mvt.data.gzipped(&cache).unwrap().len() as f64;
-        let cost = MemberCost {
-            bytes: (mvt.data.len() as f64 / n, gz / n),
-            ..Default::default()
-        };
-        bytes.insert((0, tile_key(x, y, z)), cost);
+        bytes.insert((0, tile_key(x, y, z)), (mvt.data.len() as f64 / n, gz / n));
     }
     let priced: Vec<u64> = scan.priced().iter().map(|t| t.key).collect();
     assert_eq!(priced.len(), 3, "{priced:?}");
