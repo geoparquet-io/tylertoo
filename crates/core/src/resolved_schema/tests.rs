@@ -606,5 +606,20 @@ fn a_declared_native_encoding_marks_its_column() {
             assert_eq!(marked(&resolve(encoding, stored, "g").unwrap()), None);
         }
     }
-    assert_eq!(marked(&resolve("WKB", xy, "g").unwrap()), None);
+    for stored in [xy, DataType::FixedSizeBinary(21)] {
+        let error = resolve("WKB", stored, "g").unwrap_err();
+        assert!(error.to_string().contains("\"WKB\""), "{error}");
+    }
+}
+
+/// Interleaved points: a null row and a null `z` are no hole, a null `y` is.
+#[test]
+fn a_null_row_or_height_is_no_null_inside() {
+    use arrow_array::{types::Float64Type, FixedSizeListArray};
+    let row = |y, z| Some(vec![Some(1.0), y, z]);
+    let inside = |rows: Vec<Option<Vec<Option<f64>>>>| {
+        null_inside(&FixedSizeListArray::from_iter_primitive::<Float64Type, _, _>(rows, 3))
+    };
+    assert!(!inside(vec![None, row(Some(2.0), None)]));
+    assert!(inside(vec![None, row(None, Some(3.0))]));
 }
