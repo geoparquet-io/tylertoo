@@ -127,3 +127,11 @@ default-filter = "all()"
 # The slow suite's own tests run up to ~7 minutes each (#524); give real
 # hangs a generous but finite ceiling rather than none at all.
 slow-timeout = { period = "120s", terminate-after = 6 }
+
+[profile.properties]
+# The pipeline properties alone, for the nightly run with a large
+# PROPTEST_CASES (fuzz.yml).
+default-filter = """
+package(tylertoo-core) & test(/^overview::(route_tests|once_shard_tests|pass2_tests|export::once_tests|export::tests::valve_properties)::/)
+"""
+slow-timeout = { period = "10m", terminate-after = 9 }
