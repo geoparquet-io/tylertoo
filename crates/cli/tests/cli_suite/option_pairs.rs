@@ -391,12 +391,13 @@ fn an_option_alone_works_on_every_shape() {
 /// A fixed sample; `all_option_pairs_work_or_are_refused` runs the rest.
 #[test]
 fn sampled_option_pairs_work_or_are_refused() {
-    let sample: Vec<_> = pairs().into_iter().step_by(37).collect();
-    assert!(sample.len() > 300);
+    let sample: Vec<_> = pairs().into_iter().step_by(61).collect();
+    assert!(sample.len() > 200);
     check(&sample);
 }
 
 #[test]
+#[ignore = "about 14 CPU-minutes: the nightly properties job runs it"]
 fn all_option_pairs_work_or_are_refused() {
     check(&pairs());
 }

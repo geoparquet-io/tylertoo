@@ -205,7 +205,7 @@ fn a_coarse_job_without_tiles_leaves_the_declared_zooms() {
         let mut run = Run::new();
         let squares: Vec<_> = (0..60_u32)
             .map(|i| {
-                let half = if layered && i % 2 == 0 { 2.0 } else { 0.000_25 };
+                let half = if layered && i % 2 == 0 { 0.5 } else { 0.000_25 };
                 let x = f64::from(i) * 5.0 - 150.0;
                 Some(crate::overview::pass2_tests::square(x, 41.0, half).into())
             })
