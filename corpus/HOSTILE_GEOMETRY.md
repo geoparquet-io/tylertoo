@@ -141,8 +141,8 @@ exterior clipped ring by ring. The encoder's even-odd/nonzero fill renders
 each the way the unclipped invalid polygon would render, which is the #239
 contract. The one production *drop* is a z21 tile inside the lobe of a hole
 that crosses its exterior: S-H, like tippecanoe's positive fill, treats a
-hole as subtractive and emits nothing; i_overlay's even-odd fills it. The 44
-production *phantoms* are the reference failing, not production: i_overlay
+hole as subtractive and emits nothing; i_overlay's former even-odd fill
+filled it. The 44 production *phantoms* are the reference failing, not production: i_overlay
 returns empty for coordinates around 1e15 (outside the lon/lat domain, which
 #429 rejects at convert), where S-H clips them normally.
 

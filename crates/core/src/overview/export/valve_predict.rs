@@ -1644,8 +1644,14 @@ mod tests {
             });
             RowBox::of(&geo::Geometry::GeometryCollection(rects.collect()), 9).unwrap()
         };
-        // Few parts, and parts that cover one another.
-        let rows = [parts(&boxes[..3]), parts(&boxes[1..])];
+        // Few parts, and parts that lie on one another.
+        let on_another = [
+            boxed(-3.0, -2.0, 3.0, 2.0),
+            boxed(-2.0, -3.0, 2.0, 3.0),
+            boxed(179.9, 60.0, 200.0, 61.0),
+        ];
+        let rows = [parts(&boxes[..3]), parts(&on_another)];
+        assert!(rows.iter().all(|r| r.parts().len() == 3));
         for b in boxes.map(RowBox::from).into_iter().chain(rows) {
             for zoom in [0u8, 3, 6, 9] {
                 let mut n = 0u64;

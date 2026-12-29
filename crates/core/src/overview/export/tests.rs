@@ -4338,7 +4338,7 @@ fn the_cascade_prunes_a_subtree_without_a_wanted_tile() {
             diagnostics: &d,
             source: &geom,
             wanted,
-            reached: None,
+            by_part: false,
         };
         node_key_overlaps(node, &target)
     };
