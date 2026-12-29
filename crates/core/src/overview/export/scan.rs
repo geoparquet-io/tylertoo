@@ -252,8 +252,8 @@ pub(crate) fn lnglat_bbox(
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RowBox {
     pub(super) all: TileBounds,
-    /// `None` for a geometry of one part, or of lines or polygons that fill
-    /// much of `all`.
+    /// `None` for a geometry of one part, or of parts that fill much of
+    /// `all`.
     parts: Option<Arc<[TileBounds]>>,
 }
 
@@ -265,14 +265,10 @@ impl From<TileBounds> for RowBox {
 
 impl RowBox {
     /// Of a row whose `parts` have these boxes, to be sized at `zoom` or
-    /// coarser. Those of a multilinestring or multipolygon (`shapes`) may miss
-    /// tiles of their own box anyway, so they count only where that saves half
-    /// of the row's.
-    fn new(all: TileBounds, mut parts: Vec<TileBounds>, shapes: bool, zoom: u8) -> Self {
-        let reached = || parts.iter().map(|b| tiles_about(b, zoom)).sum::<f64>();
-        if shapes && 2.0 * reached() > tiles_about(&all, zoom) {
-            return all.into();
-        }
+    /// coarser. A line or polygon may miss tiles of its own box anyway, so
+    /// where there is one the parts count only if that saves half of the
+    /// row's tiles: boxes that lie on one another would each be listed.
+    fn new(all: TileBounds, mut parts: Vec<TileBounds>, zoom: u8) -> Self {
         // A buffer is whole 256ths of a tile, so boxes whose corners share
         // those are in the same tiles.
         let near = tile_width(zoom) / 256.0;
@@ -281,6 +277,11 @@ impl RowBox {
         };
         parts.sort_by_cached_key(corners);
         parts.dedup_by_key(|b| corners(b));
+        let point = |b: &TileBounds| b.lng_min == b.lng_max && b.lat_min == b.lat_max;
+        let reached = || parts.iter().map(|b| tiles_about(b, zoom)).sum::<f64>();
+        if !parts.iter().all(point) && 2.0 * reached() > tiles_about(&all, zoom) {
+            return all.into();
+        }
         Self {
             all,
             parts: (parts.len() > 1).then(|| parts.into()),
@@ -293,16 +294,17 @@ impl RowBox {
         all: TileBounds,
         (plane, zoom): (FilePlane, u8),
     ) -> Result<Self, crate::world::GridError> {
-        let shapes = match bytes.first() {
-            Some(4 | 7) => false,
-            Some(5 | 6) if tiles_about(&all, zoom) > FEW_TILES => true,
-            _ => return Ok(all.into()),
-        };
+        let few = tiles_about(&all, zoom) <= FEW_TILES;
+        if !matches!(
+            (bytes.first(), few),
+            (Some(4 | 7), _) | (Some(5 | 6), false)
+        ) {
+            return Ok(all.into());
+        }
         let parts = plane.grid.member_spans(bytes)?.into_iter();
         Ok(Self::new(
             all,
             parts.map(|c| plane.cells_box(c)).collect(),
-            shapes,
             zoom,
         ))
     }
@@ -326,14 +328,14 @@ impl RowBox {
         }
         let all = boxed(geom)?;
         let few = tiles_about(&all, zoom) <= FEW_TILES;
-        let shapes = match geom {
-            Geometry::MultiPoint(_) | Geometry::GeometryCollection(_) => false,
-            Geometry::MultiLineString(_) | Geometry::MultiPolygon(_) if !few => true,
+        match geom {
+            Geometry::MultiPoint(_) | Geometry::GeometryCollection(_) => {}
+            Geometry::MultiLineString(_) | Geometry::MultiPolygon(_) if !few => {}
             _ => return Some(all.into()),
-        };
+        }
         let mut boxes = Vec::new();
         parts(geom, &mut boxes);
-        Some(Self::new(all, boxes, shapes, zoom))
+        Some(Self::new(all, boxes, zoom))
     }
 
     /// The boxes of the parts, if the row has several.
@@ -362,17 +364,58 @@ pub(super) fn for_each_member_key(
     opts: &ExportOptions,
     f: impl FnMut(u64),
 ) {
-    let parts = row.parts();
-    if parts.is_empty() {
+    if row.parts().is_empty() {
         return for_each_box_key(&row.all, zoom, opts, f);
     }
-    let mut keys = std::collections::BTreeSet::new();
-    for part in parts {
-        for_each_box_key(part, zoom, opts, |key| {
-            keys.insert(key);
-        });
+    for_each_part_key(row, zoom, opts, |_| true, f);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Quadtree nodes [`for_each_part_key`] visited.
+    pub(super) static PART_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`for_each_member_key`] of a row's parts, for the keys `wants` alone: it is
+/// asked of a node's whole range of keys, so what it refuses is not listed.
+pub(super) fn for_each_part_key(
+    row: &RowBox,
+    zoom: u8,
+    opts: &ExportOptions,
+    wants: impl Fn(std::ops::RangeInclusive<u64>) -> bool,
+    mut f: impl FnMut(u64),
+) {
+    let buffer = buffer_at_zoom(zoom, opts);
+    let ranges: Vec<BboxTileRanges> = row
+        .parts()
+        .iter()
+        .flat_map(|b| {
+            wrap_shifts(b, buffer).map(|shift| member_ranges(&shift_bbox(b, shift), zoom, opts))
+        })
+        .collect();
+    // Each node with the parts that reach into its parent.
+    let mut nodes = vec![(TileCoord::new(0, 0, 0), Arc::new(ranges))];
+    while let Some((node, near)) = nodes.pop() {
+        #[cfg(test)]
+        PART_NODES.with(|n| n.set(n.get() + 1));
+        let keys = crate::tile::node_id_range(node, zoom);
+        let key = *keys.start();
+        if !wants(keys) {
+            continue;
+        }
+        let reaches = |r: &&BboxTileRanges| node_overlaps_ranges(node, zoom, r);
+        let Some(children) = node.children().filter(|_| node.z < zoom) else {
+            if near.iter().any(|r| reaches(&r)) {
+                f(key);
+            }
+            continue;
+        };
+        let near: Vec<_> = near.iter().filter(reaches).copied().collect();
+        if !near.is_empty() {
+            let near = Arc::new(near);
+            nodes.extend(children.map(|child| (child, near.clone())));
+        }
     }
-    keys.into_iter().for_each(f);
 }
 
 fn for_each_box_key(bbox: &TileBounds, zoom: u8, opts: &ExportOptions, mut f: impl FnMut(u64)) {

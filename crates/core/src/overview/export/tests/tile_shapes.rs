@@ -681,6 +681,98 @@ fn parts_far_apart_are_counted_in_their_own_tiles() {
     }
 }
 
+/// A window of an export lists the tiles of the parts in that window: a big
+/// part beside a small one costs a tile's window a path down the pyramid, and
+/// all the windows together about one listing.
+#[test]
+fn a_window_lists_its_own_tiles_of_the_parts() {
+    let square = |x: f64, y: f64, side: f64| {
+        let corner = |v: f64| v * EXTENT + 100.0;
+        geo::Rect::new(
+            (corner(x), corner(y)),
+            (corner(x + side) - 200.0, corner(y + side) - 200.0),
+        )
+        .to_polygon()
+    };
+    let (zoom, opts) = (
+        10,
+        ExportOptions {
+            tile_buffer: 0,
+            ..Default::default()
+        },
+    );
+    let parts = vec![square(100.0, 100.0, 100.0), square(900.0, 600.0, 1.0)];
+    let g = on_plane(&Geometry::MultiPolygon(parts.into()), zoom);
+    let row = RowBox::of(&g, zoom).unwrap();
+    let mut keys: Vec<u64> = (100..200)
+        .flat_map(|x| (100..200).map(move |y| tile_key(x, y, zoom)))
+        .collect();
+    keys.push(tile_key(900, 600, zoom));
+    keys.sort_unstable();
+    let diagnostics = crate::diagnostics::Diagnostics::silent();
+    let drawn = |(lo, hi), wanted: Option<&[u64]>| {
+        let before = PART_NODES.with(std::cell::Cell::get);
+        let mut out: Vec<u64> =
+            feature_tile_pieces((&g, &g), zoom, &opts, lo, hi, wanted, &diagnostics)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+        out.sort_unstable();
+        (out, PART_NODES.with(std::cell::Cell::get) - before)
+    };
+    // Four children a level, and the root.
+    let path = 4 * usize::from(zoom) + 1;
+    for key in [keys[0], keys[5_000], *keys.last().unwrap()] {
+        for (window, wanted) in [((key, key), None), ((0, u64::MAX), Some(&[key][..]))] {
+            let (out, nodes) = drawn(window, wanted);
+            assert_eq!(out, [key]);
+            assert!(nodes <= path, "{nodes} nodes for one tile");
+        }
+    }
+    let (mut all, mut nodes) = (Vec::new(), 0);
+    let mut windows = 0;
+    for window in keys.chunks(100) {
+        let (out, n) = drawn((window[0], window[window.len() - 1]), None);
+        all.extend(out);
+        nodes += n;
+        windows += 1;
+    }
+    assert_eq!(all, keys);
+    assert_eq!(row.parts().len(), 2);
+    // Two ends a window, and four nodes tested for each one kept.
+    let bound = 4 * 2 * keys.len() + windows * 2 * path;
+    assert!(nodes <= bound, "{nodes} nodes, {} tiles", keys.len());
+}
+
+/// Boxes that lie on one another are not listed one by one, in a collection
+/// as in a multilinestring.
+#[test]
+fn lines_across_one_box_are_listed_once() {
+    let line = |i: i32| {
+        let at = 100.0 + f64::from(i) * 37.0;
+        LineString::from(vec![(at, 0.0), (at + 200.0 * EXTENT, 200.0 * EXTENT)])
+    };
+    let lines: Vec<_> = (0..300).map(line).collect();
+    let all = Geometry::GeometryCollection(lines.iter().cloned().map(Geometry::from).collect());
+    let nested = Geometry::GeometryCollection(geo::GeometryCollection(vec![all.clone()]));
+    let (zoom, opts) = (10, ExportOptions::default());
+    for g in [
+        Geometry::MultiLineString(lines.into_iter().collect()),
+        all,
+        nested,
+    ] {
+        let row = RowBox::of(&on_plane(&g, zoom), zoom).unwrap();
+        // The box: 203 tiles and the buffers' one more, by 201.
+        let bound = member_tiles_bound(&row, zoom, &opts);
+        assert!(bound < 42_000, "{bound} tiles");
+        let before = PART_NODES.with(std::cell::Cell::get);
+        for_each_member_key(&row, zoom, &opts, |_| {});
+        let nodes = PART_NODES.with(std::cell::Cell::get) - before;
+        assert!(nodes <= 2 * 42_000, "{nodes} nodes");
+        assert!(row.parts().is_empty());
+    }
+}
+
 /// Parts that fill their box are counted by it: a box a part buys nothing.
 #[test]
 fn parts_side_by_side_are_one_box() {

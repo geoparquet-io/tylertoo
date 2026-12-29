@@ -1572,22 +1572,31 @@ pub(super) struct TileTarget<'a> {
     /// Sorted keys: only these tiles of the window are wanted (#919), so
     /// the cascade skips the subtrees between them.
     pub(super) wanted: Option<&'a [u64]>,
-    /// Whether `wanted` is all that the source's parts reach, where that is
-    /// not every tile of its box ([`RowBox`]).
+    /// Whether `wanted` is all that the source's parts reach in the window,
+    /// where that is not every tile of its box ([`RowBox`]).
     pub(super) by_part: bool,
 }
 
 impl TileTarget<'_> {
     /// Whether a tile with a key in `keys` is wanted.
     fn wants(&self, keys: std::ops::RangeInclusive<u64>) -> bool {
-        let (lo, hi) = (*keys.start(), *keys.end());
-        lo <= self.key_hi
-            && self.key_lo <= hi
-            && self.wanted.is_none_or(|w| {
-                w.get(w.partition_point(|&k| k < lo))
-                    .is_some_and(|&k| k <= hi)
-            })
+        wants((self.key_lo, self.key_hi), self.wanted, keys)
     }
+}
+
+/// Whether `keys` holds one of the window's, and of the sorted `wanted` ones.
+fn wants(
+    (key_lo, key_hi): (u64, u64),
+    wanted: Option<&[u64]>,
+    keys: std::ops::RangeInclusive<u64>,
+) -> bool {
+    let (lo, hi) = (*keys.start(), *keys.end());
+    lo <= key_hi
+        && key_lo <= hi
+        && wanted.is_none_or(|w| {
+            w.get(w.partition_point(|&k| k < lo))
+                .is_some_and(|&k| k <= hi)
+        })
 }
 
 /// Clip (or fast-path pass through) one feature into every tile it intersects
@@ -1632,8 +1641,11 @@ impl TileTarget<'_> {
 /// 180°–181° part at -180°…-179° in the west-edge tile. Where two copies land
 /// in one tile (z0 holds the whole world), their pieces join into one
 /// multi-geometry, so a feature still emits at most one member per key.
+///
+/// `counted` is the geometry the scan counted, which `geom` may simplify: its
+/// parts say which tiles may have a piece, so none lies in an unplanned one.
 pub(super) fn feature_tile_pieces(
-    geom: &Geometry<f64>,
+    (geom, counted): (&Geometry<f64>, &Geometry<f64>),
     zoom: u8,
     opts: &ExportOptions,
     key_lo: u64,
@@ -1641,15 +1653,21 @@ pub(super) fn feature_tile_pieces(
     wanted: Option<&[u64]>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Vec<(u64, TilePiece)> {
-    let Some(row) = RowBox::of(geom, zoom) else {
+    let (Some(row), Some(r)) = (RowBox::of(counted, zoom), geom.bounding_rect()) else {
         return Vec::new();
     };
-    let bbox = row.all;
+    let bbox = TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y);
     let by_part = !row.parts().is_empty();
     let mut of_parts = Vec::new();
     if by_part {
-        for_each_member_key(&row, zoom, opts, |key| of_parts.push(key));
-        of_parts.retain(|key| wanted.is_none_or(|w| w.binary_search(key).is_ok()));
+        let window = (key_lo, key_hi);
+        for_each_part_key(
+            &row,
+            zoom,
+            opts,
+            |keys| wants(window, wanted, keys),
+            |key| of_parts.push(key),
+        );
         of_parts.sort_unstable();
     }
     let wanted = if by_part { Some(&*of_parts) } else { wanted };
@@ -1731,7 +1749,7 @@ pub(super) fn feature_tile_members(
 ) -> Vec<(u64, Geometry<f64>)> {
     owned_members(
         geom,
-        feature_tile_pieces(geom, zoom, opts, key_lo, key_hi, None, diagnostics),
+        feature_tile_pieces((geom, geom), zoom, opts, key_lo, key_hi, None, diagnostics),
     )
 }
 
@@ -1747,7 +1765,7 @@ pub(super) fn feature_tile_members_of(
     let (Some(&lo), Some(&hi)) = (keys.first(), keys.last()) else {
         return Vec::new();
     };
-    let pieces = feature_tile_pieces(geom, zoom, opts, lo, hi, Some(keys), diagnostics);
+    let pieces = feature_tile_pieces((geom, geom), zoom, opts, lo, hi, Some(keys), diagnostics);
     owned_members(geom, pieces)
 }
 
@@ -1780,7 +1798,7 @@ pub(super) fn shared_tile_members(
         Cow::Owned(_) => &mut simplified,
         Cow::Borrowed(_) => whole,
     };
-    feature_tile_pieces(&geom, zoom, opts, key_lo, key_hi, None, diagnostics)
+    feature_tile_pieces((&geom, src), zoom, opts, key_lo, key_hi, None, diagnostics)
         .into_iter()
         .map(|(key, piece)| {
             let geom = match piece {
