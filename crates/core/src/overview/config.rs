@@ -106,7 +106,7 @@ pub enum ConfigError {
     /// `--spill-dir` is not an existing directory (#272, #427). The spill is
     /// opened lazily, so an unusable directory would otherwise surface only
     /// deep into the run.
-    #[error("spill-dir {} is not an existing directory", .0.display())]
+    #[error("spill-dir {} is not an existing directory", crate::input::redact_path(.0))]
     SpillDirNotDirectory(PathBuf),
     /// `--spill-dir` exists but does not accept new files (a read-only
     /// directory): found by creating and removing a probe file.
@@ -279,7 +279,10 @@ pub enum ConfigError {
     #[error("--plan-only requires --save-plan: the plan is the run's only output")]
     PlanOnlyWithoutSavePlan,
     /// `--keep-overview` names a directory that does not exist (#433).
-    #[error("--keep-overview directory {} does not exist", dir.display())]
+    #[error(
+        "--keep-overview directory {} does not exist",
+        crate::input::redact_path(dir)
+    )]
     #[non_exhaustive]
     KeepOverviewDirMissing {
         /// The missing parent directory.

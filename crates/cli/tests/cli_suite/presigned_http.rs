@@ -281,6 +281,12 @@ fn a_local_command_does_not_echo_a_password() {
         &["merge", url, "a.pmtiles"],
         &["tiles", grid, url],
         &["overview", grid, url],
+        &["tiles", grid, "out.pmtiles", "--mask", url],
+        &["tiles", grid, "out.pmtiles", "--plan", url],
+        &["tiles", grid, "out.pmtiles", "--save-plan", url],
+        &["tiles", grid, "out.pmtiles", "--keep-overview", url],
+        &["tiles", grid, "out.pmtiles", "--spill-dir", url],
+        &["tiles", "--files-from", url, "out.pmtiles"],
         &["pyramid", "--band", &format!("0-4={url}"), "out.pmtiles"],
     ] {
         let (ok, out) = run(args);

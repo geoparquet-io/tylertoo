@@ -200,7 +200,10 @@ pub enum InputError {
         url: String,
     },
     /// The `--files-from` manifest itself could not be read.
-    #[error("cannot read --files-from manifest {path:?}: {source}")]
+    #[error(
+        "cannot read --files-from manifest {:?}: {source}",
+        redact_path(Path::new(path))
+    )]
     #[non_exhaustive]
     ManifestRead {
         /// The manifest path as supplied.

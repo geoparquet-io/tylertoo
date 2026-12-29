@@ -3094,7 +3094,10 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
         )));
     }
     let mut file = std::fs::File::open(path).map_err(|e| {
-        InvalidOption::plan(format!("--plan {} cannot be read: {e}", path.display()))
+        InvalidOption::plan(format!(
+            "--plan {} cannot be read: {e}",
+            crate::input::redact_path(path)
+        ))
     })?;
     // The 8 magic bytes alone are enough to say "that is not a plan" before
     // anything expensive happens; the checksum in the other 8 header bytes,
@@ -3152,15 +3155,15 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
     if !parent.is_dir() {
         return bad(format!(
             "--save-plan {}: its parent directory {} does not exist",
-            path.display(),
-            parent.display(),
+            crate::input::redact_path(path),
+            crate::input::redact_path(parent),
         ));
     }
     if let Err(e) = crate::atomic_output::probe_directory(parent) {
         return bad(format!(
             "--save-plan {}: its parent directory {} is not writable: {e}",
-            path.display(),
-            parent.display(),
+            crate::input::redact_path(path),
+            crate::input::redact_path(parent),
         ));
     }
     if path.exists() {
@@ -3171,7 +3174,7 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
         if let Err(e) = std::fs::OpenOptions::new().write(true).open(path) {
             return bad(format!(
                 "--save-plan {} exists and is not writable: {e}",
-                path.display(),
+                crate::input::redact_path(path),
             ));
         }
         log::info!(

@@ -119,7 +119,7 @@ fn read(source: &MaskSource) -> Result<LoadedMask, ConfigError> {
         MaskSource::Path(path) if !path.is_file() => {
             return Err(invalid(format!(
                 "cannot read {}: not a file",
-                path.display()
+                crate::input::redact_path(path)
             )))
         }
         MaskSource::Path(path) if is_geojson(path) => {
