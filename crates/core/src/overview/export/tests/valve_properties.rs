@@ -1110,12 +1110,14 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
             );
         } else {
             let share = after.len() as f64 / before.len() as f64;
+            // Dropping keeps one of every `2 / share` rows of the input, and a
+            // patch is of 12 runs of rows.
             // Like lines go from the last of their sixteenth of the tile on, so
             // a patch that holds none whole may lose what it has.
             let full = (12 >> (at.0 - BLOCK.2)) * (12 >> (at.0 - BLOCK.2));
             for (was, is) in patches(before).into_iter().zip(patches(after)) {
                 prop_assert!(
-                    is > 0 || was as f64 * share < 12.0 || case.kind == 1 && was < full / 2,
+                    is > 0 || was as f64 * share < 24.0 || case.kind == 1 && was < full / 2,
                     "{:?}: none of {} is left, but {} of the tile",
                     at,
                     was,
@@ -1125,12 +1127,14 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
         }
     }
 
-    // A tile is thinned at most so much harder than the one beside it. Lines,
-    // and polygons whose outlines are too large, have no floor that shows
-    // (#768).
+    // Of points, a tile is thinned at most so much harder than the one beside
+    // it. One predicted to nearly fit sets no floor, and its own valve fills it
+    // again. A sample prices a tile, so allow a tenth. Lines and polygons have
+    // no floor that shows (#768).
+    let unforeseen = 1.0 / (valve_predict::PREDICT_BELOW_FIT * valve::FULL);
     let most = match (case.kind, case.scope) {
-        (0, ValveScope::Smooth) => 1.1 * case.step,
-        (0, ValveScope::Zoom) => 1.1,
+        (0, ValveScope::Smooth) => 1.1 * case.step.max(unforeseen),
+        (0, ValveScope::Zoom) => 1.1 * unforeseen,
         _ => f64::INFINITY,
     };
     let parts = |shown: &[Shown]| -> f64 {
@@ -1209,15 +1213,36 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
     Ok(())
 }
 
-/// Next to each other, tiles are thinned about alike, whatever the shape of
-/// the towns they share, and each fits, fills its limit, blanks nothing and tells what it lost.
+/// Whatever the shape of the towns they share, tiles fit, fill their limit,
+/// blank nothing and tell what they lost, however the rows are split. Tiles of
+/// points beside each other are thinned about alike too.
 #[test]
-fn any_block_of_tiles_is_thinned_without_steps() {
+fn any_block_of_tiles_holds_what_the_valve_promises() {
     let config = ProptestConfig {
         source_file: Some(file!()),
         ..super::super::super::pass2_tests::cases(1)
     };
     let reached = Default::default();
+    // Two tiles, one just over its limit, which the scan takes to fit; and rows
+    // that all lose the same three cells at the rim of a tile.
+    for (town, kind, drop, scope, limit) in [
+        ((88, 94, 104, 81), 0, false, ValveScope::Zoom, 128_495),
+        ((103, 80, 80, 72), 2, true, ValveScope::Smooth, 105_507),
+    ] {
+        let town = Towns {
+            towns: vec![town],
+            kind,
+            region: 8,
+            jagged: 96,
+            drop,
+            scope,
+            step: 1.25,
+            limit,
+            gzip: false,
+            split: (100, 200, 1),
+        };
+        check_towns(&town, &reached).unwrap();
+    }
     // One town over four tiles, most of it in one.
     for (kind, drop) in [(0, false), (1, true), (2, false)] {
         let town = Towns {

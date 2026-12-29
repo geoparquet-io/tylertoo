@@ -176,7 +176,7 @@ pub(super) fn kept_at_floor(members: &[Member], floor: u64) -> Vec<&Member> {
 
 /// The drop valve fills a tile to more than this share of its limit, and aims
 /// at the other.
-const FULL: f64 = 0.95;
+pub(super) const FULL: f64 = 0.95;
 const FILL: f64 = 0.98;
 
 /// The drop valve: while the tile is over its limit, keep a proportional
