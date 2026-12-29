@@ -622,7 +622,7 @@ pub struct ConvertSyntax {
     pub verbatim: bool,
     /// Rank `COL` values from highest to lowest, assigning entry zooms
     /// from `--min-zoom` in `--ladder-step` increments. Features appear at
-    /// their entry zoom and finer zooms, exempt from thinning.
+    /// their entry zoom and finer zooms, exempt from thinning. Not with `--gsd`.
     #[cfg_attr(
         feature = "cli",
         arg(long, value_name = "COL", help_heading = "Ranking")
@@ -639,6 +639,7 @@ pub struct ConvertSyntax {
     pub ladder_step: u8,
     /// Assign entry zooms: `COLUMN:VALUE=ZOOM,VALUE=ZOOM,...`, for example
     /// `density:5000=4,1000=6`. Unlisted values use the normal visibility gate.
+    /// Not with `--gsd`.
     // Exclusive with --magnitude-ladder: core's rule
     // (`config::entry_zoom`), not clap's, so Python refuses it alike (#779).
     #[cfg_attr(

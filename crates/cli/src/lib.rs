@@ -235,7 +235,7 @@ pub struct MergeArgs {
     #[arg(long, value_name = "PATH")]
     pub report: Option<PathBuf>,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never a file the run reads.
     #[arg(short, long)]
     pub force: bool,
 }
@@ -295,7 +295,7 @@ struct DecodeArgs {
     #[arg(long, value_name = "PATH")]
     report: Option<PathBuf>,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never a file the run reads.
     #[arg(short, long)]
     force: bool,
 
@@ -336,7 +336,7 @@ pub struct ShardPlanArgs {
     #[arg(long, value_name = "ZOOM", default_value_t = tiles::sharded::DEFAULT_PIVOT)]
     pub pivot: u8,
 
-    /// Overwrite an existing plan at `--output`.
+    /// Overwrite an existing plan at `--output`, but never a file the run reads.
     #[arg(short, long)]
     pub force: bool,
 }
