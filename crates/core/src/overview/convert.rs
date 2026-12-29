@@ -2703,6 +2703,13 @@ pub enum InvalidOption {
          per-level zooms to band on"
     )]
     BandsNeedZoomRange,
+    /// An entry-zoom ladder with an explicit GSD ladder.
+    #[error(
+        "--entry-zoom and --magnitude-ladder require a zoom-range level plan \
+         (--min-zoom/--max-zoom); an explicit --gsd plan has no zoom for a feature \
+         to enter at"
+    )]
+    LadderNeedsZoomRange,
     /// A representation band whose low zoom is past its high zoom.
     #[error("representation band {} must satisfy LO <= HI", band_spec(band))]
     #[non_exhaustive]
@@ -3911,6 +3918,9 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
         return Err(ConvertError::ClusterCategoriesWithoutCluster);
     }
     Ok(())
+    if options.entry_zoom.is_some() && matches!(options.levels, LevelPlan::Gsds(_)) {
+        return Err(InvalidOption::LadderNeedsZoomRange.into());
+    }
 }
 
 /// Columns the tuning knobs read, paired with the knob that reads them —

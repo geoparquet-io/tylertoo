@@ -218,8 +218,7 @@ pub struct Generalization {
     /// thinning, so [`ranking`](Self::ranking) alone misdescribes a laddered
     /// file: it still names the tier that ranks the *unladdered* features
     /// (often `size-fallback`). Absent when no ladder was requested, when the
-    /// ladder placed no feature (a `--gsd` plan with no zooms to anchor it, a
-    /// column with no matching value), or on files written before this field
+    /// ladder placed no feature (a column with no matching value), or on files written before this field
     /// existed; readers MUST tolerate its absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_zoom: Option<EntryZoomProvenance>,

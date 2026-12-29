@@ -1399,6 +1399,7 @@ pub tylertoo_core::InvalidOption::DropGamma::gamma: f64
 pub tylertoo_core::InvalidOption::EntryZoomColumnMissing::column: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::InvalidOption::EntryZoomLadder
 pub tylertoo_core::InvalidOption::EntryZoomLadder::message: alloc::string::String
+pub tylertoo_core::InvalidOption::LadderNeedsZoomRange
 #[non_exhaustive] pub tylertoo_core::InvalidOption::Negative
 pub tylertoo_core::InvalidOption::Negative::option: &'static str
 pub tylertoo_core::InvalidOption::Negative::value: f64

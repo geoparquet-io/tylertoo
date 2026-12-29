@@ -4994,8 +4994,8 @@ fn pass1_projection(
 /// Stamp each feature's entry level from the ladder column (#364).
 ///
 /// Resolved against the same level plan the buffered pipeline uses, so both
-/// engines place a feature identically. A spec that yields no ladder — an
-/// unusable column, a GSD-only plan — leaves every `entry_level` as `None`,
+/// engines place a feature identically. A spec that yields no ladder, as of an
+/// unusable column, leaves every `entry_level` as `None`,
 /// which is the "no ladder opinion" case the assignment already handles.
 /// Returns the footer's ladder provenance, `None` when the ladder placed no
 /// feature (#446).
