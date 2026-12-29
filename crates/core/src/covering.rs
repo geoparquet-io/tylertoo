@@ -41,9 +41,7 @@
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::overview::level::Crs;
 use crate::tile::{TileBounds, TileCoord};
-use crate::{Error, GeoParquetReadError, InvalidConfigError};
-use std::fs::File;
-use std::path::Path;
+use crate::{Error, InvalidConfigError};
 #[cfg(test)]
 use tylertoo_io::LogicalType;
 use tylertoo_io::ParquetMetaData;
@@ -243,38 +241,6 @@ pub(crate) fn extract_stat_value(
         _ => return None,
     };
     (!value.is_nan()).then_some(value)
-}
-
-/// Extract bounding boxes for all row groups from a Parquet file.
-///
-/// Returns `None` for row groups where statistics are unavailable.
-///
-/// # Arguments
-///
-/// * `path` - Path to the GeoParquet file
-///
-/// # Returns
-///
-/// A vector of `Option<RowGroupBounds>`, one per row group.
-/// Returns `Err` if the file cannot be read or has no covering metadata.
-///
-/// # Errors
-///
-/// Returns [`Error::GeoParquetRead`] if the file cannot be opened, its Parquet
-/// footer cannot be read, or its geo metadata JSON is malformed.
-pub fn extract_row_group_bounds(path: &Path) -> Result<Vec<Option<RowGroupBounds>>, Error> {
-    let file = File::open(path).map_err(|error| GeoParquetReadError::Open {
-        path: path.to_path_buf(),
-        error,
-    })?;
-
-    let metadata =
-        tylertoo_io::read_parquet_metadata(&file).map_err(|e| GeoParquetReadError::Footer {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?;
-
-    extract_row_group_bounds_from_metadata(&metadata)
 }
 
 /// Extract per-row-group bounding boxes directly from parsed Parquet metadata.
