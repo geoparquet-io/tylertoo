@@ -327,10 +327,13 @@ impl RowBox {
             }
         }
         let all = boxed(geom)?;
-        let few = tiles_about(&all, zoom) <= FEW_TILES;
         match geom {
             Geometry::MultiPoint(_) | Geometry::GeometryCollection(_) => {}
-            Geometry::MultiLineString(_) | Geometry::MultiPolygon(_) if !few => {}
+            Geometry::MultiLineString(_) | Geometry::MultiPolygon(_) => {
+                if tiles_about(&all, zoom) <= FEW_TILES {
+                    return Some(all.into());
+                }
+            }
             _ => return Some(all.into()),
         }
         let mut boxes = Vec::new();

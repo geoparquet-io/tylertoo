@@ -907,24 +907,44 @@ pub(crate) fn url_scheme(input: &str) -> Option<&str> {
 /// (`signing_params`) are left out. A signing parameter missing from that
 /// list only makes a re-signed URL fail its plan check, loudly.
 pub fn redact_query(input: &str) -> std::borrow::Cow<'_, str> {
-    let Some(at) = input.find("://") else {
+    if !input.contains(['@', '?']) || !input.contains("://") {
         return input.into();
-    };
-    let (scheme, rest) = input.split_at(at + "://".len());
-    let (user, rest) = match userinfo_len(rest) {
-        0 => ("", rest),
-        n => ("<redacted>@", &rest[n..]),
-    };
-    // What the query does not hide can hold a second URL.
-    let end = rest.find('#').unwrap_or(rest.len());
-    let path = rest[..end].find('?').unwrap_or(end);
-    format!(
-        "{scheme}{user}{}{}{}",
-        redact_query(&rest[..path]),
-        redact_params(&rest[path..end]),
-        redact_query(&rest[end..]),
-    )
-    .into()
+    }
+    let mut shown = String::with_capacity(input.len());
+    let last_at = input.rfind('@');
+    let mut remaining = input;
+    while let Some((scheme, rest)) = remaining.split_once("://") {
+        let last_at = last_at.and_then(|at| at.checked_sub(input.len() - rest.len()));
+        let rest = append_redacted_authority(&mut shown, scheme, rest, last_at);
+        let end = rest.find('#').unwrap_or(rest.len());
+        let query = rest[..end].find('?').unwrap_or(end);
+        let mut path = &rest[..query];
+        let last_at = path.rfind('@');
+        while let Some((scheme, nested)) = path.split_once("://") {
+            let last_at = last_at.and_then(|at| at.checked_sub(query - nested.len()));
+            path = append_redacted_authority(&mut shown, scheme, nested, last_at);
+        }
+        shown.push_str(path);
+        shown.push_str(&redact_params(&rest[query..end]));
+        remaining = &rest[end..];
+    }
+    shown.push_str(remaining);
+    shown.into()
+}
+
+fn append_redacted_authority<'a>(
+    shown: &mut String,
+    scheme: &str,
+    rest: &'a str,
+    last_at: Option<usize>,
+) -> &'a str {
+    shown.push_str(scheme);
+    shown.push_str("://");
+    let len = userinfo_len(rest, last_at);
+    if len != 0 {
+        shown.push_str("<redacted>@");
+    }
+    &rest[len..]
 }
 
 /// `path` as a message shows it: a URL given for a local file is redacted
@@ -935,7 +955,7 @@ pub fn redact_path(path: impl AsRef<Path>) -> String {
 
 /// The length of the user name and password, `@` included, that `rest`, a URL
 /// past its `://`, starts with.
-fn userinfo_len(rest: &str) -> usize {
+fn userinfo_len(rest: &str, last_at: Option<usize>) -> usize {
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
     // With no `@` and no port in it, an unescaped `/`, `?` or `#` in the
@@ -943,8 +963,7 @@ fn userinfo_len(rest: &str) -> usize {
     let cut = !authority.contains('@')
         && !authority.starts_with('[')
         && (authority.split_once(':')).is_some_and(|(_, port)| port.parse::<u16>().is_err());
-    let within = if cut { rest } else { authority };
-    within.rfind('@').map_or(0, |at| at + 1)
+    if cut { last_at } else { authority.rfind('@') }.map_or(0, |at| at + 1)
 }
 
 /// What stands for `query`, which starts with its `?` or is empty.
@@ -5351,6 +5370,14 @@ mod tests {
             };
             assert_eq!(found, shown, "{input}");
         }
+    }
+
+    #[test]
+    fn redact_query_borrows_repeated_url_paths_without_secrets() {
+        let input = "https://host/path/".repeat(256);
+        assert!(
+            matches!(redact_query(&input), std::borrow::Cow::Borrowed(value) if value == input)
+        );
     }
 
     /// #820: the redacted form is also the input's identity in saved plans,

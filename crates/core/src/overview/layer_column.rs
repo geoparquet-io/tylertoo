@@ -228,11 +228,9 @@ fn stage_columns(
         layer.exclude.push(column.clone());
         return Ok(layer);
     }
-    // A knob reading an excluded property is refused here, before anything
-    // is staged, as convert refuses it. The filter is not one: it runs
-    // before the split, on the columns it reads.
-    let required = super::convert::knob_columns(convert, &schema);
-    let kept = selection.resolve(&schema, geom, &required, &mut |m| log::warn!("[tiles] {m}"))?;
+    let kept = super::convert::resolve_property_selection(convert, &schema, geom, &mut |m| {
+        log::warn!("[tiles] {m}");
+    })?;
     let properties = super::properties::property_indices(&schema, geom);
     let mut keep: Vec<usize> = (0..schema.fields().len())
         .filter(|i| kept.contains(i) || !properties.contains(i))

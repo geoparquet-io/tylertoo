@@ -3946,10 +3946,7 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
 /// the input's columns.
 fn check_selection(options: &ConvertOptions) -> Result<(), ConvertError> {
     let selection = &options.properties;
-    let filtered = filter_columns(options).into_iter();
-    let read = (named_columns(options).into_iter())
-        .chain(filtered.map(|name| (name, "--filter".to_string())));
-    for (name, knob) in read {
+    for (name, knob) in named_columns(options) {
         if !selection.may_keep(&name) {
             return Err(PropertySelectionError::RequiredByKnob { name, knob }.into());
         }
@@ -3967,13 +3964,39 @@ fn check_selection(options: &ConvertOptions) -> Result<(), ConvertError> {
 /// unchanged, and the binder reports it.
 pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(String, String)> {
     let mut out = named_columns(options);
-    for c in filter_columns(options) {
-        let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
-        let c =
-            super::filter::resolve_column(schema, &c).map_or(c, |i| schema.field(i).name().clone());
-        out.push((c, "--filter".to_string()));
+    for name in filter_columns(options) {
+        let (name, index) = filter_column_in_file(schema, name);
+        let name = index.map_or(name, |i| schema.field(i).name().clone());
+        out.push((name, "--filter".to_string()));
     }
     out
+}
+
+fn filter_column_in_file(schema: &Schema, name: String) -> (String, Option<usize>) {
+    let name = crate::resolved_schema::file_name(schema, &name).unwrap_or(name);
+    let index = super::filter::resolve_column(schema, &name);
+    (name, index)
+}
+
+pub(super) fn resolve_property_selection(
+    options: &ConvertOptions,
+    schema: &Schema,
+    geom_idx: usize,
+    warn: &mut dyn FnMut(String),
+) -> Result<Vec<usize>, PropertySelectionError> {
+    let mut required = named_columns(options);
+    for name in filter_columns(options) {
+        let (file_name, index) = filter_column_in_file(schema, name.clone());
+        let knob = "--filter".to_string();
+        if index.is_some_and(|i| i != geom_idx) && !options.properties.may_keep(&name) {
+            return Err(PropertySelectionError::RequiredByKnob { name, knob });
+        }
+        let name = index.map_or(file_name, |i| schema.field(i).name().clone());
+        required.push((name, knob));
+    }
+    options
+        .properties
+        .resolve(schema, geom_idx, &required, warn)
 }
 
 /// The columns `--filter` reads, as it spells them. None for a filter that
@@ -4191,12 +4214,7 @@ pub(super) fn apply_property_selection(
         }
     })?;
     let mut warn = |msg: String| diagnostics.warn(format!("[convert] {msg}"));
-    let keep = options.properties.resolve(
-        &schema,
-        geom_idx,
-        &knob_columns(options, &schema),
-        &mut warn,
-    )?;
+    let keep = resolve_property_selection(options, &schema, geom_idx, &mut warn)?;
     if let Some(note) = auto_rank_exclusion_note(&schema, &keep, options) {
         log::info!("[convert] {note}");
     }
@@ -7380,10 +7398,7 @@ pub(crate) fn predicted_overview(
     let input_schema = if options.properties.is_identity() && !any_own {
         file_schema
     } else {
-        let knobs = knob_columns(options, &file_schema);
-        let keep = options
-            .properties
-            .resolve(&file_schema, geom_idx, &knobs, &mut |_| {})?;
+        let keep = resolve_property_selection(options, &file_schema, geom_idx, &mut |_| {})?;
         Arc::new(file_schema.project(&keep)?)
     };
     let mut options = options.clone();

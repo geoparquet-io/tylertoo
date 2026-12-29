@@ -1655,10 +1655,17 @@ pub(super) fn feature_tile_pieces(
     wanted: Option<&[u64]>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Vec<(u64, TilePiece)> {
-    let (Some(row), Some(r)) = (RowBox::of(counted, zoom), geom.bounding_rect()) else {
+    let Some(row) = RowBox::of(counted, zoom) else {
         return Vec::new();
     };
-    let bbox = TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y);
+    let bbox = if std::ptr::eq(geom, counted) {
+        row.all
+    } else {
+        let Some(rect) = geom.bounding_rect() else {
+            return Vec::new();
+        };
+        TileBounds::new(rect.min().x, rect.min().y, rect.max().x, rect.max().y)
+    };
     let by_part = !row.parts().is_empty();
     let mut of_parts = Vec::new();
     if by_part {

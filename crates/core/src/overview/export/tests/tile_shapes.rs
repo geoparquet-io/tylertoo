@@ -287,14 +287,14 @@ fn gross_area(ring: &[Xy]) -> f64 {
 fn winding(ring: &[Xy], p: Xy) -> i32 {
     let turn = |w: &[Xy]| {
         let (a, b) = ((w[0].0 - p.0, w[0].1 - p.1), (w[1].0 - p.0, w[1].1 - p.1));
-        (a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1)
+        libm::atan2(a.0 * b.1 - a.1 * b.0, a.0 * b.0 + a.1 * b.1)
     };
     let turns = ring.windows(2).map(turn).sum::<f64>() / std::f64::consts::TAU;
     turns.round() as i32
 }
 
 fn length(a: Xy, b: Xy) -> f64 {
-    (a.0 - b.0).hypot(a.1 - b.1)
+    libm::hypot(a.0 - b.0, a.1 - b.1)
 }
 
 /// From `p` to the nearest place of `line`.
@@ -491,7 +491,10 @@ fn star() -> impl Strategy<Value = geo::Polygon<f64>> {
                 .map(|(ray, i)| {
                     let turn = std::f64::consts::TAU * f64::from(i) / n;
                     let far = reach * ray * scale;
-                    (cx * reach + far * turn.cos(), cy * reach + far * turn.sin())
+                    (
+                        cx * reach + far * libm::cos(turn),
+                        cy * reach + far * libm::sin(turn),
+                    )
                 })
                 .collect();
             if back {

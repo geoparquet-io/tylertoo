@@ -3468,6 +3468,22 @@ b.parquet
     }
 
     #[test]
+    fn manifest_reports_nested_urls_without_credentials() {
+        let dir = tmpdir();
+        let manifest = dir.path().join("files.txt");
+        let prefix = format!("unknown://host/path/{}", "https://host/path/".repeat(512));
+        std::fs::write(
+            &manifest,
+            format!("{prefix}https://user:password@host/obj?X-Amz-Signature=sample\n"),
+        )
+        .unwrap();
+        let error = ConvertSource::from_manifest(&manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("{prefix}https://<redacted>@host/obj?<redacted>")));
+    }
+
+    #[test]
     fn manifest_multi_source_preserves_line_order() {
         let dir = tmpdir();
         // Deliberately list b before a: order must be kept, not sorted.

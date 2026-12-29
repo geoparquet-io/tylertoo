@@ -283,8 +283,8 @@ impl PropertySelection {
     }
 
     /// Whether the selection may keep the column an option calls `name`, before
-    /// there is a schema: `--filter` ignores case, an overview has the
-    /// data's `level` as `level_`, and a selection never drops the geometry.
+    /// there is a schema: an overview has the data's `level` as `level_`,
+    /// and a selection never drops the geometry.
     pub(crate) fn may_keep(&self, name: &str) -> bool {
         self.keeps(name)
             || name.to_ascii_lowercase().contains("geom")

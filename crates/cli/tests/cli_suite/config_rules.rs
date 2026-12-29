@@ -134,12 +134,11 @@ fn tiles_surfaces_every_core_rule() {
 /// option reads: refused alike whichever option it is, on both sides.
 #[test]
 fn a_dropped_column_that_an_option_reads_is_refused_before_the_input_is_read() {
-    let readers: [&[&str]; 11] = [
+    let readers: [&[&str]; 10] = [
         &["--sort-key", "v"],
         &["--class-rank", "v:a=1"],
         &["--magnitude-ladder", "v"],
         &["--entry-zoom", "v:1=2"],
-        &["--filter", "v > 1"],
         &["--accumulate-attribute", "v:sum", "--cluster"],
         &["--cluster-categories", "v", "--cluster"],
         &["--feature-order", "v:desc"],
@@ -151,10 +150,7 @@ fn a_dropped_column_that_an_option_reads_is_refused_before_the_input_is_read() {
         for selection in [["--exclude-property", "v"], ["--include-property", "w"]] {
             tiles_refuses(&[&selection[..], reader].concat(), reader[0]);
         }
-        // The split runs the filter itself, before a layer drops the column.
-        if reader[0] != "--filter" {
-            tiles_refuses(&[&["--layer-column", "v"][..], reader].concat(), reader[0]);
-        }
+        tiles_refuses(&[&["--layer-column", "v"][..], reader].concat(), reader[0]);
     }
 }
 

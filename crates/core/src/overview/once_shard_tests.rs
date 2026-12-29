@@ -420,7 +420,7 @@ impl Case {
         };
         match run("whole", None, (None, None)) {
             // No feature to draw.
-            Err(TilesError::Convert(e)) if convert_produced_nothing(&e) => return,
+            Err(e) if no_comparable_archive(&e) => return,
             // No row has a value that the ladder names.
             Err(e) if e.to_string().contains("no entry-zoom rung") => return,
             // The files of an input disagree on a second geometry's edges.
@@ -530,6 +530,37 @@ fn assert_same_archive(whole: &Path, merged: &Path) {
     assert_same_declared(whole, merged);
     if !a.is_empty() {
         assert_tilestats(merged);
+    }
+}
+
+fn no_comparable_archive(error: &TilesError) -> bool {
+    let error = match error {
+        TilesError::Layer { source, .. } => source.as_ref(),
+        error => error,
+    };
+    matches!(error, TilesError::Convert(error)
+        if convert_produced_nothing(error)
+            || matches!(error, super::convert::ConvertError::AllFeaturesOutOfRange { .. }))
+}
+
+#[test]
+fn shard_parity_requires_a_projectable_whole_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.parquet");
+    let line = geo::LineString::from(vec![(-190.0, 85.06), (-180.0, 85.06)]);
+    let geometry = geo::Geometry::MultiLineString(geo::MultiLineString(vec![line]));
+    super::testutil::write_input(&input, &[Some(geometry)], false, None);
+    for layer_column in [None, Some("name".into())] {
+        let options = TilesOptions {
+            convert: zooms(1, 2),
+            layer_column,
+            ..Default::default()
+        };
+        let archive = dir.path().join("out.pmtiles");
+        let error =
+            convert_to_pmtiles(&TilesInput::Path(input.clone()), &archive, &options).unwrap_err();
+        assert!(no_comparable_archive(&error), "{error:?}");
+        assert!(!archive.exists());
     }
 }
 
