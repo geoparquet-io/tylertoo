@@ -1083,6 +1083,7 @@ pub struct EmptyArchive {
     /// The convert's own words for why there was nothing to write.
     pub why: String,
     /// The last zoom each layer that had rows has a level for.
+    #[serde(skip)]
     pub(crate) last_zooms: std::collections::BTreeMap<String, u8>,
 }
 

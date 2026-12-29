@@ -210,10 +210,17 @@ pub struct JobReport {
     pub duration_secs: f64,
     /// Its warnings and counters.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The file a finished job leaves for the merge.
+#[derive(Serialize, Deserialize)]
+struct JobFile {
+    #[serde(flatten)]
+    report: JobReport,
     /// The last zoom each layer of a layered build that had rows has a level
     /// for: an archive of one layer declares the last with a tile.
     #[serde(default)]
-    pub(crate) last_zooms: BTreeMap<String, u8>,
+    last_zooms: BTreeMap<String, u8>,
 }
 
 /// What [`build`] did.
@@ -920,21 +927,27 @@ impl Prepared {
                 format!("{job} needs a larger part of the memory: {shed}"),
             ));
         }
-        let report = JobReport {
-            job: job.to_string(),
-            tiles,
-            duration_secs: start.elapsed().as_secs_f64(),
-            diagnostics,
+        let file = JobFile {
             last_zooms,
+            report: JobReport {
+                job: job.to_string(),
+                tiles,
+                duration_secs: start.elapsed().as_secs_f64(),
+                diagnostics,
+            },
         };
-        let text = serde_json::to_string(&report)
+        let text = serde_json::to_string(&file)
             .map_err(|e| refused(&self.dir, format!("cannot write {job}.json: {e}")))?;
         publish(&self.dir, &format!("{job}.json"), &text)?;
-        Ok(report)
+        Ok(file.report)
     }
 
     /// The report `job` left when it finished.
     fn report(&self, job: Job) -> Option<JobReport> {
+        self.file(job).map(|file| file.report)
+    }
+
+    fn file(&self, job: Job) -> Option<JobFile> {
         let text = std::fs::read_to_string(self.dir.join(format!("{job}.json"))).ok()?;
         serde_json::from_str(&text).ok()
     }
@@ -951,7 +964,7 @@ impl Prepared {
         }
         let parts: Vec<_> = self.jobs().map(|job| self.archive(job)).collect();
         let work = self.work_dir(Job::Merge, &self.dir)?;
-        let jobs: Vec<_> = self.jobs().filter_map(|job| self.report(job)).collect();
+        let jobs: Vec<_> = self.jobs().filter_map(|job| self.file(job)).collect();
         let mut last_zooms = BTreeMap::new();
         for (layer, &last) in jobs.iter().flat_map(|job| &job.last_zooms) {
             let zoom = last_zooms.entry(layer.clone()).or_insert(last);
@@ -967,7 +980,7 @@ impl Prepared {
             },
         )
         .map_err(|e| TilesError::MergeShards(Box::new(e)))?;
-        Diagnostics::log_reduced(jobs.iter().flat_map(|job| &job.diagnostics));
+        Diagnostics::log_reduced(jobs.iter().flat_map(|job| &job.report.diagnostics));
         // NFS keeps a removed file, and so its directory, while it is open.
         drop(held);
         self.lock = None;

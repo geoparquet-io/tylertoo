@@ -275,7 +275,6 @@ fn the_jobs_report_what_the_plan_found() {
             tiles: 0,
             duration_secs: 0.0,
             diagnostics: said,
-            last_zooms: Default::default(),
         };
         let said = found(&added_up(&[whole]));
         assert!(said.iter().any(|d| d.starts_with("Wrapped")), "{said:?}");
@@ -633,7 +632,6 @@ fn the_reports_add_up() {
         tiles: 0,
         duration_secs: 0.0,
         diagnostics,
-        last_zooms: Default::default(),
     };
     let fact = Diagnostic::NonFiniteGeometry { count: 2 };
     let shed = |count| Diagnostic::ValveDropped { count };
