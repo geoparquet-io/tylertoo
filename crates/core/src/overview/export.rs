@@ -1103,7 +1103,7 @@ pub struct ZoomReport {
     pub encode_dropped_features: usize,
     /// Tile members at this zoom whose geometry had coordinates but collapsed
     /// at the tile extent and so produced no MVT feature (#431): polygon rings
-    /// of zero area, lines of fewer than two points — typically a clip sliver
+    /// of zero area, lines that round to one point — typically a clip sliver
     /// at a buffered tile edge. Expected on ordinary data; informational, and
     /// never a warning.
     pub encode_quantized_features: usize,

@@ -369,3 +369,60 @@ def test_without_note_stopped_tiles_are_not_special(tmp_path):
     by, outcomes = _verify(p, tmp_path)
     assert "variable_depth" not in by
     assert not by["feature_accounting"].ok
+
+
+# ---- the MVT command stream ----
+
+
+def _commands(*steps):
+    """`(command, [(dx, dy), ...])` steps as MVT 2.1 (4.3) encodes them."""
+    out = []
+    for command, moves in steps:
+        out.append(command | max(len(moves), 1) << 3)
+        out.extend((v << 1) ^ (v >> 31) for move in moves for v in move)
+    return out
+
+
+MOVE, LINE, CLOSE = 1, 2, 7
+SQUARE = [(MOVE, [(2, 2)]), (LINE, [(5, 0), (0, 5), (-5, 0)]), (CLOSE, [])]
+
+
+@pytest.mark.parametrize("gtype,steps,fault", [
+    (1, [(MOVE, [(3, 4), (0, 0)])], None),
+    (2, [(MOVE, [(0, 0)]), (LINE, [(3, 4), (0, 1)]), (MOVE, [(0, 0)]), (LINE, [(1, 1)])], None),
+    (3, SQUARE + SQUARE, None),
+    (2, [(MOVE, [(3, 4)]), (LINE, [(1, 0), (0, 0)])], "a LineTo of (0, 0)"),
+    (2, [(MOVE, [(3, 4)]), (LINE, [(0, 0)])], "a LineTo of (0, 0)"),
+    (2, [(MOVE, [(3, 4)])], "the commands end on 1"),
+    (2, [(MOVE, [(3, 4)]), (MOVE, [(1, 1)]), (LINE, [(1, 0)])], "command 1 after 1"),
+    (3, SQUARE[:2], "the commands end on 2"),
+    (3, [(MOVE, [(2, 2)]), (LINE, [(5, 0)]), (CLOSE, [])], "a ring of 2 vertices"),
+    (3, [(MOVE, [(2, 2)]), (LINE, [(5, 0), (0, 5), (-5, -5)]), (CLOSE, [])], "a ring of 4"),
+    (3, [(MOVE, [(2, 2)]), (LINE, [(5, 0), (5, 0)]), (CLOSE, [])], "a ring without area"),
+    (3, [], "the commands end on None"),
+])
+def test_command_streams_the_spec_forbids(gtype, steps, fault):
+    got = verify_archive.command_fault(gtype, _commands(*steps))
+    assert got == fault if fault is None else fault in got, got
+
+
+def test_strict_fails_a_line_that_stays_in_place():
+    """The decoder reads it as a line of two equal points, and says nothing."""
+    from mapbox_vector_tile.Mapbox import vector_tile_pb2
+
+    def scan(steps):
+        tile = vector_tile_pb2.tile()
+        layer = tile.layers.add(name="t", version=2, extent=4096)
+        feature = layer.features.add(id=7, type=2)
+        feature.geometry.extend(_commands(*steps))
+        chunk = [(3, 1, 2, tile.SerializeToString())]
+        scans = verify_archive.scan_chunk((chunk, "t", Compression.NONE, (0, 0), True))
+        meta = {"vector_layers": [{"id": "t", "fields": {}}]}
+        outcomes = evaluate(scans, meta, "t", None, (0, 0), True, False, None)
+        return next(o for o in outcomes if o.invariant == "mvt_commands")
+
+    good = scan([(MOVE, [(3, 4)]), (LINE, [(1, 0)])])
+    assert good.ok and good.zoom == 3, good
+    bad = scan([(MOVE, [(3, 4)]), (LINE, [(0, 0)])])
+    assert not bad.ok
+    assert "tile 3/1/2 feature 0 (id 7): a LineTo of (0, 0)" in bad.detail

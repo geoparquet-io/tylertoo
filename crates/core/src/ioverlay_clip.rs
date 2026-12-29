@@ -15,7 +15,8 @@
 //! The workflow is:
 //! 1. Convert `geo::Polygon<f64>` to `i_overlay`'s shape format (Vec<Vec<[f64; 2]>>)
 //! 2. Create a clip box from `TileBounds`
-//! 3. Perform Intersect operation with `FillRule::EvenOdd`
+//! 3. Perform Intersect operation with `FillRule::Positive`, each ring turned
+//!    by its role: what the tile encoder's polygon repair fills
 //! 4. Convert the result back to `geo::Geometry<f64>`
 //!
 //! # Why `i_overlay`?
@@ -26,8 +27,8 @@
 //! - Polygons with holes that intersect the exterior ring
 //! - Complex nested holes
 //!
-//! The `FillRule::EvenOdd` interprets overlapping regions correctly, producing
-//! valid, non-self-intersecting output from invalid input.
+//! A ring that crosses itself is cut to what it draws uncut
+//! (`mvt::tile_polygon`), so its shape does not change at a tile's edge.
 //!
 //! # Performance
 //!
@@ -203,12 +204,11 @@ fn contour_to_linestring(contour: &IOverlayContour) -> Option<LineString<f64>> {
 /// This function:
 /// 1. Converts the polygon to `i_overlay` format
 /// 2. Creates a clip box from the bounds
-/// 3. Performs an Intersect operation with `FillRule::EvenOdd`
+/// 3. Performs an Intersect operation with `FillRule::Positive`
 /// 4. Converts the result back to `geo::Geometry`
 ///
-/// The `EvenOdd` fill rule correctly handles self-intersecting polygons by
-/// interpreting overlapping regions as "outside", effectively resolving
-/// self-intersections in the output.
+/// A ring that crosses itself keeps the regions that wind its own way, as the
+/// tile encoder's repair of the uncut polygon does.
 ///
 /// # Arguments
 ///
@@ -237,40 +237,95 @@ pub fn clip_polygon_ioverlay(
     bounds: &TileBounds,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Option<Geometry<f64>> {
+    clip_polygons(std::slice::from_ref(poly), bounds, diagnostics)
+}
+
+/// Twice the area of a closed `ring`, positive when it winds counterclockwise,
+/// or 0 when that is nothing but rounding.
+fn signed_area2(ring: &[IOverlayPoint]) -> f64 {
+    let Some(&[ox, oy]) = ring.first() else {
+        return 0.0;
+    };
+    let (mut area, mut gross) = (0.0, 0.0);
+    for w in ring.windows(2) {
+        let (a, b) = ([w[0][0] - ox, w[0][1] - oy], [w[1][0] - ox, w[1][1] - oy]);
+        let (up, down) = (a[0] * b[1], b[0] * a[1]);
+        area += up - down;
+        gross += up.abs() + down.abs();
+    }
+    if area.abs() <= gross * 1e-12 {
+        return 0.0;
+    }
+    area
+}
+
+/// A polygon's rings for a `Positive` overlay, as `mvt::tile_polygon` gives it
+/// its own: exteriors count 1 and holes -1 however they were wound, and a ring
+/// without a net area is resolved first and keeps all it encloses.
+fn oriented(poly: &Polygon<f64>) -> IOverlayShape {
+    let mut out = Vec::with_capacity(1 + poly.interiors().len());
+    for (i, mut ring) in polygon_to_ioverlay(poly).into_iter().enumerate() {
+        let area = signed_area2(&ring);
+        if area == 0.0 {
+            let mut overlay =
+                FloatOverlay::with_subj_custom(&ring, Default::default(), SERIAL_SOLVER);
+            let shapes = overlay.overlay(OverlayRule::Subject, FillRule::NonZero);
+            out.extend(shapes.into_iter().flatten().map(|mut contour| {
+                if i > 0 {
+                    contour.reverse();
+                }
+                contour
+            }));
+            continue;
+        }
+        if (area > 0.0) != (i == 0) {
+            ring.reverse();
+        }
+        out.push(ring);
+    }
+    out
+}
+
+/// What the polygons of one feature fill together, inside `bounds`.
+fn clip_polygons(
+    polys: &[Polygon<f64>],
+    bounds: &TileBounds,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Option<Geometry<f64>> {
     // Input guard (#692, mirroring the #435 line-path guard): i_float 5's
     // adapter panics ("Invalid adapter bounds") on a non-finite extent or a
-    // coordinate magnitude past 2^500. A hostile vertex means there is
-    // nothing we can clip — return the same `None` as "doesn't intersect".
-    if !polygon_representable(poly) {
+    // coordinate magnitude past 2^500. One hostile vertex anywhere poisons
+    // the whole input: empty result, no partial output.
+    if !polys.iter().all(polygon_representable) {
         count_guard_drop(diagnostics);
         return None;
     }
+    let subject: IOverlayShapes = polys.iter().map(oriented).collect();
+    intersect(&subject, bounds, FillRule::Positive)
+}
 
-    // Convert polygon to i_overlay format
-    let subj = polygon_to_ioverlay(poly);
-
-    // Create clip box
-    let clip = bounds_to_clip_box(bounds);
-
-    // Perform intersection using EvenOdd fill rule
-    // EvenOdd correctly handles self-intersecting polygons
-    // Default options with the EvenOdd fill rule give valid (OGC-style) output;
-    // `OverlayOptions::ogc()` is not needed for a rectangle clip.
+fn intersect(
+    subject: &IOverlayShapes,
+    bounds: &TileBounds,
+    fill: FillRule,
+) -> Option<Geometry<f64>> {
+    if subject.is_empty() {
+        return None;
+    }
+    // Default options give valid (OGC-style) output for a rectangle clip;
+    // `OverlayOptions::ogc()` is not needed.
     let mut overlay = FloatOverlay::with_subj_and_clip_custom(
-        &[subj],
-        &[clip],
+        subject,
+        &[bounds_to_clip_box(bounds)],
         Default::default(),
         SERIAL_SOLVER,
     );
-    let result: IOverlayShapes = overlay.overlay(OverlayRule::Intersect, FillRule::EvenOdd);
-
-    ioverlay_to_geometry(result)
+    ioverlay_to_geometry(overlay.overlay(OverlayRule::Intersect, fill))
 }
 
 /// Clip a MultiPolygon to tile bounds using `i_overlay`.
 ///
-/// Each polygon in the MultiPolygon is added to the overlay as a separate
-/// subject shape, then clipped against the bounds.
+/// What the polygons fill together, as [`clip_polygon_ioverlay`] has it for one.
 ///
 /// # Arguments
 ///
@@ -287,35 +342,7 @@ pub fn clip_multipolygon_ioverlay(
     bounds: &TileBounds,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Option<Geometry<f64>> {
-    // Input guard (#692): one hostile vertex anywhere poisons the whole
-    // input — empty result, no partial output, as the #435 line guard does.
-    if !multi.0.iter().all(polygon_representable) {
-        count_guard_drop(diagnostics);
-        return None;
-    }
-
-    // Convert all polygons to i_overlay format
-    let subj_shapes: Vec<IOverlayShape> = multi.0.iter().map(polygon_to_ioverlay).collect();
-
-    if subj_shapes.is_empty() {
-        return None;
-    }
-
-    // Create clip box
-    let clip = bounds_to_clip_box(bounds);
-
-    // Perform intersection using default options
-    // Default options with the EvenOdd fill rule give valid (OGC-style) output;
-    // `OverlayOptions::ogc()` is not needed for a rectangle clip.
-    let mut overlay = FloatOverlay::with_subj_and_clip_custom(
-        &subj_shapes,
-        &[clip],
-        Default::default(),
-        SERIAL_SOLVER,
-    );
-    let result: IOverlayShapes = overlay.overlay(OverlayRule::Intersect, FillRule::EvenOdd);
-
-    ioverlay_to_geometry(result)
+    clip_polygons(&multi.0, bounds, diagnostics)
 }
 
 /// Record a geometry the clip input guard refused in this run (#707): a
@@ -442,8 +469,7 @@ pub fn clip_multilinestring_ioverlay(
 /// RDP simplification can fold a ring across itself (bowtie / spike
 /// crossings). Intersecting with a strict-superset box under
 /// `FillRule::EvenOdd` re-resolves the crossings into one or more valid
-/// simple polygons — the same interpretation `clip_polygon_ioverlay` applies
-/// to self-intersecting input (see `test_clip_self_intersecting_bowtie`).
+/// simple polygons, and keeps every lobe the simplification folded over.
 ///
 /// Returns `None` when nothing remains (degenerate rings or a fully
 /// self-canceling shape).
@@ -473,7 +499,7 @@ pub fn repair_polygon_ioverlay(
         rect.max().x + pad,
         rect.max().y + pad,
     );
-    clip_polygon_ioverlay(poly, &bounds, diagnostics)
+    intersect(&vec![polygon_to_ioverlay(poly)], &bounds, FillRule::EvenOdd)
 }
 
 // ============================================================================

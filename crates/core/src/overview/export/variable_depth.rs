@@ -29,11 +29,11 @@ use super::{
     plan_level, plan_levels, size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key,
     BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions,
     ExportProgress, ExportTimers, FilePlane, GroupGate, LevelCtx, LevelMemory, LevelScan, Member,
-    PartitionBudget, PublishedNames, ResolvedFeatureId, Run, StreamingPmtilesWriter, TileMvt,
-    TileRuns, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
+    PartitionBudget, PublishedNames, ResolvedFeatureId, RowBox, Run, StreamingPmtilesWriter,
+    TileMvt, TileRuns, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
-use crate::tile::{TileBounds, TileCoord};
+use crate::tile::TileCoord;
 
 /// The refusals that need no file: the export options alone.
 ///
@@ -189,7 +189,7 @@ pub(crate) trait RowRelease: Sync + Send {
     fn release_zooms(
         &self,
         batch: &RecordBatch,
-        bboxes: &[Option<TileBounds>],
+        bboxes: &[Option<RowBox>],
     ) -> Result<Vec<u8>, ExportError>;
 }
 
@@ -282,7 +282,7 @@ impl RowRelease for EntryRungs {
     fn release_zooms(
         &self,
         batch: &RecordBatch,
-        bboxes: &[Option<TileBounds>],
+        bboxes: &[Option<RowBox>],
     ) -> Result<Vec<u8>, ExportError> {
         let values = read_column(batch, &self.column[0], &arrow_schema::DataType::Float64)?;
         let values = values
@@ -347,7 +347,7 @@ impl StopPolicy {
 
 /// Sizes a set of rows at a zoom, as the scan does: one member per tile each
 /// row's buffered bbox reaches.
-fn tile_keys(bboxes: &[Option<TileBounds>], zoom: u8, opts: &ExportOptions) -> HashMap<u64, usize> {
+fn tile_keys(bboxes: &[Option<RowBox>], zoom: u8, opts: &ExportOptions) -> HashMap<u64, usize> {
     size_bboxes(bboxes, zoom, opts, true).1
 }
 
@@ -365,7 +365,7 @@ const RUN_ROWS: usize = 4096;
 /// Rows come in spatial order, so most consecutive members share a tile at
 /// a coarse zoom and fold into one run instead of one hash update each.
 fn member_runs(
-    bboxes: &[TileBounds],
+    bboxes: &[RowBox],
     zooms: &[u8],
     opts: &ExportOptions,
 ) -> Vec<Vec<Vec<(u64, usize)>>> {
@@ -428,7 +428,7 @@ pub(super) struct VdScan {
     canonical_points: Vec<HashMap<u64, usize>>,
     /// The canonical band's bboxes until `finish` sizes them, and whether
     /// each is a point's when the band may be mixed.
-    canonical_rows: Vec<TileBounds>,
+    canonical_rows: Vec<RowBox>,
     canonical_is_point: Vec<bool>,
     /// Each mixed band's point rows at its own zoom.
     level_points: Vec<HashMap<u64, usize>>,
@@ -503,7 +503,7 @@ impl VdScan {
         &mut self,
         j: usize,
         batch: &RecordBatch,
-        bboxes: &[Option<TileBounds>],
+        bboxes: &[Option<RowBox>],
         is_point: impl Fn() -> Vec<bool>,
         opts: &ExportOptions,
     ) -> Result<(), ExportError> {
@@ -513,17 +513,17 @@ impl VdScan {
         let canonical = j == self.canonical;
         let mixed = self.kinds[j] == Kinds::Mixed;
         let flags = if mixed { is_point() } else { Vec::new() };
-        let points = |flags: &[bool]| -> Vec<Option<TileBounds>> {
+        let points = |flags: &[bool]| -> Vec<Option<RowBox>> {
             bboxes
                 .iter()
                 .zip(flags)
-                .map(|(b, &p)| if p { *b } else { None })
+                .map(|(b, &p)| b.clone().filter(|_| p))
                 .collect()
         };
         if canonical {
             // Sized at every coarser zoom in `finish`, in one pass: per
             // batch, the fork-join costs more than the sizing.
-            self.canonical_rows.extend(bboxes.iter().flatten());
+            self.canonical_rows.extend(bboxes.iter().flatten().cloned());
             if mixed {
                 let drawn = bboxes.iter().zip(&flags).filter(|(b, _)| b.is_some());
                 self.canonical_is_point.extend(drawn.map(|(_, &p)| p));
@@ -536,11 +536,11 @@ impl VdScan {
                 // the row there, as convert clamps it.
                 let released = release.release_zooms(batch, bboxes)?;
                 for &zoom in &self.zooms[self.first_probed..self.canonical] {
-                    let early: Vec<Option<TileBounds>> = released
+                    let early: Vec<Option<RowBox>> = released
                         .iter()
                         .zip(bboxes)
                         .filter(|&(&r, _)| r > zoom)
-                        .map(|(_, b)| *b)
+                        .map(|(_, b)| b.clone())
                         .collect();
                     if !early.is_empty() {
                         self.bad
@@ -563,11 +563,11 @@ impl VdScan {
                 .as_any()
                 .downcast_ref::<arrow_array::Int64Array>()
                 .expect("cast to Int64");
-            let clustered: Vec<Option<TileBounds>> = bboxes
+            let clustered: Vec<Option<RowBox>> = bboxes
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| counts.is_valid(*i) && counts.value(*i) > 1)
-                .map(|(_, b)| *b)
+                .map(|(_, b)| b.clone())
                 .collect();
             if !clustered.is_empty() {
                 self.bad.extend(
@@ -597,7 +597,7 @@ impl VdScan {
             };
             if canonical_kinds == Kinds::Mixed {
                 let points = rows.iter().zip(&is_point).filter(|(_, &p)| p);
-                let points: Vec<TileBounds> = points.map(|(b, _)| *b).collect();
+                let points: Vec<RowBox> = points.map(|(b, _)| b.clone()).collect();
                 add_runs(
                     &mut self.canonical_points[first..],
                     member_runs(&points, coarser, opts),
@@ -1243,26 +1243,25 @@ mod tests {
     /// `tile_keys` counts, world-edge copies and null rows included.
     #[test]
     fn member_runs_match_tile_keys() {
-        use super::super::plane::lonlat::boxed;
-        use crate::tile::TileBounds;
+        use super::super::{plane::lonlat::boxed, RowBox};
         // Small boxes at every zoom, wide ones only where they span few tiles
         // (a 30° box spans ~10^6 tiles at z14).
         let check = |widths: &[f64], zooms: std::ops::RangeInclusive<u8>| {
-            let bboxes: Vec<Option<TileBounds>> = (0..4000)
+            let bboxes: Vec<Option<RowBox>> = (0..4000)
                 .map(|i| {
                     let f = f64::from(i);
                     (i % 97 != 0).then(|| {
                         let lng = -180.0 + (f * 0.3591) % 360.0;
                         let lat = -89.0 + (f * 0.1781) % 178.0;
                         let w = widths[i as usize % widths.len()];
-                        boxed(lng, lat, (lng + w).min(180.0), (lat + w).min(90.0))
+                        boxed(lng, lat, (lng + w).min(180.0), (lat + w).min(90.0)).into()
                     })
                 })
                 .collect();
             let opts = ExportOptions::default();
             let zooms: Vec<u8> = zooms.collect();
             let mut fused = vec![std::collections::HashMap::new(); zooms.len()];
-            let rows: Vec<TileBounds> = bboxes.iter().flatten().copied().collect();
+            let rows: Vec<RowBox> = bboxes.iter().flatten().cloned().collect();
             super::add_runs(&mut fused, super::member_runs(&rows, &zooms, &opts));
             for (k, &z) in zooms.iter().enumerate() {
                 assert_eq!(fused[k], super::tile_keys(&bboxes, z, &opts), "z{z}");
@@ -1728,7 +1727,9 @@ mod tests {
             column: ["v".to_string()],
             ladder: super::EntryZoomLadder::explicit(vec![(5.0, 4)]).unwrap(),
         };
-        let bboxes = [Some(crate::tile::TileBounds::new(0.0, 0.0, 1.0, 1.0))];
+        let bboxes = [Some(
+            crate::tile::TileBounds::new(0.0, 0.0, 1.0, 1.0).into(),
+        )];
         let missing =
             RecordBatch::try_from_iter([("w", Arc::new(Int64Array::from(vec![5])) as ArrayRef)])
                 .unwrap();
