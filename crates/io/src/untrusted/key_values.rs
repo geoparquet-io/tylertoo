@@ -293,4 +293,34 @@ mod tests {
         // FileMetaData with only version (field 1, i32 = 1) and a stop byte.
         assert!(footer_key_values(&[0x15, 0x02, 0x00]).unwrap().is_none());
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// parquet-rs, which shares no code with the rewrite, sees exactly the
+        /// kept entries and then the appended one, and removing that one gives
+        /// back the original bytes. Counts straddle 15, where the list header
+        /// changes form; values straddle 128, where the length varint does.
+        #[test]
+        fn a_rewrite_changes_only_the_entries_it_names(
+            entries in proptest::collection::vec(("[a-d]{1,2}", "[\\PC]{0,200}"), 0..20),
+            drop in "[a-d]{1,2}",
+            value in "[\\PC]{0,200}",
+        ) {
+            let refs: Vec<_> = entries.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let file = parquet_with(&refs);
+            let thrift = footer(&file);
+            let kv = footer_key_values(thrift).unwrap().unwrap();
+
+            let out = kv.rewrite(thrift, |e| e.key != drop, &[("new", value.as_bytes())]);
+            let mut want = keys(thrift);
+            want.retain(|(k, _)| *k != drop);
+            want.push(("new".into(), Some(value.clone())));
+            proptest::prop_assert_eq!(keys(&out), want);
+
+            let added = kv.rewrite(thrift, |_| true, &[("new", value.as_bytes())]);
+            let back = footer_key_values(&added).unwrap().unwrap();
+            proptest::prop_assert_eq!(back.rewrite(&added, |e| e.key != "new", &[]), thrift);
+        }
+    }
 }
