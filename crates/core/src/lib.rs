@@ -111,6 +111,8 @@ mod vector_tile {
 }
 
 mod archive_index;
+#[cfg(test)]
+mod archive_tests;
 mod atomic_output;
 mod batch_processor;
 mod box_pairs;

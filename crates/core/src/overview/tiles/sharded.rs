@@ -357,6 +357,15 @@ fn changed(then: &Fingerprint, now: &Fingerprint) -> Option<String> {
 }
 
 impl Build {
+    /// The zooms it was asked for, those of cells included.
+    fn zooms(&self) -> Option<(u8, u8)> {
+        let LevelPlan::ZoomRange { min_zoom, max_zoom } = self.options.convert.levels else {
+            return None;
+        };
+        let cells = self.cell_bands.iter().map(|band| band.min_zoom);
+        Some((cells.fold(min_zoom, u8::min), max_zoom))
+    }
+
     fn input(&self) -> TilesInput {
         match &self.manifest {
             Some(dir) => TilesInput::ManifestIn {
@@ -933,6 +942,7 @@ impl Prepared {
             &MergeOptions {
                 work_dir: Some(work),
                 metadata: self.build.options.export.metadata.clone(),
+                build_zooms: self.build.zooms(),
             },
         )
         .map_err(|e| TilesError::MergeShards(Box::new(e)))?;

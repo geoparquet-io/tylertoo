@@ -37,6 +37,7 @@ use crate::atomic_output::{PendingOutput, Reserved};
 use crate::input::InputError;
 use crate::input_set::{ConvertSource, ReadPlan};
 use crate::pyramid::{Band, BandMergeOptions};
+use crate::tile::TileBounds;
 
 mod plan_dir;
 pub(super) use plan_dir::{is_ours as is_plan_entry, remove};
@@ -994,7 +995,7 @@ pub(super) fn convert_by_layer(
         // A shard that no layer reaches is as legal as one that no row does.
         let job = options.shard.as_ref();
         let job = job.ok_or(TilesError::Convert(ConvertError::NoData))?;
-        return empty_job(job, tiled.input_rows, &layers, output, options);
+        return empty_job(job, &tiled, &layers, output, options);
     }
     let bands: Vec<Band> = (tiled.archives.iter())
         .map(|(band, _)| band.clone())
@@ -1015,6 +1016,7 @@ pub(super) fn convert_by_layer(
         },
         &tiled.joint_sources,
         tiled.shared_zooms,
+        tiled.undrawn,
     )
     .map_err(TilesError::Merge)?;
     drop(tiled.overviews);
@@ -1035,7 +1037,7 @@ pub(super) fn convert_by_layer(
 /// The archive and outcome of a shard job in which every layer came out empty.
 fn empty_job(
     job: &super::tiles::TilesShard,
-    input_rows: u64,
+    tiled: &Tiled,
     layers: &Layers,
     output: &Path,
     options: &TilesOptions,
@@ -1048,7 +1050,7 @@ fn empty_job(
     let empty = super::tiles::EmptyArchive {
         total_tiles: 0,
         total_tile_features: 0,
-        input_rows,
+        input_rows: tiled.input_rows,
         // Each layer numbers its own rows.
         source_row_ranges: Vec::new(),
         diagnostics: layers.diagnostics.clone(),
@@ -1063,13 +1065,13 @@ fn empty_job(
         },
         why: "no layer draws a tile here".into(),
     };
-    super::export::write_empty_archive(
+    super::export::write_undrawn_archive(
         output,
         &layers.staged[0].name,
-        empty.min_zoom,
-        empty.max_zoom,
+        (empty.min_zoom, empty.max_zoom),
         &options.export.metadata,
         options.export.tile_format,
+        tiled.undrawn.as_ref(),
     )
     .map_err(if coarse {
         TilesError::EmptyCoarseArchive
@@ -1088,6 +1090,8 @@ struct Tiled {
     archives: Vec<(Band, Reserved)>,
     reports: Vec<LayerReport>,
     empty_layers: Vec<String>,
+    /// The extent of the rows in the empty layers that had some.
+    undrawn: Option<TileBounds>,
     /// Rows the layers read.
     input_rows: u64,
     joint_sources: Vec<Vec<super::export::JointSource>>,
@@ -1112,6 +1116,7 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
         archives: Vec::new(),
         reports: Vec::new(),
         empty_layers: Vec::new(),
+        undrawn: None,
         input_rows: 0,
         joint_sources: Vec::new(),
         overviews: Vec::new(),
@@ -1182,6 +1187,12 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
                 log::warn!("[tiles] layer {:?} wrote no tiles; left out", layer.name);
             }
             tiled.empty_layers.push(layer.name.clone());
+            let extent = crate::archive_index::ArchiveIndex::open(&archive)
+                .map_err(|e| in_layer(TilesError::Merge(crate::pyramid::PyramidError::from(e))))?
+                .bounds();
+            if let Some(extent) = extent {
+                tiled.undrawn.get_or_insert(extent).expand(&extent);
+            }
             unreported.extend(report.convert.diagnostics);
             unreported.extend(report.export.diagnostics);
             continue;
@@ -1238,6 +1249,7 @@ mod tests {
     use crate::archive_index::ArchiveIndex;
     use crate::compression::{self, Compression};
     use crate::overview::convert::LevelPlan;
+    use crate::overview::export::{SizeValve, TileFormat};
     use crate::overview::testutil::{write_multi_rg_attr_input, AttrRow};
     use crate::overview::tiles::convert_to_pmtiles;
 
@@ -2447,15 +2459,73 @@ mod tests {
                             None
                         })
                         .sum::<usize>(),
-                    // The joint valve reconstructs the original overview
-                    // members; its counts are additional to the source valves.
-                    source_dropped + 800 - remaining,
+                    // A joined tile starts over from its sources' features, so
+                    // what their own valves dropped of it does not add up.
+                    800 - remaining,
                     "pyramid={pyramid}, cap={cap}"
                 );
                 assert!(
                     remaining < 800 - source_dropped,
                     "the joint retry also drops features"
                 );
+            }
+        }
+    }
+
+    /// Points that two layers share out in every tile, past a cap that each
+    /// layer's own valve and the joint one must cut: `tilestats` counts what
+    /// is left, whoever joins the layers.
+    #[test]
+    fn tilestats_count_the_features_a_refit_leaves() {
+        use crate::overview::once_shard_tests::assert_tilestats;
+        use crate::pyramid::{build_pyramid, PyramidOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let geoms: Vec<_> = (0..400u32)
+            .map(|i| {
+                let (x, y) = (
+                    f64::from(i * 7 % 400) / 200.0,
+                    f64::from(i * 37 % 400) / 200.0,
+                );
+                Some(geo::Point::new(9.0 + x, 40.0 + y).into())
+            })
+            .collect();
+        let write = |name: &str, kinds: Vec<&str>| {
+            let kinds = Arc::new(StringArray::from(kinds));
+            let path = at(name);
+            crate::overview::testutil::write_input_with_column(&path, &geoms, "kind", kinds, None);
+            path
+        };
+        let both = write("both", (0..400).map(|i| ["a", "b"][i % 2]).collect());
+        let bands = ["a", "b"].map(|name| Band::new(write(name, vec!["x"; 400]), name, 0, 3));
+        for format in [TileFormat::Mvt, TileFormat::Mlt] {
+            for valve in [SizeValve::Drop, SizeValve::Merge] {
+                let mut opts = options("kind");
+                opts.export.tile_size_limit = Some(1000);
+                opts.export.size_valve = valve;
+                opts.export.tile_format = format;
+                let layered = at("layered.pmtiles");
+                convert_to_pmtiles(&TilesInput::Path(both.clone()), &layered, &opts).unwrap();
+                assert_tilestats(&layered);
+
+                let pyramid = PyramidOptions {
+                    export: opts.export.clone(),
+                    ..PyramidOptions::default()
+                };
+                let sources = at("sources.pmtiles");
+                build_pyramid(&bands, &sources, &pyramid).unwrap();
+                assert_tilestats(&sources);
+
+                // Archives have no overview to refit from.
+                let archives = bands.clone().map(|band| {
+                    let archive = at(&format!("{}.pmtiles", band.layer));
+                    let layer = band.layer.clone();
+                    build_pyramid(&[band], &archive, &pyramid).unwrap();
+                    Band::new(archive, layer, 0, 3)
+                });
+                let joined = at("joined.pmtiles");
+                build_pyramid(&archives, &joined, &pyramid).unwrap();
+                assert_tilestats(&joined);
             }
         }
     }
@@ -2531,6 +2601,7 @@ mod tests {
             &opts.export,
             &sources,
             &[],
+            None,
         )
         .unwrap();
         assert!(!report

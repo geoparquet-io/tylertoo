@@ -174,9 +174,10 @@ use self::{
     scan::*, store::*, valve::*,
 };
 pub(crate) use self::{
-    columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
-    encode::JointSource, scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally, tally::Sizing,
-    valve::point_rank, valve::valve_predicts, valve::MAX_DROP_PASSES,
+    columns::webmerc_to_lnglat, encode::layer_features, encode::JoinedTile,
+    encode::JoinedTileFitter, encode::JointMembers, encode::JointSource, encode::LayerFeatures,
+    scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally, tally::Sizing, valve::point_rank,
+    valve::valve_predicts, valve::MAX_DROP_PASSES,
 };
 pub use self::{
     encode::FeatureOrder, plan::resolve_partition_wave, plan::PARTITION_WAVE_AUTO,
@@ -1132,10 +1133,10 @@ pub struct ZoomReport {
     /// How many of `over_limit_tiles` hold merged features (#873).
     #[serde(skip)]
     over_limit_merged: usize,
-    /// Features each tile lost to the valve: its id, those joined, and those
-    /// left out. For a merge of layers, which may replace the tile (#939).
+    /// The tiles the valve changed, and how. For a merge of layers, which may
+    /// replace the tile (#939).
     #[serde(skip)]
-    reduced: Vec<(u64, (usize, usize))>,
+    reduced: Vec<(u64, encode::ValveTally)>,
     #[serde(skip)]
     undrawn: Vec<u64>,
     /// #873 tiles at this zoom that the merge valve drew on a coarser grid
@@ -1149,6 +1150,20 @@ pub struct ZoomReport {
     /// The source features those dropped merged features carried, also
     /// counted in `valve_dropped_features`.
     pub dropped_merged_sources: usize,
+}
+
+impl ZoomReport {
+    /// Take the [`Self::reduced`] tiles that were written. A merge never
+    /// meets the others, so they stay.
+    fn take_written_reduced(&mut self) -> Vec<(u64, encode::ValveTally)> {
+        let undrawn: BTreeSet<u64> = self.undrawn.iter().copied().collect();
+        let written = |(id, _): &(u64, _)| !undrawn.contains(id);
+        let (written, unwritten) = std::mem::take(&mut self.reduced)
+            .into_iter()
+            .partition(written);
+        self.reduced = unwritten;
+        written
+    }
 }
 
 /// Result of an export, `Serialize` for the `--report` JSON.
@@ -1912,8 +1927,31 @@ pub fn write_empty_archive(
     metadata: &TilesetMetadata,
     tile_format: TileFormat,
 ) -> Result<(), ExportError> {
+    write_undrawn_archive(
+        output,
+        layer_name,
+        (min_zoom, max_zoom),
+        metadata,
+        tile_format,
+        None,
+    )
+}
+
+/// [`write_empty_archive`] for a job that had rows, whose extent is `bounds`,
+/// but drew none of them.
+pub(crate) fn write_undrawn_archive(
+    output: &Path,
+    layer_name: &str,
+    (min_zoom, max_zoom): (u8, u8),
+    metadata: &TilesetMetadata,
+    tile_format: TileFormat,
+    bounds: Option<&TileBounds>,
+) -> Result<(), ExportError> {
     check_metadata_size(metadata)?;
     let mut writer = open_writer(output, layer_name, metadata, min_zoom, tile_format)?;
+    if let Some(bounds) = bounds {
+        writer.set_bounds(bounds);
+    }
     writer.set_declared_max_zoom(max_zoom);
     writer.finalize(output)?;
     Ok(())
@@ -2697,7 +2735,7 @@ fn export_pmtiles_validated(
     let reduced = zooms
         .iter_mut()
         .filter(|zoom| shared_zooms.contains(&zoom.zoom))
-        .flat_map(|zoom| std::mem::take(&mut zoom.reduced))
+        .flat_map(ZoomReport::take_written_reduced)
         .collect();
     // Move the existing scan counts, retaining only zooms the join can
     // retry. No additional overview scan or count-map copy is needed.
@@ -2731,7 +2769,7 @@ fn export_pmtiles_validated(
             start,
         )
         .with_variable_depth(probed)
-        .with_diagnostics((options.size_valve, shared_zooms), diagnostics)?,
+        .with_diagnostics(options.size_valve, diagnostics)?,
         #[cfg(test)]
         level_groups,
         #[cfg(test)]
@@ -2750,7 +2788,7 @@ fn export_pmtiles_validated(
 impl ExportReport {
     fn with_diagnostics(
         mut self,
-        (valve, shared): (SizeValve, &[u8]),
+        valve: SizeValve,
         sink: &crate::diagnostics::Diagnostics,
     ) -> Result<Self, ExportError> {
         use crate::diagnostics::Diagnostic;
@@ -2761,34 +2799,13 @@ impl ExportReport {
             count: self.encode_quantized_features,
         });
         // At a shared zoom the merge counts, once it knows the tile it writes.
-        for z in self.zooms.iter().filter(|z| !shared.contains(&z.zoom)) {
-            let merged = z.reduced.iter().map(|lost| lost.1 .0).sum();
-            let left_out: usize = z.reduced.iter().map(|lost| lost.1 .1).sum();
-            sink.record(Diagnostic::FeaturesReduced {
-                count: merged + left_out,
-                valve,
-                merged,
-            });
-        }
-        sink.record(Diagnostic::Merged {
-            count: self.merged_features,
-        });
-        sink.record(Diagnostic::ValveDropped {
-            count: self.valve_dropped_features,
-        });
-        sink.record(Diagnostic::MergedDropped {
-            count: self.zooms.iter().map(|z| z.dropped_merged_features).sum(),
-            sources: self.zooms.iter().map(|z| z.dropped_merged_sources).sum(),
-        });
+        let valves = crate::diagnostics::Diagnostics::silent();
         for z in &self.zooms {
-            if let Some(min_extent) = z.min_reduced_extent {
-                sink.record(Diagnostic::ExtentReduced {
-                    count: z.reduced_extent_tiles,
-                    zoom: z.zoom,
-                    min_extent,
-                });
+            for (_, tally) in &z.reduced {
+                tally.record(valve, z.zoom, &valves);
             }
         }
+        sink.record_all(&valves);
         let mut largest = Vec::new();
         let tiles = self.zooms.iter().flat_map(|z| &z.over_limit_largest);
         crate::stats::keep_largest(&mut largest, tiles.copied());
@@ -2808,8 +2825,6 @@ impl ExportReport {
         self.source_losses = sink.source_losses()?;
         self.encode_dropped_features = sink.count(&Diagnostic::EncodeDropped { count: 0 });
         self.encode_quantized_features = sink.count(&Diagnostic::EncodeQuantized { count: 0 });
-        self.merged_features = sink.count(&Diagnostic::Merged { count: 0 });
-        self.valve_dropped_features = sink.count(&Diagnostic::ValveDropped { count: 0 });
         self.over_limit_tiles = sink.count(&Diagnostic::TilesOverLimit {
             count: 0,
             largest: Vec::new(),

@@ -2350,7 +2350,7 @@ fn warn_band_gaps(options: &TilesOptions, diagnostics: &crate::diagnostics::Diag
 /// it noticed: `NoData` when no level has a winner, `AllLevelsEmpty` when
 /// every declared level turned out empty at write time. Both mean "zero rows
 /// reached the output", which for a data shard is not an error at all.
-pub(super) fn convert_produced_nothing(e: &ConvertError) -> bool {
+pub(crate) fn convert_produced_nothing(e: &ConvertError) -> bool {
     matches!(
         e,
         ConvertError::NoData | ConvertError::Writer(WriterError::AllLevelsEmpty { .. })

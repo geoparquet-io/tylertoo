@@ -1941,6 +1941,7 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     let opts = MergeOptions {
         work_dir: args.work_dir.clone(),
         metadata: args.publication.clone(),
+        build_zooms: None,
     };
     let report =
         merge_shards(&args.inputs, &args.output, &opts).map_err(|e| step_failed("merge", e))?;
