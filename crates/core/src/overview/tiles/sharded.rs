@@ -496,6 +496,24 @@ fn check_conflicts(options: &TilesOptions, input: &TilesInput) -> Result<(), Con
     }
 }
 
+/// Refuse a pivot that leaves the coarse job or the data shards no zoom, or
+/// cuts through a cell band. `--max-zoom auto` is checked once it is settled.
+fn check_pivot(options: &TilesOptions, pivot: u8) -> Result<(), ConfigError> {
+    let convert = &options.convert;
+    let LevelPlan::ZoomRange { min_zoom, max_zoom } = convert.levels else {
+        return Ok(());
+    };
+    let cells = options.cell_bands.iter().map(|band| band.min_zoom);
+    let min_zoom = cells.fold(min_zoom, u8::min);
+    if pivot <= min_zoom {
+        return Err(ConfigError::PivotAtMinZoom { pivot, min_zoom });
+    }
+    if pivot > max_zoom && !convert.auto_max_zoom {
+        return Err(ConfigError::PivotPastMaxZoom { pivot, max_zoom });
+    }
+    options.check_cells_end_above(pivot)
+}
+
 fn absolute(path: &Path) -> PathBuf {
     if crate::input::url_scheme(&path.to_string_lossy()).is_some() {
         return path.to_path_buf();
@@ -522,6 +540,7 @@ pub fn prepare(
     crate::atomic_output::check_writable(output)?;
     let mut options = options.settled().into_owned();
     options.validate()?;
+    check_pivot(&options, sharded.pivot_zoom)?;
     path_roles(input, output, &options, sharded).check()?;
     let dir = absolute(&sharded.dir_of(output));
     let output = absolute(output);
@@ -642,25 +661,7 @@ impl Prepared {
 
     /// Refuse now what a job of the build would refuse later.
     fn check_jobs(&self) -> Result<(), TilesError> {
-        let LevelPlan::ZoomRange { min_zoom, max_zoom } = self.build.options.convert.levels else {
-            return Ok(());
-        };
-        let cells = self.build.cell_bands.iter().map(|band| band.min_zoom);
-        let min_zoom = cells.fold(min_zoom, u8::min);
-        if self.cut.pivot_zoom <= min_zoom {
-            return Err(ConfigError::PivotAtMinZoom {
-                pivot: self.cut.pivot_zoom,
-                min_zoom,
-            }
-            .into());
-        }
-        if self.cut.pivot_zoom > max_zoom {
-            return Err(ConfigError::PivotPastMaxZoom {
-                pivot: self.cut.pivot_zoom,
-                max_zoom,
-            }
-            .into());
-        }
+        check_pivot(&self.build.options(), self.cut.pivot_zoom)?;
         for job in [Job::Coarse, Job::Shard(0)] {
             let mut options = self.options(job)?;
             if options.layer_column.is_none() {

@@ -182,6 +182,16 @@ fn options_that_need_every_tile_or_a_zoom_are_refused_before_the_input_is_read()
             assert!(stderr.contains("--gsd"), "{stderr}");
         }
     }
+    for (zooms, named) in [
+        (["--min-zoom", "3", "--max-zoom", "6"], "--pivot 3"),
+        (["--min-zoom", "0", "--max-zoom", "2"], "--pivot 3"),
+        (["--band", "0-3:h3", "--band", "4-6:geom"], "band 0-3:h3"),
+    ] {
+        let args = ["tiles", missing.to_str().unwrap(), out.to_str().unwrap()];
+        let shards = ["--shards", "2", "--pivot", "3"];
+        let (code, stderr) = run_code(&[&args[..], &zooms, &shards].concat());
+        assert_refused(code, &stderr, named, "a pivot");
+    }
 }
 
 /// #840: the options that chose the level-banded file are refused by name,

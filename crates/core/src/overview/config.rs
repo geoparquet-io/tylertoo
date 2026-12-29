@@ -423,7 +423,9 @@ pub enum ConfigError {
     /// shards split those zooms by tile range, and a cell can straddle two
     /// shards.
     #[error(
-        "cell band {band} reaches the shard plan's pivot z{pivot}: data shards own z{pivot}          and finer by tile range, and a cell can straddle two shards. End the cell band          below z{pivot}, or cut the shard plan with a pivot above z{max_zoom}"
+        "cell band {band} reaches the shard plan's pivot z{pivot}: data shards own z{pivot} \
+         and finer by tile range, and a cell can straddle two shards. End the cell band \
+         below z{pivot}, or cut the shard plan with a pivot above z{max_zoom}"
     )]
     #[non_exhaustive]
     CellBandPastPivot {

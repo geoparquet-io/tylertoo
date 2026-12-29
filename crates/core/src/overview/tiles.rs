@@ -897,20 +897,19 @@ impl TilesOptions {
             });
         }
         super::cells::check_rollup_columns(self.cell_rollup())?;
-        if let Some(job) = &self.shard {
-            if let Some(b) = self
-                .cell_bands
-                .iter()
-                .find(|b| b.max_zoom >= job.pivot_zoom)
-            {
-                return Err(ConfigError::CellBandPastPivot {
-                    band: b.to_string(),
-                    max_zoom: b.max_zoom,
-                    pivot: job.pivot_zoom,
-                });
-            }
+        (self.shard.as_ref()).map_or(Ok(()), |job| self.check_cells_end_above(job.pivot_zoom))
+    }
+
+    /// Refuse a cell band that reaches the zooms the data shards split.
+    fn check_cells_end_above(&self, pivot: u8) -> Result<(), ConfigError> {
+        match self.cell_bands.iter().find(|b| b.max_zoom >= pivot) {
+            Some(b) => Err(ConfigError::CellBandPastPivot {
+                band: b.to_string(),
+                max_zoom: b.max_zoom,
+                pivot,
+            }),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// [`ConvertOptions::check`] for a [`TilesOptions::layer_column`] run,
