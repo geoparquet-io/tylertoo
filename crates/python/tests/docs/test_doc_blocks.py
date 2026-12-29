@@ -76,3 +76,14 @@ def test_rendered_source_requires_tutorial_page(example: Path) -> None:
 
     with pytest.raises(ValueError, match="tutorial"):
         doc_blocks.rendered_source(example)
+
+
+def test_without_bytes_keeps_zooms_and_counts_only() -> None:
+    row = "  8      405   {}  209,079  147,390  502,416  507,690"
+    text = (
+        "{} tiles across z0..z14 in 3s\n8 tile(s) at z9 drawn on a coarser grid\n" + row
+    )
+    was = doc_blocks.without_bytes(text.format("405", "84,677,105"))
+    assert was == "405 tiles across z0..z14 in <t>\nz8: 405 tiles"
+    assert was == doc_blocks.without_bytes(text.format("405", "85,542,081"))
+    assert was != doc_blocks.without_bytes(text.format("404", "84,677,105"))
