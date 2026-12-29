@@ -276,7 +276,7 @@ impl Grid {
 }
 
 impl Grid {
-    /// The cells each point of a multipoint and each member of a collection
+    /// The cells each part of a multi-geometry and each member of a collection
     /// spans, nested ones too, as [`Self::span`] has it for one geometry. A
     /// geometry of another kind is its one member.
     ///
@@ -489,6 +489,18 @@ impl Unpacker<'_> {
         depth: usize,
         walked: &mut (Option<[i64; 4]>, bool),
     ) -> Result<(), GridError> {
+        let (&kind, rest) = self.rest.split_first().ok_or(GridError::Varint)?;
+        self.rest = rest;
+        self.walk_as(kind, depth, walked)
+    }
+
+    /// [`Self::walk`] past the byte that names the `kind`.
+    fn walk_as(
+        &mut self,
+        kind: u8,
+        depth: usize,
+        walked: &mut (Option<[i64; 4]>, bool),
+    ) -> Result<(), GridError> {
         let mut run = |u: &mut Self, n: u64, ring: bool| {
             if n == 0 {
                 return Ok(());
@@ -524,8 +536,6 @@ impl Unpacker<'_> {
             0 => Err(GridError::Count(0)),
             n => Ok(n),
         };
-        let (&kind, rest) = self.rest.split_first().ok_or(GridError::Varint)?;
-        self.rest = rest;
         match kind {
             0 => run(self, 1, false),
             1 | 8 => run(self, 2, false),
@@ -558,6 +568,16 @@ impl Unpacker<'_> {
                     self.next()?;
                     let (x, y) = self.at;
                     out.push([x, y, x, y]);
+                }
+                Ok(())
+            }
+            // A part is packed as a line or a polygon is, without its kind.
+            Some((&kind @ (5 | 6), rest)) => {
+                self.rest = rest;
+                for _ in 0..self.varint()? {
+                    let mut walked = (None, false);
+                    self.walk_as(kind - 3, depth, &mut walked)?;
+                    out.extend(walked.0);
                 }
                 Ok(())
             }

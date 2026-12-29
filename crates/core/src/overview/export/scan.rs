@@ -247,12 +247,13 @@ pub(crate) fn lnglat_bbox(
 }
 
 /// What a row reaches: its box, and the boxes of its parts where only those
-/// are drawn. The points of a multipoint and the members of a collection may
-/// lie a world apart, with nothing in the tiles between them.
+/// are drawn. The parts of a multi-geometry and the members of a collection
+/// may lie a world apart, with nothing in the tiles between them.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RowBox {
     pub(super) all: TileBounds,
-    /// `None` for a geometry of one part.
+    /// `None` for a geometry of one part, or of lines or polygons that fill
+    /// much of `all`.
     parts: Option<Arc<[TileBounds]>>,
 }
 
@@ -264,8 +265,14 @@ impl From<TileBounds> for RowBox {
 
 impl RowBox {
     /// Of a row whose `parts` have these boxes, to be sized at `zoom` or
-    /// coarser.
-    fn new(all: TileBounds, mut parts: Vec<TileBounds>, zoom: u8) -> Self {
+    /// coarser. Those of a multilinestring or multipolygon (`shapes`) may miss
+    /// tiles of their own box anyway, so they count only where that saves half
+    /// of the row's.
+    fn new(all: TileBounds, mut parts: Vec<TileBounds>, shapes: bool, zoom: u8) -> Self {
+        let reached = || parts.iter().map(|b| tiles_about(b, zoom)).sum::<f64>();
+        if shapes && 2.0 * reached() > tiles_about(&all, zoom) {
+            return all.into();
+        }
         // A buffer is whole 256ths of a tile, so boxes whose corners share
         // those are in the same tiles.
         let near = tile_width(zoom) / 256.0;
@@ -286,13 +293,16 @@ impl RowBox {
         all: TileBounds,
         (plane, zoom): (FilePlane, u8),
     ) -> Result<Self, crate::world::GridError> {
-        if !matches!(bytes.first(), Some(4 | 7)) {
-            return Ok(all.into());
-        }
+        let shapes = match bytes.first() {
+            Some(4 | 7) => false,
+            Some(5 | 6) if tiles_about(&all, zoom) > FEW_TILES => true,
+            _ => return Ok(all.into()),
+        };
         let parts = plane.grid.member_spans(bytes)?.into_iter();
         Ok(Self::new(
             all,
             parts.map(|c| plane.cells_box(c)).collect(),
+            shapes,
             zoom,
         ))
     }
@@ -308,26 +318,38 @@ impl RowBox {
         fn parts(g: &Geometry<f64>, out: &mut Vec<TileBounds>) {
             match g {
                 Geometry::MultiPoint(m) => out.extend(m.0.iter().filter_map(boxed)),
+                Geometry::MultiLineString(m) => out.extend(m.0.iter().filter_map(boxed)),
+                Geometry::MultiPolygon(m) => out.extend(m.0.iter().filter_map(boxed)),
                 Geometry::GeometryCollection(c) => c.0.iter().for_each(|g| parts(g, out)),
                 g => out.extend(boxed(g)),
             }
         }
         let all = boxed(geom)?;
-        if !matches!(
-            geom,
-            Geometry::MultiPoint(_) | Geometry::GeometryCollection(_)
-        ) {
-            return Some(all.into());
-        }
+        let few = tiles_about(&all, zoom) <= FEW_TILES;
+        let shapes = match geom {
+            Geometry::MultiPoint(_) | Geometry::GeometryCollection(_) => false,
+            Geometry::MultiLineString(_) | Geometry::MultiPolygon(_) if !few => true,
+            _ => return Some(all.into()),
+        };
         let mut boxes = Vec::new();
         parts(geom, &mut boxes);
-        Some(Self::new(all, boxes, zoom))
+        Some(Self::new(all, boxes, shapes, zoom))
     }
 
     /// The boxes of the parts, if the row has several.
     pub(super) fn parts(&self) -> &[TileBounds] {
         self.parts.as_deref().unwrap_or_default()
     }
+}
+
+/// A multilinestring or multipolygon that reaches no more is counted by its
+/// box, with no look at its parts.
+const FEW_TILES: f64 = 16.0;
+
+/// About how many tiles at `zoom` a box reaches, wherever it lies.
+fn tiles_about(b: &TileBounds, zoom: u8) -> f64 {
+    let along = |lo: f64, hi: f64| (hi - lo) / tile_width(zoom) + 1.0;
+    along(b.lng_min, b.lng_max) * along(b.lat_min, b.lat_max)
 }
 
 /// Every tile key one feature with `row` is a member of at `zoom`, once each.

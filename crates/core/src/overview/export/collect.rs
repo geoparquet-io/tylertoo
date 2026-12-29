@@ -1572,9 +1572,9 @@ pub(super) struct TileTarget<'a> {
     /// Sorted keys: only these tiles of the window are wanted (#919), so
     /// the cascade skips the subtrees between them.
     pub(super) wanted: Option<&'a [u64]>,
-    /// How many tiles the source's parts reach, where that is not every tile
-    /// of its box ([`RowBox`]).
-    pub(super) reached: Option<u64>,
+    /// Whether `wanted` is all that the source's parts reach, where that is
+    /// not every tile of its box ([`RowBox`]).
+    pub(super) by_part: bool,
 }
 
 impl TileTarget<'_> {
@@ -1645,14 +1645,14 @@ pub(super) fn feature_tile_pieces(
         return Vec::new();
     };
     let bbox = row.all;
-    let (mut reached, mut of_parts) = (None, Vec::new());
-    if !row.parts().is_empty() {
+    let by_part = !row.parts().is_empty();
+    let mut of_parts = Vec::new();
+    if by_part {
         for_each_member_key(&row, zoom, opts, |key| of_parts.push(key));
-        reached = Some(of_parts.len() as u64);
         of_parts.retain(|key| wanted.is_none_or(|w| w.binary_search(key).is_ok()));
         of_parts.sort_unstable();
     }
-    let wanted = reached.map_or(wanted, |_| Some(&of_parts));
+    let wanted = if by_part { Some(&*of_parts) } else { wanted };
     // Ring simplicity survives a pure x translation, so one check covers every
     // copy (issue #237, RC3).
     let assume_simple = geometry_is_simple(geom);
@@ -1671,7 +1671,7 @@ pub(super) fn feature_tile_pieces(
                 diagnostics,
                 source: geom,
                 wanted,
-                reached,
+                by_part,
             },
             &mut out,
         );
@@ -1694,7 +1694,7 @@ pub(super) fn feature_tile_pieces(
                 diagnostics,
                 source: &copy,
                 wanted,
-                reached,
+                by_part,
             },
             &mut out,
         );
@@ -1928,7 +1928,9 @@ pub(super) fn copy_tile_members(
     // simplicity, validated **once** by the caller and threaded through every
     // clip this feature performs (issue #237), so a polygon touching thousands
     // of tiles pays the O((n + m) log n) self-intersection sweep once.
-    let tiles = inputs.reached.unwrap_or_else(|| tile_span(&ranges));
+    // The two paths may round a cut differently, so a row counted by its parts
+    // still takes the path its whole box asks for.
+    let tiles = tile_span(&ranges);
     let direct_cost = tiles.saturating_mul(geom.coords_count() as u64);
     if direct_cost <= DIRECT_CLIP_BUDGET {
         feature_tile_members_direct(geom, &bbox, inputs, &ranges, out);
@@ -2068,7 +2070,7 @@ pub(super) fn feature_tile_members_direct(
         ..
     } = inputs;
     // The parts' own tiles, which may be few of the box's.
-    let parts = inputs.reached.and(inputs.wanted);
+    let parts = inputs.wanted.filter(|_| inputs.by_part);
     let of_parts = parts.into_iter().flatten().map(|&key| {
         let (x, y) = key_to_xy(key, zoom);
         TileCoord::new(x, y, zoom)
@@ -2353,7 +2355,7 @@ pub(super) fn members_direct_vec(
             diagnostics: &crate::diagnostics::Diagnostics::default(),
             source: geom,
             wanted: None,
-            reached: None,
+            by_part: false,
         },
         &ranges,
         &mut out,
@@ -2399,7 +2401,7 @@ pub(super) fn members_recursive_vec(
             diagnostics: &crate::diagnostics::Diagnostics::default(),
             source: geom,
             wanted: None,
-            reached: None,
+            by_part: false,
         },
         &ranges,
         &mut out,

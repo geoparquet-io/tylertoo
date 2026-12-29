@@ -546,6 +546,23 @@ fn moved(g: &Geometry<f64>, (x, y): Xy) -> Geometry<f64> {
     })
 }
 
+/// `g` with each part of a multipolygon or multilinestring `gap` east of the
+/// part before it.
+fn spread(g: Geometry<f64>, gap: f64) -> Geometry<f64> {
+    fn apart<T: MapCoords<f64, f64, Output = T>>(parts: Vec<T>, gap: f64) -> Vec<T> {
+        let east = |(i, part): (usize, T)| {
+            let by = i as f64 * gap;
+            part.map_coords(|c| geo::Coord { x: c.x + by, ..c })
+        };
+        parts.into_iter().enumerate().map(east).collect()
+    }
+    match g {
+        Geometry::MultiPolygon(m) => geo::MultiPolygon(apart(m.0, gap)).into(),
+        Geometry::MultiLineString(m) => geo::MultiLineString(apart(m.0, gap)).into(),
+        g => g,
+    }
+}
+
 proptest! {
     #![proptest_config(cases(80))]
 
@@ -556,8 +573,10 @@ proptest! {
         zoom in 0u8..=14,
         corner in any::<(prop::sample::Index, prop::sample::Index)>(),
         edge in 0u8..4,
+        gap in 0u8..12,
         tile_buffer in prop_oneof![2 => Just(5u32), 1 => Just(0), 1 => 1u32..70],
     ) {
+        let g = if zoom < 6 { g } else { spread(g, f64::from(gap) * EXTENT) };
         let g = moved(&g, at_corner(zoom, corner, edge));
         if let Err(e) = assert_tiles_draw(&g, zoom, tile_buffer) {
             prop_assert!(false, "z{} buffer {}: {}", zoom, tile_buffer, e);
@@ -626,6 +645,51 @@ fn points_far_apart_are_drawn_in_their_own_tiles() {
         assert_eq!(tiles.keys().collect::<Vec<_>>(), [&(0, 0), &(219, 170)]);
         assert!(tiles.values().all(|d| d.points.len() == 1));
     }
+}
+
+/// The scan counts a row of two small parts a world apart in the tiles of the
+/// parts, not in the 37,620 of its box, from its packed bytes and from its
+/// geometry.
+#[test]
+fn parts_far_apart_are_counted_in_their_own_tiles() {
+    let ring = |x: f64, y: f64| {
+        let ring = [(0.0, 0.0), (900.0, 0.0), (900.0, 900.0), (0.0, 0.0)];
+        LineString::from(ring.map(|(dx, dy)| (x + dx, y + dy)).to_vec())
+    };
+    let rings = [ring(700.0, 300.0), ring(900_000.0, 698_000.0)];
+    let lines = Geometry::MultiLineString(rings.iter().cloned().collect());
+    let polygons = rings.map(|r| geo::Polygon::new(r, vec![]));
+    let polygons = Geometry::MultiPolygon(polygons.into_iter().collect());
+    let opts = ExportOptions::default();
+    for g in [lines, polygons] {
+        for g in [
+            g.clone(),
+            Geometry::GeometryCollection(geo::GeometryCollection(vec![g])),
+        ] {
+            let g = on_plane(&g, 8);
+            let (tiles, counted) = draw(&g, 8, &opts).unwrap();
+            assert_eq!(tiles.keys().collect::<Vec<_>>(), [&(0, 0), &(219, 170)]);
+            assert_eq!(counted.len(), 2);
+            let mut of_geometry = BTreeSet::new();
+            let row = RowBox::of(&g, 8).unwrap();
+            for_each_member_key(&row, 8, &opts, |key| {
+                of_geometry.insert(key);
+            });
+            assert_eq!(of_geometry, counted);
+            assert_eq!(member_tiles_bound(&row, 8, &opts), 2);
+        }
+    }
+}
+
+/// Parts that fill their box are counted by it: a box a part buys nothing.
+#[test]
+fn parts_side_by_side_are_one_box() {
+    let parts = (0..400).map(|i| {
+        let (x, y) = (f64::from(i % 20) * EXTENT, f64::from(i / 20) * EXTENT);
+        geo::Rect::new((x, y), (x + 4000.0, y + 4000.0)).to_polygon()
+    });
+    let g = on_plane(&Geometry::MultiPolygon(parts.collect()), 8);
+    assert!(RowBox::of(&g, 8).unwrap().parts().is_empty());
 }
 
 /// tippecanoe drops a line that rounds to one place, and a vertex that repeats
