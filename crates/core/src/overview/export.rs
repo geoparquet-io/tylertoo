@@ -1039,15 +1039,8 @@ impl ExportOptions {
                 max: MAX_TILE_BUFFER_PX,
             });
         }
-        if self.valve_scope == ValveScope::Zoom && self.tile_range.is_some() {
-            // A zoom's largest need comes from tiles a shard never reads.
-            return Err(ConfigError::InvalidSpec {
-                option: "--valve-scope / valve_scope",
-                message: "--valve-scope zoom takes each zoom's largest predicted need over the \
-                          whole input, which a shard (--tile-range) cannot see; use smooth or \
-                          tile (--preset tippecanoe sets zoom)"
-                    .into(),
-            });
+        if self.tile_range.is_some() {
+            check_shard_valve_scope(self.valve_scope, "--tile-range")?;
         }
         // #427: fail fast on a bad spill dir, the convert side's rule.
         super::config::check_spill_dir(self.spill_dir.as_deref())?;
@@ -1056,6 +1049,22 @@ impl ExportOptions {
         // otherwise fail only when the first checkpoint is assembled.
         check_metadata_size(&self.metadata)
     }
+}
+
+/// A zoom's largest need comes from tiles that a shard, which `option` makes
+/// of the run, never reads.
+pub(super) fn check_shard_valve_scope(scope: ValveScope, option: &str) -> Result<(), ConfigError> {
+    if scope != ValveScope::Zoom {
+        return Ok(());
+    }
+    Err(ConfigError::InvalidSpec {
+        option: "--valve-scope / valve_scope",
+        message: format!(
+            "--valve-scope zoom takes each zoom's largest predicted need over the whole input, \
+             which a shard ({option}) cannot see; use smooth or tile (--preset tippecanoe sets \
+             zoom)"
+        ),
+    })
 }
 
 /// [`TilesetMetadata`] too large for any archive's metadata.

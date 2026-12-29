@@ -475,6 +475,12 @@ fn check_conflicts(options: &TilesOptions, input: &TilesInput) -> Result<(), Con
             "the shards split a range of zooms",
         ),
         (
+            "--valve-scope zoom",
+            options.export.valve_scope == crate::ValveScope::Zoom,
+            "it takes each zoom's largest predicted need over the whole input, which no shard \
+             sees; use smooth or tile (--preset tippecanoe sets zoom)",
+        ),
+        (
             "an INPUT URL with a query",
             matches!(input, TilesInput::Path(p) if {
                 let input = p.to_string_lossy();

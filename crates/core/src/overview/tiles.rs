@@ -706,6 +706,9 @@ impl TilesOptions {
             if self.export.tile_range.is_some() {
                 return Err(ConfigError::TileRangeWithShard.into());
             }
+            if job.range.is_some() {
+                super::export::check_shard_valve_scope(self.export.valve_scope, "--shard")?;
+            }
             if job.range.is_some() && run == Run::PlanOnly {
                 return Err(ConfigError::PlanOnlyDataShard.into());
             }
