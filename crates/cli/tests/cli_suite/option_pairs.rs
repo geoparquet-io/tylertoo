@@ -281,7 +281,10 @@ fn run(inputs: &Path, shape: &str, options: &str) -> (Option<i32>, String, BTree
     let left = std::fs::read_dir(dir.path()).unwrap();
     (
         out.status.code(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
+        // A dhat-heap build reports what each run allocated.
+        (String::from_utf8_lossy(&out.stderr).split_inclusive('\n'))
+            .filter(|line| !line.starts_with("dhat: "))
+            .collect(),
         left.map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect(),
     )
