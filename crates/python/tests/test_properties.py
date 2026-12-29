@@ -351,3 +351,25 @@ def test_a_run_never_writes_over_its_input(tmp_path: Path) -> None:
                 call(path)
             assert Path(source).read_bytes() == before
     assert not Path(out).exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "named"),
+    [
+        ({"ladder_step": 2}, "--ladder-step"),
+        ({"ladder_step": 2, "entry_zoom": "v:1=2"}, "--ladder-step"),
+        ({"class_rank_unknown": 1.0}, "class_rank_unknown"),
+        ({"gsds": [5000.0, 1000.0], "entry_zoom": "v:1=2"}, "--gsd"),
+        ({"exclude_properties": ["v"], "sort_key": "v"}, "--sort-key"),
+    ],
+)
+@pytest.mark.parametrize("function", [tylertoo.convert, tylertoo.overview])
+def test_an_option_that_could_do_nothing_is_refused(
+    function: Callable[..., Any], options: dict[str, Any], named: str
+) -> None:
+    """The CLI refuses each one too, and neither reads the input."""
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        pytest.raises(tylertoo.ConfigError, match=named),
+    ):
+        function(MISSING, str(Path(tmp) / "out"), **options)

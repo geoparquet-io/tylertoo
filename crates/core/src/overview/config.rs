@@ -213,11 +213,17 @@ pub enum ConfigError {
     },
     /// A class ranking's column was given without its ranks, or the reverse
     /// (the Python `class_rank_column` / `class_ranks` pair).
-    #[error("class_rank_column and class_ranks must be supplied together")]
+    #[error(
+        "class_rank_column and class_ranks must be supplied together, and class_rank_unknown only \
+             with them"
+    )]
     ClassRankIncomplete,
     /// A class ranking was given both as a `--class-rank` spec and as its
     /// structured parts.
-    #[error("class_rank and class_rank_column/class_ranks spell the same ranking; supply one")]
+    #[error(
+        "class_rank and class_rank_column/class_ranks/class_rank_unknown spell the same ranking; \
+         supply one"
+    )]
     ClassRankSpelledTwice,
     /// A spec string (`--entry-zoom`, `--class-rank`, `--representation`,
     /// `--accumulate-attribute`) did not parse. The message names the flag
@@ -691,23 +697,34 @@ pub fn collapse_mode(
 }
 
 /// The entry-zoom ladder (#364): derived from a column's values
-/// (`--magnitude-ladder`, every `ladder_step` zooms), or spelled out as
+/// (`--magnitude-ladder`, every `ladder_step` zooms, by default
+/// [`DEFAULT_LADDER_STEP`]), or spelled out as
 /// `COLUMN:VALUE=ZOOM,...` (`--entry-zoom`).
 ///
 /// # Errors
 ///
 /// [`ConfigError::EntryZoomConflict`] when both are given, or
-/// [`ConfigError::InvalidSpec`] for a malformed `--entry-zoom`.
+/// [`ConfigError::InvalidSpec`] for a malformed `--entry-zoom` or a
+/// `ladder_step` without its ladder.
 pub fn entry_zoom(
     magnitude_ladder: Option<&str>,
-    ladder_step: u8,
+    ladder_step: Option<u8>,
     entry_zoom: Option<&str>,
 ) -> Result<Option<EntryZoomSpec>, ConfigError> {
+    if ladder_step.is_some() && magnitude_ladder.is_none() {
+        return Err(ConfigError::InvalidSpec {
+            option: "--ladder-step",
+            message: "--ladder-step spaces the rungs of --magnitude-ladder, which is not set"
+                .into(),
+        });
+    }
     match (magnitude_ladder, entry_zoom) {
         (Some(_), Some(_)) => Err(ConfigError::EntryZoomConflict),
         (Some(column), None) => Ok(Some(EntryZoomSpec {
             column: column.to_string(),
-            kind: EntryZoomKind::DenseRank { step: ladder_step },
+            kind: EntryZoomKind::DenseRank {
+                step: ladder_step.unwrap_or(DEFAULT_LADDER_STEP),
+            },
         })),
         (None, Some(spec)) => {
             parse_entry_zoom(spec)
@@ -743,9 +760,10 @@ pub fn class_ranking(
     };
     match (spec, column, ranks) {
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err(ConfigError::ClassRankSpelledTwice),
+        (Some(_), None, None) if unknown_rank.is_some() => Err(ConfigError::ClassRankSpelledTwice),
         (Some(spec), None, None) => parse_class_rank(spec).map(Some).map_err(invalid),
-        (None, None, None) => Ok(None),
-        (None, Some(_), None) | (None, None, Some(_)) => Err(ConfigError::ClassRankIncomplete),
+        (None, None, None) if unknown_rank.is_none() => Ok(None),
+        (None, _, None) | (None, None, Some(_)) => Err(ConfigError::ClassRankIncomplete),
         (None, Some(column), Some(ranks)) => {
             ClassRanking::new(column, ranks.into_iter().collect(), unknown_rank)
                 .map(Some)
@@ -1031,17 +1049,17 @@ mod tests {
     /// #364: a ladder from a column or spelled out, never both.
     #[test]
     fn entry_zoom_takes_one_spelling() {
-        assert!(entry_zoom(None, 1, None).unwrap().is_none());
-        let ladder = entry_zoom(Some("pop"), 2, None).unwrap().unwrap();
+        assert!(entry_zoom(None, None, None).unwrap().is_none());
+        let ladder = entry_zoom(Some("pop"), Some(2), None).unwrap().unwrap();
         assert_eq!(ladder.column, "pop");
         assert!(matches!(ladder.kind, EntryZoomKind::DenseRank { step: 2 }));
-        let explicit = entry_zoom(None, 1, Some("d:5000=4,1000=6"))
+        let explicit = entry_zoom(None, None, Some("d:5000=4,1000=6"))
             .unwrap()
             .unwrap();
         assert_eq!(explicit.column, "d");
-        let err = entry_zoom(Some("pop"), 1, Some("d:1=4")).unwrap_err();
+        let err = entry_zoom(Some("pop"), None, Some("d:1=4")).unwrap_err();
         assert!(matches!(err, ConfigError::EntryZoomConflict));
-        let err = entry_zoom(None, 1, Some("nonsense")).unwrap_err();
+        let err = entry_zoom(None, None, Some("nonsense")).unwrap_err();
         assert!(
             matches!(
                 err,

@@ -4484,7 +4484,7 @@ mod tests {
             (convert.auto_max_zoom, max_zoom)
         };
         assert_eq!(zoom(&|_| ()), (true, 16));
-        let entry = super::super::config::entry_zoom(None, 1, Some("v:0=4,1=12")).unwrap();
+        let entry = super::super::config::entry_zoom(None, None, Some("v:0=4,1=12")).unwrap();
         assert_eq!(
             zoom(&|o| o.convert.entry_zoom.clone_from(&entry)),
             (false, 14)

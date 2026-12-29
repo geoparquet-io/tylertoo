@@ -341,7 +341,7 @@ impl<const FULL: bool> ConvertArgs<FULL> {
         if self.syntax.magnitude_ladder.is_some() || self.syntax.entry_zoom.is_some() {
             options.entry_zoom = super::entry_zoom(
                 self.syntax.magnitude_ladder.as_deref(),
-                self.syntax.ladder_step,
+                (self.syntax.magnitude_ladder.is_some()).then_some(self.syntax.ladder_step),
                 self.syntax.entry_zoom.as_deref(),
             )?;
         }
