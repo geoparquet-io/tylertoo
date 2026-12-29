@@ -515,7 +515,7 @@ fn check(case: &Case, reached: &Reached) -> Result<(), TestCaseError> {
 #[test]
 fn any_tile_is_fitted_and_accounted_for() {
     let config = ProptestConfig {
-        failure_persistence: None,
+        source_file: Some(file!()),
         ..super::super::super::pass2_tests::cases(80)
     };
     // Fixed cases reach every outcome, whatever the random ones do.
@@ -555,7 +555,7 @@ fn any_layered_build_tells_what_its_tiles_lost() {
     use geo::MapCoords;
 
     let config = ProptestConfig {
-        failure_persistence: None,
+        source_file: Some(file!()),
         max_shrink_time: 60_000,
         ..super::super::super::pass2_tests::cases(12)
     };
