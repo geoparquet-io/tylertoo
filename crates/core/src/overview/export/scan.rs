@@ -1298,7 +1298,14 @@ fn valve_sample_bytes(
             let tb = tile_box(TileCoord::new(x, y, zooms[t.level]));
             sample.sort_unstable_by_key(|m| m.seq);
             sort_tile_for_encode(&mut sample, &opts.feature_order);
-            let mut mvt = build_tile_layers(&cache, &[], &sample, &tb, opts, &diagnostics);
+            let mut mvt = build_tile_layers(
+                &cache,
+                (&[], &Carry::default()),
+                &sample,
+                &tb,
+                opts,
+                &diagnostics,
+            );
             let n = sample.len() as f64;
             let raw = mvt.data.len() as f64;
             let gz = mvt.data.gzipped(&cache)?.len() as f64;

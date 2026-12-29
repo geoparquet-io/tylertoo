@@ -135,11 +135,12 @@ pub(super) fn drop_to_fit(
     opts: &TileEncoding<'_>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
+    let carry = &Carry::of(members.iter(), tb, opts);
     if opts.floor.drop == 0 || !is_point_like(members) {
-        return drop_members_to_fit(gzip_cache, members, tb, opts, diagnostics);
+        return drop_members_to_fit(gzip_cache, members, tb, (opts, carry), diagnostics);
     }
-    let kept = kept_at_floor(members, opts.floor.drop);
-    let mut mvt = drop_members_to_fit(gzip_cache, &kept, tb, opts, diagnostics);
+    let kept = carry.with_held(members, kept_at_floor(members, opts.floor.drop));
+    let mut mvt = drop_members_to_fit(gzip_cache, &kept, tb, (opts, carry), diagnostics);
     let shed = members.len() - kept.len();
     mvt.valve.dropped += shed;
     mvt.oversized |= shed > 0 && opts.floor.own;
@@ -180,20 +181,25 @@ const FILL: f64 = 0.98;
 
 /// The drop valve: while the tile is over its limit, keep a proportional
 /// count of members and re-encode, and then as many more as there is room for.
-/// [`order_to_drop`] decides which survive.
+/// [`order_to_drop`] decides which survive, beside the points `carry` holds.
 pub(super) fn drop_members_to_fit<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
     tb: &TileBounds,
-    opts: &TileEncoding<'_>,
+    (opts, carry): (&TileEncoding<'_>, &Carry<'_>),
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
-    let layers = opts.layers;
+    let layers = (opts.layers, carry);
     let traced = trace_pass("drop", 1, members.len() as u64);
     let (full, fit) = fit_pass(traced, opts, (members.len(), 0), || {
         build_tile_layers(gzip_cache, layers, members, tb, opts, diagnostics)
     });
-    if fit >= 1.0 || members.len() <= 1 {
+    let (mut order, mut least) = (Vec::new(), members.len());
+    if fit < 1.0 && members.len() > 1 {
+        order = order_to_drop(members);
+        least = carry.hold(members, &mut order, true);
+    }
+    if fit >= 1.0 || members.len() <= least {
         // One encode, as the merge valve counts a tile that fits at once.
         return TileMvt {
             valve: ValveTally {
@@ -208,7 +214,6 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
     let full_bytes = full.data.len();
     let blank = full.quantized + full.unencodable;
     drop(full);
-    let order = order_to_drop(members);
     // Features and size in limits: of the smallest that did not fit, and of the
     // tile to write.
     let mut over = (members.len(), 1.0 / fit);
@@ -225,14 +230,14 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
             }
             None => drop_keep(over.0, 1.0 / over.1, passes - 1),
         };
-        let keep = keep.clamp(1, over.0 - 1);
+        let keep = keep.clamp(least, over.0 - 1);
         passes += 1;
         let traced = trace_pass("drop", passes, keep as u64);
         let kept = keep_first(members, &order, keep);
         let (shed, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
             build_tile_layers(gzip_cache, layers, &kept, tb, opts, diagnostics)
         });
-        let last = keep <= 1 || passes == MAX_DROP_PASSES;
+        let last = keep <= least || passes == MAX_DROP_PASSES;
         if fit < 1.0 {
             over = (keep, 1.0 / fit);
         }
@@ -516,8 +521,8 @@ fn settled(fitted: Option<&ValvePass<'_>>, (left, size): (f64, f64), keep: usize
 /// A tile under its limit is encoded exactly as [`drop_to_fit`] would. When
 /// joining cannot go any further and the tile is still over, the features that
 /// can join nothing are dropped as the drop valve does. Then halve the extent
-/// to 512 before dropping joined features. Only a lone feature
-/// that still exceeds the cap can be written over it, with a warning.
+/// to 512 before dropping joined features. Only a lone feature,
+/// or the points [`Carry`] holds, can be written over it, with a warning.
 #[expect(
     clippy::too_many_lines,
     reason = "the search and its fallback share the tile's state"
@@ -529,7 +534,6 @@ pub(super) fn merge_to_fit(
     opts: &TileEncoding<'_>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
-    let layers = opts.layers;
     // The floor's gaps run in the input's order; `--feature-order` sorted the
     // tile by a column instead.
     let sort = !matches!(opts.feature_order, FeatureOrder::Input);
@@ -538,6 +542,8 @@ pub(super) fn merge_to_fit(
     if sort {
         ordered.sort_unstable_by_key(|m| m.seq);
     }
+    let carry = &Carry::of(ordered.iter().copied(), tb, opts);
+    let layers = (opts.layers, carry);
     let mut draw_indices: Vec<usize> = (0..ordered.len()).collect();
     draw_indices.sort_by_key(|&i| ordered[i].seq);
     if let FeatureOrder::Column { name, descending } = &opts.feature_order {
@@ -779,8 +785,8 @@ pub(super) fn merge_to_fit(
         // Drop unmerged features until it fits, as the drop valve does.
         // With merged features in the tile, every single may go before
         // merged coverage is touched; alone, the largest single stays.
-        let min_keep = usize::from(whole.is_empty());
-        let order = order_to_drop(&single);
+        let mut order = order_to_drop(&single);
+        let min_keep = carry.hold(&single, &mut order, whole.is_empty());
         let mut keep = single.len();
         for cut in 0..MAX_DROP_PASSES {
             // Nothing left to drop: go straight to the backstop.
@@ -807,8 +813,9 @@ pub(super) fn merge_to_fit(
         }
         // The cuts ran out with singles left beside merged features: the
         // rest go too, before the extent drops or a merge is touched.
-        if fit < 1.0 && !whole.is_empty() && kept.len() > whole.len() {
+        if fit < 1.0 && !whole.is_empty() && kept.len() > whole.len() + min_keep {
             kept = whole.clone();
+            kept.extend(order[..min_keep].iter().map(|&i| single[i]));
             draw_order(&mut kept);
             passes += 1;
             let traced = trace_pass("drop", passes, kept.len() as u64);
@@ -832,7 +839,7 @@ pub(super) fn merge_to_fit(
             gzip_cache,
             &mut kept,
             (tb, extent, &mut drawn),
-            (opts, opts.layers),
+            (opts, layers),
             diagnostics,
             out,
             &mut tally,
@@ -846,7 +853,7 @@ pub(super) fn merge_to_fit(
         tally.dropped_merged,
         tally.dropped_merged_sources,
         if tally.over_limit > 0 {
-            "; single remaining feature still over the limit, written as is"
+            "; what must stay is still over the limit, written as is"
         } else {
             ""
         },
@@ -864,12 +871,13 @@ pub(super) fn merge_to_fit(
 }
 
 /// Re-encode the exhausted merge valve's survivors on coarser grids, then
-/// drop whole features at the floor. Only a lone feature may stay over.
+/// drop whole features at the floor. Only a lone feature, or the points
+/// [`Carry`] holds, may stay over.
 pub(super) fn reduce_merged_to_fit(
     gzip_cache: &Arc<TileGzipCache>,
     kept: &mut Vec<&coalesce_valve::Merged<'_>>,
     (tb, extent, drawn): (&TileBounds, u32, &mut Option<Drawn>),
-    (opts, layers): (&ExportOptions, &[JoinedLayer]),
+    (opts, layers): (&ExportOptions, (&[JoinedLayer], &Carry<'_>)),
     diagnostics: &crate::diagnostics::Diagnostics,
     mut out: TileMvt,
     tally: &mut ValveTally,
@@ -916,8 +924,13 @@ pub(super) fn reduce_merged_to_fit(
         });
     }
     while fit < 1.0 && kept.len() > 1 {
-        let keep = drop_keep(kept.len(), fit, 1).clamp(1, kept.len() - 1);
-        let selected: HashSet<_> = select_kept_members(kept, keep)
+        let mut order = order_to_drop(kept);
+        let least = layers.1.hold(kept, &mut order, true);
+        if kept.len() <= least {
+            break;
+        }
+        let keep = drop_keep(kept.len(), fit, 1).clamp(least, kept.len() - 1);
+        let selected: HashSet<_> = keep_first(kept, &order, keep)
             .iter()
             .map(|m| m.members[0])
             .collect();
@@ -944,7 +957,7 @@ pub(super) fn reduce_merged_to_fit(
         });
     }
     tally.over_limit = usize::from(fit < 1.0);
-    tally.over_limit_merged = fit < 1.0 && kept.len() == 1 && kept[0].absorbed > 0;
+    tally.over_limit_merged = fit < 1.0 && kept.iter().any(|m| m.absorbed > 0);
     tally.reduced_extent = (reduced.extent < opts.extent).then_some(reduced.extent);
     if let Some(extent) = tally.reduced_extent {
         log::debug!(target: LOG_TARGET, "tile bounds {tb:?} drawn on a grid of {extent}");
@@ -1011,6 +1024,7 @@ pub(super) fn keep_first<'a, M>(members: &'a [M], order: &[usize], keep: usize) 
 }
 
 /// [`keep_first`] of members put in order for this once.
+#[cfg(test)]
 pub(super) fn select_kept_members<M: TileFeature>(members: &[M], keep: usize) -> Vec<&M> {
     keep_first(members, &order_to_drop(members), keep)
 }

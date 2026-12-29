@@ -150,6 +150,7 @@ mod tile_data;
 pub(crate) mod valve_predict;
 use tile_data::TileData;
 
+mod carry;
 mod collect;
 mod columns;
 mod driver;
@@ -170,8 +171,8 @@ pub(crate) use self::encode::joined_tile_probe;
 #[cfg(test)]
 pub(super) use self::tally::{ROOM as TALLY_ROOM, TALLIED_SCANS};
 use self::{
-    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, run::*,
-    scan::*, store::*, valve::*,
+    carry::*, collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*,
+    run::*, scan::*, store::*, valve::*,
 };
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,

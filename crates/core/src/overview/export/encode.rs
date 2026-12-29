@@ -98,8 +98,8 @@ pub(super) enum OrderKey<'a> {
 }
 
 impl<'a> OrderKey<'a> {
-    pub(super) fn of<G>(m: &'a Member<G>, name: &str) -> Self {
-        let Some((_, v)) = m.props.iter().find(|(k, _)| *k == name) else {
+    pub(super) fn of(props: &'a SharedProps, name: &str) -> Self {
+        let Some((_, v)) = props.iter().find(|(k, _)| *k == name) else {
             return Self::Missing;
         };
         match v {
@@ -191,7 +191,7 @@ pub(super) fn compare_by_feature_order<G>(
     name: &str,
     descending: bool,
 ) -> std::cmp::Ordering {
-    let ord = OrderKey::of(a, name).cmp(&OrderKey::of(b, name));
+    let ord = OrderKey::of(&a.props, name).cmp(&OrderKey::of(&b.props, name));
     let ord = if descending { ord.reverse() } else { ord };
     ord.then_with(|| a.seq.cmp(&b.seq))
 }
@@ -591,6 +591,8 @@ impl<T: TileFeature + ?Sized> TileFeature for &T {
 pub(super) struct JoinedLayer {
     pub(super) name: String,
     pub(super) order: FeatureOrder,
+    /// What its clusters count (#992).
+    pub(super) counted: Option<Arc<ClusterColumns>>,
 }
 
 /// The valve's export options and optional joint layer mapping. A normal
@@ -604,6 +606,8 @@ pub(super) struct TileEncoding<'a> {
     floors: Option<&'a valve_predict::ValveFloors>,
     /// The valve floors of the tile being encoded.
     pub(super) floor: valve_predict::TileFloor,
+    /// What the clusters of the export's own layer count (#992).
+    pub(super) counted: Option<&'a ClusterColumns>,
 }
 
 impl<'a> TileEncoding<'a> {
@@ -614,6 +618,15 @@ impl<'a> TileEncoding<'a> {
             layers: &[],
             floors: None,
             floor: valve_predict::TileFloor::default(),
+            counted: None,
+        }
+    }
+
+    /// Of the columns `published`, whose clusters stay counted.
+    pub(super) fn counting(self, published: &'a PublishedNames) -> Self {
+        Self {
+            counted: published.clusters.as_deref(),
+            ..self
         }
     }
 
@@ -934,6 +947,7 @@ impl<'a> JoinedTileFitter<'a> {
                 layers.push(JoinedLayer {
                     name: source.options.layer_name.clone(),
                     order: source.options.feature_order.clone(),
+                    counted: columns.published.clusters.clone(),
                 });
                 let mut next_seq = seq_base;
                 for (bucket, runs) in buckets.iter_mut().zip(collected) {
@@ -1113,6 +1127,7 @@ pub(super) fn encode_in_parallel<M: TileFeature>(members: &[M]) -> bool {
 /// parallel. Tag interning stays serial, in member order, which keeps the
 /// key/value tables and the bytes identical to the serial loop. A smaller
 /// tile encodes and interns each member in turn, with no buffer.
+#[cfg(test)]
 pub(super) fn build_mvt<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
@@ -1129,21 +1144,58 @@ pub(super) fn build_mvt<M: TileFeature>(
 // path; only a joint retry supplies the layers.
 pub(super) fn build_tile_layers<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
-    layers: &[JoinedLayer],
+    (layers, carry): (&[JoinedLayer], &Carry<'_>),
     members: &[M],
     tb: &TileBounds,
     opts: &ExportOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
-    if layers.is_empty() {
-        return build_mvt(cache, members, tb, opts, diagnostics);
-    }
-    build_tile_layers_with(cache, layers, members, opts, |m| {
+    build_tile_layers_with(cache, (layers, carry), members, opts, |m| {
         m.encode(tb, opts.extent, diagnostics)
     })
 }
 
+/// `members` are what is left of the tile whose counts `carry` holds.
 pub(super) fn build_tile_layers_with<M: TileFeature>(
+    cache: &Arc<TileGzipCache>,
+    (layers, carry): (&[JoinedLayer], &Carry<'_>),
+    members: &[M],
+    opts: &ExportOptions,
+    encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
+) -> TileMvt {
+    match carry.carried(members) {
+        None => build_layers(cache, layers, members, opts, encode),
+        Some(mut carried) => {
+            order_again(&mut carried, layers, &opts.feature_order);
+            build_layers(cache, layers, &carried, opts, |m| encode(m.member))
+        }
+    }
+}
+
+/// Each layer's features by its `--feature-order`, whose column may be one
+/// that [`Carry::carried`] changed.
+fn order_again<M: TileFeature>(features: &mut [M], layers: &[JoinedLayer], single: &FeatureOrder) {
+    let order = |m: &M| {
+        layers
+            .get(usize::from(m.layer()))
+            .map_or(single, |l| &l.order)
+    };
+    if (features.iter()).all(|m| matches!(order(m), FeatureOrder::Input)) {
+        return;
+    }
+    features.sort_by(|a, b| {
+        a.layer().cmp(&b.layer()).then_with(|| {
+            let FeatureOrder::Column { name, descending } = order(a) else {
+                return std::cmp::Ordering::Equal;
+            };
+            let [x, y] = [a, b].map(|m| OrderKey::of(m.properties(), name));
+            let by = if *descending { y.cmp(&x) } else { x.cmp(&y) };
+            by.then_with(|| a.source_row().cmp(&b.source_row()))
+        })
+    });
+}
+
+fn build_layers<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
     layers: &[JoinedLayer],
     members: &[M],
@@ -1611,6 +1663,7 @@ mod tests {
         .map(|(name, order)| JoinedLayer {
             name: name.into(),
             order,
+            counted: None,
         });
         let levels = [0.5, 0.2, 0.9];
         let mut runs = Vec::new();

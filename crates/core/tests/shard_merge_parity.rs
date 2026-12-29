@@ -181,11 +181,17 @@ fn convert_options(build: Build) -> ConvertOptions {
             .with_read_workers(read_workers)
             .with_coalesce_lines(false)
             .with_cluster(true)
+            .with_simplify(SimplifyOptions::default().with_collapse(CollapseMode::Point))
             .with_accumulate(vec![AccumulateSpec::new(
                 "weight".to_string(),
                 AccumulateOp::Sum,
             )])
-            .with_cluster_categories(Some("category".to_string())),
+            .with_cluster_categories(Some("category".to_string()))
+            .with_generalization(
+                &GeneralizationOverrides::default().with_polygon_visibility(Some(0.0)),
+                false,
+            )
+            .expect("every square drawn"),
         Flavor::UnthinnedPoints => ConvertOptions::default()
             .with_levels(levels)
             .with_read_workers(read_workers)
@@ -760,6 +766,11 @@ fn assert_archive_metadata_matches(mono: &Path, merged: &Path, shards: usize) {
 /// group is a narrow, prunable vertical band, with a `bbox` struct declared as
 /// the GeoParquet 1.1 covering so the footers carry usable envelopes.
 fn write_point_grid(path: &Path) {
+    write_grid(path, false);
+}
+
+/// The points, with `squares` every third one a tiny square.
+fn write_grid(path: &Path, squares: bool) {
     const COLS: i64 = 60;
     const ROWS: i64 = 20;
     let (lon_min, lon_max) = (-175.0f64, 175.0f64);
@@ -791,9 +802,29 @@ fn write_point_grid(path: &Path) {
         out.extend_from_slice(&y.to_le_bytes());
         out
     };
+    let square = |x: f64, y: f64| -> Vec<u8> {
+        let mut out = vec![1u8]; // little endian
+        for n in [3u32, 1, 5] {
+            out.extend_from_slice(&n.to_le_bytes()); // Polygon, one ring of 5
+        }
+        for (dx, dy) in [
+            (0.0, 0.0),
+            (1e-4, 0.0),
+            (1e-4, 1e-4),
+            (0.0, 1e-4),
+            (0.0, 0.0),
+        ] {
+            out.extend_from_slice(&(x + dx).to_le_bytes());
+            out.extend_from_slice(&(y + dy).to_le_bytes());
+        }
+        out
+    };
     let rows = rows
         .into_iter()
-        .map(|(id, weight, x, y)| (id, weight, wkb(x, y), [x, y, x, y]))
+        .map(|(id, weight, x, y)| match squares && id % 3 == 0 {
+            true => (id, weight, square(x, y), [x, y, x + 1e-4, y + 1e-4]),
+            false => (id, weight, wkb(x, y), [x, y, x, y]),
+        })
         .collect();
     // 20 row groups over 3,600 points, matching the polygon grid's shape.
     write_covered_grid(path, rows, "Point", 180);
@@ -1258,6 +1289,20 @@ fn level_capped_coarse_job_matches_monolithic_with_clustered_points() {
     let input = dir.path().join("points.parquet");
     write_point_grid(&input);
     assert_sharded_build_matches_monolithic(&input, capped(grid_build(3, Flavor::ClusteredPoints)));
+}
+
+/// #992: what a tile over its cap hides goes to the same points in a fleet,
+/// whose capped coarse job has no level that tells a square from a point.
+#[test]
+fn level_capped_coarse_job_matches_monolithic_with_dropped_clusters() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("points.parquet");
+    write_grid(&input, true);
+    let build = Build {
+        tile_cap: Some((2 * 1024, ValveScope::Tile, SizeValve::Drop)),
+        ..grid_build(3, Flavor::ClusteredPoints)
+    };
+    assert_sharded_build_matches_monolithic(&input, capped(build));
 }
 
 /// The largest `coalesced_count` an overview holds over `levels`, read from
