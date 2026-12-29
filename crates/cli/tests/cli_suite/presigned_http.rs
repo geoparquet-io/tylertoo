@@ -272,6 +272,7 @@ fn positionals(command: &str) -> &'static [&'static str] {
         "overview" => &["in.parquet", "out.parquet"],
         "export-pmtiles" => &["levels.parquet", "out.pmtiles"],
         "decode" => &["a.pmtiles", "out.parquet"],
+        "bake" => &["in.parquet", "a.pmtiles"],
         "merge" => &["out.pmtiles", "a.pmtiles", "a.pmtiles"],
         "pyramid" => &["out.pmtiles"],
         "validate" | "shard-plan" => &["in.parquet"],
@@ -333,6 +334,7 @@ fn with_url(command: &str, at: &[&Result<usize, String>], url: &str) -> Vec<Stri
     }
     match command {
         "pyramid" if !has(Err("--band")) => args.extend(["--band", "0-4=a.pmtiles"]),
+        "bake" if !has(Err("--output")) => args.extend(["--output", "out.parquet"]),
         "shard-plan" if !has(Err("--output")) => args.extend(["--output", "out.json"]),
         _ => {}
     }

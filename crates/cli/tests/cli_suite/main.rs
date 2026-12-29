@@ -3,6 +3,7 @@
 //! (#950). A test that changes process-global state gets its own file in
 //! `tests/`. Run one file here with `--test cli_suite <file>::`.
 
+mod bake;
 mod config_rules;
 mod export_memory_guard;
 mod facade_commands;

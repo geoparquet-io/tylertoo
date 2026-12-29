@@ -1143,7 +1143,93 @@ requirements of this spec.
 
 ---
 
-## 14. Changelog
+## 14. Embedded tile archive (`geo:pmtiles`)
+
+A GeoParquet file can carry its rows unchanged (§2.1) and a PMTiles v3
+archive of the same data. `geo:pmtiles` has its own version, independent
+of `geo:overviews` (§3.7). This section specifies version `0.1.0`.
+
+### 14.1 Layout (normative)
+
+```text
+PAR1 | row groups, page indexes | PMTiles v3 archive | FileMetaData | footer length | PAR1
+```
+
+- The archive MUST lie between the last data byte and the footer, ending
+  at the footer. No offset of the original file
+  moves: a reader that follows the footer reads the GeoParquet file as
+  if the archive were absent.
+- The archive MUST be a complete PMTiles v3 archive, copied byte for byte.
+  PMTiles offsets are relative to the archive's first byte, so a reader
+  reads byte `n` of the archive at file offset `offset + n`.
+- The file MUST remain valid GeoParquet: its `geo` metadata is unchanged.
+
+### 14.2 Footer entry (normative)
+
+The footer's `key_value_metadata` MUST hold one entry with key
+`geo:pmtiles` whose value is a JSON object:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `spec` | string | The version of this convention, `"0.1.0"`. |
+| `offset` | integer | The archive's first byte, from the start of the file. |
+| `length` | integer | The archive's size in bytes. |
+
+The entry SHOULD be the last entry of `key_value_metadata`, so a reader
+can find it in one read of the file's last few kilobytes without
+decoding the whole footer. The archive's own header records the PMTiles
+version, tile type, and compression; the entry MUST NOT repeat them.
+
+Before writing, a writer MUST check that the archive and its proposed
+footer entry pass the reader validation rules (§14.3). A file with a
+valid archive MUST be stripped before another archive is baked into it.
+
+A writer SHOULD rewrite only `key_value_metadata` and copy every other
+footer byte. Removing the archive and its entry then restores the original
+file byte for byte when its key-value list header uses the shortest Thrift
+encoding, as Parquet writers do.
+
+### 14.3 Reader validation (normative)
+
+`spec` is a string `MAJOR.MINOR.PATCH`: three numbers, with no pre-release
+or build suffix. An entry without `spec` is stale.
+
+- A reader of 0.1 MUST refuse an entry whose MAJOR is not 0, reporting an
+  error rather than treating it as stale. A writer MUST NOT replace such
+  an entry.
+- A reader of 0.1 reads later 0.x entries. A later 0.x MUST NOT change the
+  meaning of what 0.1 defines.
+- Readers MUST ignore members they do not recognize.
+
+A reader MUST use the archive only when all of these hold, and MUST
+otherwise treat the file as carrying no archive:
+
+1. `offset >= 4` and `offset + length` equals the footer's first byte.
+2. `length >= 127`, and the archive's first 127 bytes are a PMTiles v3 header.
+3. Every section the header declares (root directory, metadata, leaf
+   directories, tile data) ends within `length`.
+
+A tool that rewrites a file's data while copying its footer metadata
+can leave a `geo:pmtiles` entry whose offset no longer addresses an archive.
+A tool that appends rows after the archive while keeping the entry also
+leaves a stale entry.
+These checks make such a stale entry harmless. A writer that bakes a new
+archive into a file with a stale entry MUST replace the entry.
+
+### 14.4 Implementation note (informative)
+
+`tylertoo bake` writes and `tylertoo bake --strip` removes an embedded
+archive. `tylertoo tiles --bake PATH` writes a baked copy of its input at
+`PATH`. `stats`, `decode`, `merge`, and `serve` read a baked file like the
+archive it carries; `serve` serves the embedded range as `/{name}.pmtiles`.
+`pyramid` treats a baked file as GeoParquet input.
+
+tylertoo's archive readers report an error for a file with a stale entry;
+its GeoParquet readers ignore the entry.
+
+---
+
+## 15. Changelog
 
 - **v0.3.0**: each source feature is one row, with its source geometry and a
   packed geometry for each level (§2, §4). `input_row` is required. The footer
@@ -1152,5 +1238,6 @@ requirements of this spec.
   coalesced counts, and accumulated attributes are stored per level (§12, §13).
   Integer sums are `INT64` or `UINT64` (§12.3).
   Readers refuse older versions.
+  Optional embedded PMTiles archives use `geo:pmtiles` version `0.1.0` (§14).
 - **v0.2.0 (2026-07-03)**: added point clustering and line coalescing.
 - **v0.1.0 (2026-07-02)**: initial draft.

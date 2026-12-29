@@ -283,6 +283,7 @@ _BUILD: dict[str, st.SearchStrategy[Any]] = {
     "tile_range": st.just("1..4"),
     "spill_dir": st.just("spill"),
     "keep_overview": st.just("kept"),
+    "bake": st.just("baked"),
     "save_plan": st.just("saved"),
     "plan": st.just("saved"),
     "shards": st.integers(1, 3),
@@ -290,7 +291,15 @@ _BUILD: dict[str, st.SearchStrategy[Any]] = {
     "shard_dir": st.just("jobs"),
     "shard_prepare": _ON,
 }
-_PATHS = {"mask", "spill_dir", "keep_overview", "save_plan", "plan", "shard_dir"}
+_PATHS = {
+    "mask",
+    "spill_dir",
+    "bake",
+    "keep_overview",
+    "save_plan",
+    "plan",
+    "shard_dir",
+}
 _FLAGS = {
     "gsds": "gsd",
     "bands": "band",
@@ -469,7 +478,7 @@ def _same_on_both(shape: str, options: dict[str, Any]) -> bool:
         ]
         assert left[0] == left[1] - {"report"}
         # A plan holds its input's path and time, so two never match.
-        for name in {"out", "kept"} & left[0]:
+        for name in {"out", "kept", "baked"} & left[0]:
             assert (ours / name).read_bytes() == (theirs / name).read_bytes(), name
         for warning in said:
             assert warning.replace(str(ours), str(theirs)) in cli.stderr
@@ -564,6 +573,8 @@ def test_a_run_never_writes_over_its_input(tmp_path: Path) -> None:
         (q, lambda p: tylertoo.convert(q, p, shards=2)),
         (q, lambda p: tylertoo.convert(q, out, keep_overview=p)),
         (q, lambda p: tylertoo.convert(q, out, save_plan=p)),
+        (q, lambda p: tylertoo.convert(q, out, bake=p)),
+        (archive, lambda p: tylertoo.bake(q, archive, p)),
         (q, lambda p: tylertoo.overview(q, p)),
         (q, lambda p: tylertoo.overview([q], p)),
         (q, lambda p: tylertoo.overview(q, out, save_plan=p)),

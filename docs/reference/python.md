@@ -454,6 +454,79 @@ Writes one row per feature per tile: the tiled representation, so features are s
 (['overview'], (10, 10))
 ```
 
+## `bake`
+
+```python
+bake(
+    geoparquet: str,
+    archive: str,
+    output: str,
+) -> BakeReport
+```
+
+Bake a PMTiles archive into a copy of a GeoParquet file.
+
+The archive goes between the data and the footer, and the footer gains a `geo:pmtiles` entry that points at it. Nothing before the archive moves, so Parquet readers (DuckDB, GDAL, `pyarrow`) see the original GeoParquet, while `stats()`, `decode()`, and `serve()` read the tiles. Strip an existing valid archive before baking another. A stale `geo:pmtiles` entry is replaced. The archive is checked before writing. An unreadable or truncated archive raises an error and nothing is written. The output is overwritten if it exists. It may be `geoparquet` itself, but not `archive`.
+
+### Parameters
+
+* `geoparquet`: GeoParquet file to copy.
+* `archive`: PMTiles archive or baked GeoParquet file. If baked, only its embedded archive is copied.
+* `output`: GeoParquet file to write.
+
+### Returns
+
+[`BakeReport`](#bakereport): Where the archive sits in the output (`offset`, `length`), and the output's size.
+
+### Raises
+
+* `ValueError`: Not a GeoParquet file, a file that already holds a baked archive, or an output that is the archive.
+* `RuntimeError`: Not a readable PMTiles archive, or reading or writing failed.
+
+### Example
+
+```python
+>>> report = bake("buildings.parquet", "buildings.pmtiles", "baked.parquet")
+>>> report["archive"]["offset"] > 0
+True
+```
+
+## `strip`
+
+```python
+strip(
+    baked: str,
+    output: str,
+) -> BakeReport
+```
+
+Remove the archive baked into a GeoParquet file.
+
+Writes the bytes before the archive, then the footer without its `geo:pmtiles` entry. For a file `bake()` wrote, this restores the original file byte for byte when its key-value list header uses the shortest Thrift encoding, as Parquet writers do. The output is overwritten if it exists. It may be `baked` itself.
+
+### Parameters
+
+* `baked`: GeoParquet file that holds a baked archive.
+* `output`: GeoParquet file to write.
+
+### Returns
+
+[`BakeReport`](#bakereport): Where the archive sat (`offset`, `length`), and the output's size.
+
+### Raises
+
+* `ValueError`: The file holds no baked archive, or its `geo:pmtiles` entry does not point at one.
+* `RuntimeError`: Reading or writing failed.
+
+### Example
+
+```python
+>>> _ = bake("buildings.parquet", "buildings.pmtiles", "baked.parquet")
+>>> report = strip("baked.parquet", "plain.parquet")
+>>> open("plain.parquet", "rb").read() == open("buildings.parquet", "rb").read()
+True
+```
+
 ## `validate`
 
 ```python
@@ -610,6 +683,7 @@ convert(
     string_properties: Sequence[str] | None = None,
     property_min_zooms: Sequence[str] | None = None,
     keep_overview: str | os.PathLike[str] | None = None,
+    bake: str | os.PathLike[str] | None = None,
     temp_compression: Literal['lz4', 'zstd'] = "lz4",
     tile_range: str | None = None,
     gsd_base: float = 1024.0,
@@ -710,6 +784,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `string_properties`: See `export_pmtiles()`.
 * `property_min_zooms`: See `export_pmtiles()`.
 * `keep_overview`: Keep the overview file at this path instead of removing it: each feature once, with its source geometry and its geometry at every zoom. Its directory must exist.
+* `bake`: Also write a copy of the input with the archive baked in at this path (see `bake()`). Needs a single local input file.
 * `temp_compression`: Compression of the temporary intermediate overview, `"lz4"` (default) or `"zstd"`. Choose the codec for your temporary storage. No effect with `keep_overview`, whose file is always ZSTD.
 * `tile_range`: See `export_pmtiles()`.
 * `gsd_base`: See `overview()`.
@@ -1148,6 +1223,32 @@ class DecodeReport(TypedDict):
 * `layers`: MVT layers read, after the layer filter, sorted.
 * `zoom_range`: Coarsest and finest zoom written, or `None` when no feature matched the filters.
 * `elapsed_secs`: Wall-clock seconds.
+
+### `BakeReport`
+
+What `bake()` or `strip()` wrote.
+
+```python
+class BakeReport(TypedDict):
+    archive: BakedArchive
+    output_bytes: int
+```
+
+* `archive`: The archive baked in, or removed.
+* `output_bytes`: The output file's size in bytes.
+
+### `BakedArchive`
+
+Where a baked archive sits in its GeoParquet file.
+
+```python
+class BakedArchive(TypedDict):
+    offset: int
+    length: int
+```
+
+* `offset`: The archive's first byte, from the start of the file.
+* `length`: The archive's size in bytes.
 
 ### `ValidationReport`
 

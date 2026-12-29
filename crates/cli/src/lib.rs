@@ -93,6 +93,13 @@ enum Command {
     ExportPmtiles(Box<ExportPmtilesArgs>),
     /// Decode a PMTiles vector-tile archive back to GeoParquet.
     Decode(DecodeArgs),
+    /// Bake a PMTiles archive into a GeoParquet file, or strip it back out.
+    ///
+    /// The archive goes between the data and the footer, and the footer
+    /// gains a `geo:pmtiles` entry that points at it. Parquet readers see
+    /// the original GeoParquet; `serve`, `stats`, `decode` and `merge` read
+    /// the tiles. `--strip` gives back the original file.
+    Bake(BakeArgs),
     /// Report per-zoom tile sizes and optional per-layer stats for a PMTiles archive.
     Stats(StatsArgs),
     /// Build one archive from several inputs, each owning a zoom range.
@@ -303,6 +310,31 @@ struct DecodeArgs {
     /// can point at `overview`/`tiles` instead of clap's generic message.
     #[arg(long, value_name = "PATH", hide = true)]
     files_from: Option<PathBuf>,
+}
+
+/// Arguments for `tylertoo bake`.
+#[derive(Parser, Debug)]
+struct BakeArgs {
+    /// GeoParquet file to bake the archive into, or with `--strip`, a
+    /// baked file.
+    #[arg(value_name = "GEOPARQUET")]
+    input: PathBuf,
+
+    /// PMTiles archive to bake. Omit it with `--strip`.
+    #[arg(value_name = "ARCHIVE", required_unless_present = "strip")]
+    archive: Option<PathBuf>,
+
+    /// Output GeoParquet file. With `--force` it may be the input itself.
+    #[arg(short, long, value_name = "OUTPUT")]
+    output: PathBuf,
+
+    /// Give back the original file by removing the baked archive.
+    #[arg(long, conflicts_with = "archive")]
+    strip: bool,
+
+    /// Overwrite the output if it exists, but never ARCHIVE.
+    #[arg(short, long)]
+    force: bool,
 }
 
 /// Arguments for `tylertoo shard-plan`, step 0 of a sharded build.
@@ -522,6 +554,7 @@ where
         Command::Validate(args) => run_validate(args),
         Command::ExportPmtiles(args) => run_export_pmtiles(*args),
         Command::Decode(args) => run_decode(args),
+        Command::Bake(args) => run_bake(&args),
         Command::Stats(args) => run_stats(args),
         Command::Pyramid(args) => run_pyramid(*args),
         Command::Merge(args) => run_merge(args),
@@ -1238,6 +1271,9 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     // #433/#779: the whole configuration is checked before the convert,
     // which on a large input runs for minutes before the export would
     // otherwise refuse a knob; core re-checks inside the facade.
+    if let Some(bake) = &tiles_options.bake {
+        config::check_output(bake, OutputKind::GeoParquet, args.force)?;
+    }
     resolve_tiles_job(&args, &spec, &mut tiles_options)?;
     let squares = makes_placeholder_squares(&tiles_options.convert);
     if let Some(sharded) = sharded {
@@ -1334,6 +1370,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
             TilesOutcome::Layered(report) => {
                 let name = output.file_name().unwrap_or_default().to_string_lossy();
                 print_layered(&report, &spec.label(), &name);
+                say_baked(tiles_options.bake.as_deref());
                 if let Some(report_path) = &args.report {
                     write_report(report_path, &*report)?;
                 }
@@ -1407,6 +1444,8 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         }
     }
 
+    say_baked(tiles_options.bake.as_deref());
+
     // The combined report so the one-step run captures both halves the
     // two-step chain would write (`overview --report` + `export-pmtiles
     // --report`). Core owns its shape ({"convert", "export"}).
@@ -1415,6 +1454,12 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn say_baked(bake: Option<&Path>) {
+    if let Some(bake) = bake {
+        say!("✓ Baked the archive into {}", redact_path(bake));
+    }
 }
 
 /// The `tiles --layer-column` summary (#821): a line per layer, then totals.
@@ -2020,6 +2065,33 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     Ok(())
 }
 
+/// Run `tylertoo bake`, and `bake --strip`.
+fn run_bake(args: &BakeArgs) -> Result<()> {
+    let roles = PathRoles::default()
+        .reads("ARCHIVE", &args.archive)
+        .writes("--output", [&args.output]);
+    check_paths(roles, None)?;
+    config::check_output(&args.output, OutputKind::GeoParquet, args.force)?;
+    require_single_local_file(&args.input, "bake")?;
+    let report = match &args.archive {
+        Some(archive) if !args.strip => {
+            require_single_local_file(archive, "bake")?;
+            tylertoo_core::bake(&args.input, archive, &args.output)?
+        }
+        _ => tylertoo_core::strip(&args.input, &args.output)?,
+    };
+    let verb = if args.strip { "Stripped" } else { "Baked" };
+    say!(
+        "✓ {verb} {} → {} ({} archive at byte {}, {} written)",
+        redact_path(&args.input),
+        redact_path(&args.output),
+        HumanBytes(report.archive.length),
+        format_number(report.archive.offset),
+        HumanBytes(report.output_bytes)
+    );
+    Ok(())
+}
+
 /// Run `tylertoo decode`: PMTiles → GeoParquet (thin facade over
 /// `tylertoo_core::internal::decode::decode_pmtiles`).
 fn run_decode(args: DecodeArgs) -> Result<()> {
@@ -2098,14 +2170,20 @@ fn run_stats(args: StatsArgs) -> Result<()> {
 
     let archive = ArchiveIndex::open(&args.archive).map_err(|e| {
         // `ArchiveIndex` reports read failures as "Failed to read PMTiles:
-        // ..."; for a file that is not an archive at all, say so plainly.
-        let not_pmtiles = std::fs::File::open(&args.archive)
-            .and_then(|mut f| {
-                let mut magic = [0u8; 7];
-                std::io::Read::read_exact(&mut f, &mut magic).map(|()| magic != *b"PMTiles")
-            })
-            .unwrap_or(args.archive.is_file());
-        if not_pmtiles {
+        // ..."; for a file that is not an archive at all, say so plainly. A
+        // Parquet file may carry one baked in, and the error says why not.
+        let magic = std::fs::File::open(&args.archive).and_then(|mut f| {
+            let mut magic = [0u8; 7];
+            std::io::Read::read_exact(&mut f, &mut magic).map(|()| magic)
+        });
+        let parquet = magic.as_ref().is_ok_and(|m| m[..4] == *b"PAR1");
+        let not_pmtiles = magic.map_or(args.archive.is_file(), |m| m != *b"PMTiles");
+        if parquet {
+            anyhow::anyhow!(
+                "{} is not a PMTiles v3 archive: {e}",
+                redact_path(&args.archive)
+            )
+        } else if not_pmtiles {
             anyhow::anyhow!(
                 "{} is not a PMTiles v3 archive (missing the PMTiles magic): {e}",
                 redact_path(&args.archive)
@@ -2251,6 +2329,7 @@ mod tests {
         "description",
         "attribution",
         "report",
+        "bake",
         "force",
         "files-from",
         "shard",
@@ -3194,6 +3273,7 @@ mod tests {
             ),
             (&["--report", "r.json"][..], "--report"),
             (&["--keep-overview", "o.parquet"][..], "--keep-overview"),
+            (&["--bake", "b.parquet"][..], "--bake"),
             (&["--tile-range", "21..40"][..], "--tile-range"),
             (&["--force"][..], "--force"),
         ] {

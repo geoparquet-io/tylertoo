@@ -349,6 +349,12 @@ pub struct TilesOptions {
     #[cfg_attr(feature = "cli", arg(long, value_name = "PATH"))]
     #[cfg_attr(feature = "cli", arg(help = "Save the overview GeoParquet to PATH: each feature once, with its source geometry and its geometry at every zoom. Does not change the PMTiles output", long_help = None))]
     pub keep_overview: Option<PathBuf>,
+    /// Also write a copy of the input GeoParquet with the archive baked in
+    /// (`geo:pmtiles`) at this path, so one file serves both analysis and
+    /// the map. Needs a single local input file; see [`crate::bake`].
+    #[cfg_attr(feature = "cli", arg(long, value_name = "PATH"))]
+    #[cfg_attr(feature = "cli", arg(help = "Also write a copy of the input GeoParquet with the PMTiles archive baked in to PATH. Parquet readers see the original file; `serve`, `stats` and `decode` read the tiles. Needs a single local input file", long_help = None))]
+    pub bake: Option<PathBuf>,
     /// The codec of the temporary intermediate overview. Default
     /// [`OverviewCodec::Lz4`]. [`OverviewCodec::Zstd`] suits a host short of temp
     /// disk or on a slow disk. No effect with [`TilesOptions::keep_overview`],
@@ -379,6 +385,7 @@ with_setters!(TilesOptions {
     with_layer_name => layer_name: Option<String>,
     with_layer_column => layer_column: Option<String>,
     with_keep_overview => keep_overview: Option<PathBuf>,
+    with_bake => bake: Option<PathBuf>,
     with_temp_compression => temp_compression: OverviewCodec,
     with_shard => shard: Option<TilesShard>,
     with_cell_bands => cell_bands: Vec<CellBand>,
@@ -400,6 +407,7 @@ impl Default for TilesOptions {
             layer_name: None,
             layer_column: None,
             keep_overview: None,
+            bake: None,
             temp_compression: OverviewCodec::Lz4,
             shard: None,
             cell_bands: Vec::new(),
@@ -544,7 +552,8 @@ impl TilesOptions {
         }
         if let Some(output) = output {
             roles = (roles.archive("OUTPUT", output))
-                .writes("--keep-overview", self.keep_overview.as_ref());
+                .writes("--keep-overview", self.keep_overview.as_ref())
+                .writes("--bake", self.bake.as_ref());
         }
         roles
     }
@@ -586,6 +595,7 @@ impl TilesOptions {
             layer_name,
             layer_column: _,
             keep_overview,
+            bake,
             temp_compression,
             shard: _,
             cell_bands: _,
@@ -669,6 +679,7 @@ impl TilesOptions {
                 *temp_compression != TilesOptions::default().temp_compression,
             ),
             ("--keep-overview", keep_overview.is_some()),
+            ("--bake", bake.is_some()),
             ("--tile-range", tile_range.is_some()),
         ]
         .into_iter()
@@ -757,6 +768,9 @@ impl TilesOptions {
             self.check_layer_column(column)?;
         }
         check_keep_overview(self.keep_overview.as_deref())?;
+        if self.bake.is_some() && self.shard.is_some() {
+            return Err(ConfigError::BakeSharded.into());
+        }
         // #386/#443: the property selection is applied at convert, so an
         // excluded column is already gone from the intermediate before export
         // would sort or id by it. An included `level_` may be an overview's
@@ -1176,6 +1190,9 @@ pub enum TilesError {
     /// The [`TilesOptions::layer_column`] split failed (#821).
     #[error(transparent)]
     LayerColumn(#[from] super::layer_column::LayerColumnError),
+    /// Baking the archive into the input ([`TilesOptions::bake`]) failed.
+    #[error(transparent)]
+    Bake(#[from] crate::baked::BakeError),
     /// One layer of a [`TilesOptions::layer_column`] run failed.
     #[error("layer {layer:?}: {source}")]
     #[non_exhaustive]
@@ -1225,6 +1242,7 @@ impl crate::error::Classify for TilesError {
             TilesError::LayerColumn(e) => e.kind(),
             TilesError::Layer { source, .. } | TilesError::CellBand { source, .. } => source.kind(),
             TilesError::Merge(e) => e.kind(),
+            TilesError::Bake(e) => e.kind(),
             TilesError::Sharded(e) => e.kind(),
             TilesError::MergeShards(e) => e.kind(),
             TilesError::Shard(
@@ -1539,6 +1557,24 @@ pub fn convert_to_pmtiles_observed(
     Ok(outcome)
 }
 
+/// The GeoParquet file a [`TilesOptions::bake`] copy is made from. Whatever
+/// would fail the bake is refused here, before the tiling.
+fn bake_source<'a>(input: &'a TilesInput, target: &Path) -> Result<&'a Path, TilesError> {
+    let (path, one) = match input {
+        TilesInput::Path(p) => (p, ConvertSource::may_be_one_local_file(p)),
+        TilesInput::Manifest(p) | TilesInput::ManifestIn { manifest: p, .. } => (p, false),
+    };
+    if !one {
+        return Err(ConfigError::BakeNeedsLocalFile {
+            input: path.clone(),
+        }
+        .into());
+    }
+    crate::atomic_output::check_writable(target)?;
+    crate::baked::check_input(path)?;
+    Ok(path)
+}
+
 /// [`convert_to_pmtiles_observed`] for one job of a build, whose merge says
 /// what the size limit cost all of them.
 fn convert_to_pmtiles_unsummed(
@@ -1550,6 +1586,9 @@ fn convert_to_pmtiles_unsummed(
     let options = &*options.settled();
     let config = options.validate()?;
     options.path_roles(input, Some(output)).check()?;
+    let bake = (options.bake.as_deref())
+        .map(|target| Ok::<_, TilesError>((bake_source(input, target)?, target)))
+        .transpose()?;
     let policy = options.convert.row_group_size_policy;
     if options.keep_overview.is_none() && policy != super::writer::RowGroupSizePolicy::default() {
         log::info!(
@@ -1557,14 +1596,18 @@ fn convert_to_pmtiles_unsummed(
             policy.as_str()
         );
     }
-    if options.layer_column.is_some() {
+    let outcome = if options.layer_column.is_some() {
         super::layer_column::convert_by_layer(input, output, options)
     } else if !options.cell_bands.is_empty() {
         convert_with_cells(input, || input.source(), output, options, observer)
     } else {
         let run = crate::diagnostics::Diagnostics::default();
         convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
+    }?;
+    if let Some((source, target)) = bake {
+        crate::baked::bake(source, output, target)?;
     }
+    Ok(outcome)
 }
 
 /// The facade over `open`'s source (the test seam: [`TilesInput::source`]

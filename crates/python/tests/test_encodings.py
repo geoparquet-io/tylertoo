@@ -103,7 +103,27 @@ def table(geometry: Any, text: Any, raw: Any, **how: Any) -> Any:
     return pa.Table.from_arrays(columns, schema=schema)
 
 
-def convert(source: Any, options: dict[str, Any], **layout: Any) -> Any:
+def _check_baked(source: Path, archive: Path, options: dict[str, Any]) -> None:
+    """With its archive baked in, `source` reads as both, and strips back."""
+    folder = source.parent / "baked"
+    folder.mkdir()
+    # The same stem, which names the layer.
+    baked, again, plain = (folder / n for n in ("in.parquet", "again", "plain"))
+    tylertoo.bake(str(source), str(archive), str(baked))
+    tylertoo.convert(str(baked), str(again), **options)
+    assert again.read_bytes() == archive.read_bytes()
+    assert tylertoo.stats(str(baked)) == tylertoo.stats(str(archive))
+    decoded = [folder / "ours", folder / "theirs"]
+    for one, out in zip((baked, archive), decoded, strict=True):
+        tylertoo.decode(str(one), str(out))
+    assert decoded[0].read_bytes() == decoded[1].read_bytes()
+    tylertoo.strip(str(baked), str(plain))
+    assert plain.read_bytes() == source.read_bytes()
+
+
+def convert(
+    source: Any, options: dict[str, Any], baked: bool = False, **layout: Any
+) -> Any:
     """The tiles, metadata and skipped columns of `source`."""
     with tempfile.TemporaryDirectory() as tmp:
         given, out = Path(tmp) / "in.parquet", Path(tmp) / "out.pmtiles"
@@ -120,6 +140,8 @@ def convert(source: Any, options: dict[str, Any], **layout: Any) -> Any:
         }
         report = tylertoo.convert(str(given), str(out), **known, **options)
         archive = tiles.read_archive(out.read_bytes(), decode=False)
+        if baked:
+            _check_baked(given, out, {**known, **options})
     parts: Any = report.get("layers", [report])
     skipped = [
         [column["name"] for column in part["export"]["skipped_property_columns"]]
@@ -222,7 +244,8 @@ def test_every_layout_draws_the_same_tiles(
     files: tuple[Any, Any, dict[str, Any]], sink: dict[str, Any]
 ) -> None:
     canonical, other, layout = files
-    assert convert(other, sink, **layout) == convert(canonical, sink)
+    drawn = convert(other, sink, baked=True, **layout)
+    assert drawn == convert(canonical, sink)
 
 
 _POINTS = [sg.Point(1, 2), sg.Point(3, 4)]
