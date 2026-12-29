@@ -100,6 +100,45 @@ pub enum ConfigError {
         /// The output path.
         path: PathBuf,
     },
+    /// The run would write over a file that it reads, or write one file
+    /// twice. No option permits it.
+    #[error(
+        "{option} {} is the same file as {other} {}: {}. Give {option} another path",
+        path.display(),
+        other_path.display(),
+        if *read { "the run reads it, and would overwrite it" } else { "one would overwrite the other" }
+    )]
+    #[non_exhaustive]
+    PathOverwritten {
+        /// The option that names the file to write.
+        option: &'static str,
+        /// Its path.
+        path: Box<std::path::Path>,
+        /// The other option.
+        other: &'static str,
+        /// Its path to the same file.
+        other_path: Box<std::path::Path>,
+        /// Whether `other` is read.
+        read: bool,
+    },
+    /// A file is in a directory whose files the run replaces or removes.
+    #[error(
+        "{option} {} is among the files of {owner} {}, which the run replaces or removes. Give \
+         {option} another path",
+        path.display(),
+        dir.display()
+    )]
+    #[non_exhaustive]
+    PathInDirectory {
+        /// The option that names the file.
+        option: &'static str,
+        /// Its path.
+        path: Box<std::path::Path>,
+        /// The option that names the directory.
+        owner: &'static str,
+        /// The directory.
+        dir: Box<std::path::Path>,
+    },
     /// The output cannot be created (#452): a missing or read-only directory.
     #[error(transparent)]
     Output(#[from] crate::atomic_output::OutputNotWritable),

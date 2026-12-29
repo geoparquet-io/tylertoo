@@ -40,6 +40,7 @@ use super::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use super::writer::{OverviewCodec, WriterError};
 use crate::error::Classify;
 use crate::input_set::ConvertSource;
+use crate::path_roles::PathRoles;
 use crate::shard::{ShardRole, TileRange};
 
 /// The CLI's finest zoom where automatic zoom selection does not apply.
@@ -519,6 +520,33 @@ impl TilesOptions {
     #[doc(hidden)]
     pub fn validate(&self) -> Result<super::config::ValidatedConfig<'_, Self>, TilesError> {
         super::config::validate_tiles(self)
+    }
+
+    /// What a run of `input` to `output` (`None`: a plan-only run) reads and
+    /// writes under these options.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn path_roles(&self, input: &TilesInput, output: Option<&Path>) -> PathRoles {
+        let convert = &self.convert;
+        let bound = self.shard.as_ref().and_then(|job| job.binding.as_ref());
+        let mut roles =
+            (convert.path_roles().input(input)).reads("--shard-plan", bound.map(|b| &b.path));
+        // A layered run's plan is a directory (#839).
+        if self.layer_column.is_some() {
+            for (option, dir) in [
+                ("--save-plan", &convert.save_plan),
+                ("--plan", &convert.plan),
+            ] {
+                if let Some(dir) = dir {
+                    roles = roles.owns(option, dir, super::layer_column::is_plan_entry);
+                }
+            }
+        }
+        if let Some(output) = output {
+            roles = (roles.archive("OUTPUT", output))
+                .writes("--keep-overview", self.keep_overview.as_ref());
+        }
+        roles
     }
 
     pub(crate) fn check(&self) -> Result<(), TilesError> {
@@ -1239,6 +1267,7 @@ fn check_kept_columns(
 pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanReport, TilesError> {
     let options = options.settled();
     options.validate_for(Run::PlanOnly)?;
+    options.path_roles(input, None).check()?;
     // #332: the plan is the feature zooms'; cells keep no plan state.
     let source = input.source().map_err(TilesError::Convert)?;
     let options = with_first_names(&source, &options)?;
@@ -1465,6 +1494,7 @@ fn convert_to_pmtiles_unsummed(
 ) -> Result<TilesOutcome, TilesError> {
     let options = &*options.settled();
     let config = options.validate()?;
+    options.path_roles(input, Some(output)).check()?;
     let policy = options.convert.row_group_size_policy;
     if options.keep_overview.is_none() && policy != super::writer::RowGroupSizePolicy::default() {
         log::info!(

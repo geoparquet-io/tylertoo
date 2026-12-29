@@ -32,6 +32,7 @@ use crate::overview::cells::{check_source_columns, CellBand};
 use crate::overview::layer_column::Layers;
 use crate::overview::plan_state::{Fingerprint, SelectionRule};
 use crate::overview::stream::check_pass1_columns;
+use crate::path_roles::PathRoles;
 use crate::shard::{ShardPlan, ShardRole};
 
 const BUILD: &str = "build.json";
@@ -57,6 +58,36 @@ pub struct ShardedOptions {
     pub pivot_zoom: u8,
     /// The build directory. `None`: the output path plus `.build`.
     pub dir: Option<PathBuf>,
+}
+
+impl ShardedOptions {
+    /// The build directory of a build of `output`.
+    fn dir_of(&self, output: &Path) -> PathBuf {
+        self.dir.clone().unwrap_or_else(|| {
+            let mut dir = output.as_os_str().to_owned();
+            dir.push(".build");
+            dir.into()
+        })
+    }
+}
+
+/// What a sharded build reads and writes: [`TilesOptions::path_roles`], and
+/// its directory, which it removes at the end.
+#[must_use]
+pub fn path_roles(
+    input: &TilesInput,
+    output: &Path,
+    options: &TilesOptions,
+    sharded: &ShardedOptions,
+) -> PathRoles {
+    let option = if sharded.dir.is_some() {
+        "--shard-dir"
+    } else {
+        "--shards"
+    };
+    options
+        .path_roles(input, Some(output))
+        .owns(option, &sharded.dir_of(output), |_| true)
 }
 
 /// Why a sharded build did not finish.
@@ -485,24 +516,9 @@ pub fn prepare(
     crate::atomic_output::check_writable(output)?;
     let mut options = options.settled().into_owned();
     options.validate()?;
-    let dir = sharded.dir.clone().unwrap_or_else(|| {
-        let mut dir = output.as_os_str().to_owned();
-        dir.push(".build");
-        dir.into()
-    });
-    let dir = absolute(&dir);
+    path_roles(input, output, &options, sharded).check()?;
+    let dir = absolute(&sharded.dir_of(output));
     let output = absolute(output);
-    // Neither need exist yet, but what holds it must.
-    let real = |path: &Path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
-    let real_dir = dir.canonicalize().ok().or_else(|| real(&dir));
-    if let (Some(real_dir), Some(output)) = (real_dir, real(&output)) {
-        if output.starts_with(real_dir) {
-            return Err(refused(
-                &dir,
-                "the output is it or is inside it, and the build removes it at the end",
-            ));
-        }
-    }
     if options.layer_column.is_none() && options.layer_name.is_none() {
         options.layer_name = Some(input.derive_layer_name());
     }

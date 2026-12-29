@@ -312,3 +312,42 @@ def test_a_saved_plan_replays_the_clusters(
         tylertoo.overview(source, once, save_plan=plan, **options)
         tylertoo.overview(source, replayed, plan=plan, **options)
         assert Path(once).read_bytes() == Path(replayed).read_bytes()
+
+
+def _levels(tmp: Path) -> tuple[str, str, str]:
+    source, levels, archive = (str(tmp / n) for n in ("q", "levels", "a"))
+    Path(source).write_bytes(FIXTURE.read_bytes())
+    tylertoo.overview(source, levels, min_zoom=1, max_zoom=2)
+    tylertoo.convert(source, archive, min_zoom=1, max_zoom=2)
+    return source, levels, archive
+
+
+def test_a_run_never_writes_over_its_input(tmp_path: Path) -> None:
+    """However the path is spelled, for each function that writes a file."""
+    q, levels, archive = _levels(tmp_path)
+    link, hard = tmp_path / "link", tmp_path / "hard"
+    out = str(tmp_path / "out")
+    calls: list[tuple[str, Callable[[str], Any]]] = [
+        (q, lambda p: tylertoo.convert(q, p)),
+        (q, lambda p: tylertoo.convert(q, p, shards=2)),
+        (q, lambda p: tylertoo.convert(q, out, keep_overview=p)),
+        (q, lambda p: tylertoo.convert(q, out, save_plan=p)),
+        (q, lambda p: tylertoo.overview(q, p)),
+        (q, lambda p: tylertoo.overview([q], p)),
+        (q, lambda p: tylertoo.overview(q, out, save_plan=p)),
+        (levels, lambda p: tylertoo.export_pmtiles(levels, p)),
+        (archive, lambda p: tylertoo.decode(archive, p)),
+        (archive, lambda p: tylertoo.pyramid([f"1-2:{archive}"], p)),
+        (q, lambda p: tylertoo.pyramid([f"1-2:{q}"], p)),
+    ]
+    for source, call in calls:
+        for spelling in (link, hard):
+            spelling.unlink(missing_ok=True)
+        link.symlink_to(source)
+        hard.hardlink_to(source)
+        before = Path(source).read_bytes()
+        for path in (source, f"{tmp_path}/./{Path(source).name}", str(link), str(hard)):
+            with pytest.raises(tylertoo.ConfigError, match="is the same file as"):
+                call(path)
+            assert Path(source).read_bytes() == before
+    assert not Path(out).exists()

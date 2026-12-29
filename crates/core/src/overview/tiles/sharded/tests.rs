@@ -625,13 +625,20 @@ fn a_directory_with_other_files_or_the_output_is_refused() {
     assert!(e.contains(".tylertoo-overview-x"), "{e}");
     std::fs::remove_dir(&other).unwrap();
     let inside = dir.join("shard-0001.pmtiles");
-    let e = directory_refusal(prepare(&run.input(), &inside, &run.options, &sharded));
-    assert!(e.contains("the output is it or is inside it"), "{e}");
+    let refused = |output: &Path| {
+        let e = prepare(&run.input(), output, &run.options, &sharded).unwrap_err();
+        assert_eq!(
+            crate::error::Classify::kind(&e),
+            crate::error::ErrorKind::Usage
+        );
+        let e = e.to_string();
+        assert!(e.contains("OUTPUT") && e.contains("--shard-dir"), "{e}");
+    };
+    refused(&inside);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
     std::fs::remove_dir(&dir).unwrap();
-    let e = directory_refusal(prepare(&run.input(), &dir, &run.options, &sharded));
-    assert!(e.contains("the output is it"), "{e}");
+    refused(&dir);
     assert!(!dir.exists());
 }
 

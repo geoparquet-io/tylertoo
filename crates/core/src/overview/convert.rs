@@ -1455,6 +1455,21 @@ impl ConvertOptions {
         super::config::validate_convert(self)
     }
 
+    /// What these options have a run read and write, but for its input and
+    /// output.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn path_roles(&self) -> crate::path_roles::PathRoles {
+        let mask = match &self.mask {
+            Some(super::mask::MaskSource::Path(path)) => Some(path),
+            _ => None,
+        };
+        crate::path_roles::PathRoles::default()
+            .reads("--mask", mask)
+            .reads("--plan", self.plan.as_ref())
+            .writes("--save-plan", self.save_plan.as_ref())
+    }
+
     pub(super) fn check_finite_numbers(&self) -> Result<(), ConvertError> {
         for (name, value) in [
             ("gsd-base", self.gsd_base),
@@ -3518,6 +3533,7 @@ pub(super) fn write_convert_plan_recorded(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<PlanReport, ConvertError> {
     options.validate()?;
+    options.path_roles().source(source).check()?;
     source.record_diagnostics(diagnostics);
 
     // The plan IS the output: without a target there is nothing for this run
@@ -4674,6 +4690,9 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     archive: (Option<&Path>, Option<&mut super::export::ScanTally>),
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
+    (options.path_roles().source(source))
+        .writes("OUTPUT", [output_path])
+        .check()?;
     // Before the normalization, which may open the input.
     crate::atomic_output::check_writable(output_path)?;
     let options = &normalize_convert_options(source, options, diagnostics)?;

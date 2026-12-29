@@ -2088,6 +2088,10 @@ fn export_pmtiles_validated(
     preflight_profile_json_path(diagnostics);
     // #433: the knobs that need no file (`extent`, `tile_buffer`) are checked
     // before any I/O, so a bad value fails here rather than after the open.
+    crate::path_roles::PathRoles::default()
+        .reads("INPUT", [input_path.as_ref()])
+        .archive("OUTPUT", output_path.as_ref())
+        .check()?;
     // #452: and the output, before the input is opened.
     crate::atomic_output::check_writable(output_path.as_ref())?;
     let start = Instant::now();

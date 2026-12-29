@@ -2197,6 +2197,16 @@ impl PyramidOptions {
     }
 }
 
+/// What a pyramid of `bands` reads and writes.
+#[must_use]
+pub fn path_roles(bands: &[Band], output: &Path) -> crate::path_roles::PathRoles {
+    let roles = crate::path_roles::PathRoles::default().archive("OUTPUT", output);
+    bands.iter().fold(roles, |roles, band| {
+        let input = crate::TilesInput::Path(band.input.clone());
+        roles.input_of("--band", &input)
+    })
+}
+
 /// Build a pyramid in one shot: tile every GeoParquet band into its own zoom
 /// range, then merge the results with any already-tiled bands (#345).
 ///
@@ -2243,6 +2253,7 @@ fn build_pyramid_validated(
     // tiling below where a late band's bad input would only surface after
     // every earlier band had already converted.
     validate_bands_with_diagnostics(bands, diagnostics)?;
+    path_roles(bands, output).check()?;
     // #452: the archive is created only after every band is tiled and
     // merged; an unwritable output must not cost all of that first.
     crate::atomic_output::check_writable(output)?;
@@ -3369,6 +3380,7 @@ pub fn merge_bands_with_options(
 ) -> Result<PyramidReport, PyramidError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default();
     validate_bands_with_diagnostics(bands, diagnostics)?;
+    path_roles(bands, output).check()?;
     crate::atomic_output::check_writable(output)?;
     merge_prepared_bands(bands, output, options, diagnostics, None, &[])
 }

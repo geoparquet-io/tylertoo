@@ -302,12 +302,6 @@ impl<const FULL: bool> FromArgMatches for ConvertArgs<FULL> {
 }
 
 impl<const FULL: bool> ConvertArgs<FULL> {
-    pub fn plan_paths(&self) -> impl Iterator<Item = &std::path::Path> {
-        self.save_plan
-            .as_deref()
-            .into_iter()
-            .chain(self.plan.as_deref())
-    }
     /// Build core options from the explicitly supplied flags.
     ///
     ///

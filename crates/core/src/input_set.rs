@@ -645,6 +645,25 @@ impl ConvertSource {
         )))
     }
 
+    /// The local path `input` spells, or `None` for a remote URL.
+    pub(crate) fn local_path(input: &Path) -> Option<PathBuf> {
+        let Some((scheme, spelled)) = input.to_str().and_then(|s| Some((url_scheme(s)?, s))) else {
+            return Some(input.to_path_buf());
+        };
+        (scheme.eq_ignore_ascii_case("file")).then(|| spelled[scheme.len() + 3..].into())
+    }
+
+    /// The local files that [`Self::resolve_path`] would find for a directory
+    /// or a glob. None if they cannot be listed, which the run itself reports.
+    pub(crate) fn local_files(input: &Path) -> Vec<PathBuf> {
+        match input.to_str() {
+            Some(s) if url_scheme(s).is_some() || input.is_file() => Vec::new(),
+            _ if input.is_dir() => list_parquet_files(input).unwrap_or_default(),
+            Some(s) if has_glob_meta(s) => expand_glob(s).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     /// `Single` for one file, `Multi` for several, a clear error for none.
     fn from_local_files(input: &str, files: Vec<PathBuf>) -> Result<Self, InputError> {
         Self::from_parts(input, files.into_iter().map(InputSource::Local).collect())

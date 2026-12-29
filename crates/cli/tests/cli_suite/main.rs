@@ -10,6 +10,7 @@ mod facade_commands;
 mod fixture;
 mod mlt_output;
 mod output_guards;
+mod path_roles;
 mod polygon_repair;
 mod presigned_http;
 mod profile_json_dump;

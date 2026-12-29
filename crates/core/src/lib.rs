@@ -133,6 +133,7 @@ mod merge;
 mod mvt;
 mod overview;
 mod owner_map;
+mod path_roles;
 mod pmtiles_metadata;
 mod pmtiles_writer;
 mod pyramid;
@@ -299,6 +300,9 @@ pub mod internal {
     pub mod overview {
         pub use crate::overview::*;
     }
+    pub mod path_roles {
+        pub use crate::path_roles::*;
+    }
     pub mod pmtiles_writer {
         pub use crate::pmtiles_writer::*;
     }
@@ -385,6 +389,10 @@ pub enum Error {
     /// The output cannot be written (#452: checked before any work).
     #[error(transparent)]
     Output(#[from] atomic_output::OutputNotWritable),
+
+    /// A path or an option refused before any work.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
 }
 
 // Not `#[from]`: the inner error's message is already in this one's, so it
@@ -414,7 +422,7 @@ impl Error {
 impl error::Classify for Error {
     fn kind(&self) -> error::ErrorKind {
         match self {
-            Error::InvalidConfig(_) => error::ErrorKind::Usage,
+            Error::InvalidConfig(_) | Error::Config(_) => error::ErrorKind::Usage,
             Error::At { error, .. } => error.kind(),
             _ => error::fallback_kind(self),
         }
