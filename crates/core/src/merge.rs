@@ -83,6 +83,10 @@ pub struct MergeOptions {
     /// ([`MergeReport::metadata_conflicts`]), and every input's attribution
     /// credit is kept, joined with `" | "`.
     pub metadata: TilesetMetadata,
+    /// The zooms of the build whose jobs wrote the inputs. Every layer
+    /// declares them, as in an unsharded build, and an input without tiles is
+    /// expected. `None` declares what the inputs with tiles do.
+    pub build_zooms: Option<(u8, u8)>,
 }
 
 /// What a [`merge_shards`] run produced.
@@ -98,7 +102,8 @@ pub struct MergeReport {
     /// shards must yield the same per-zoom counts as tiling the whole input
     /// in one pass.
     pub per_zoom_tile_counts: BTreeMap<u8, u64>,
-    /// The union of the tile-holding inputs' *declared* zoom ranges -- each
+    /// The union of [`MergeOptions::build_zooms`] and the tile-holding inputs'
+    /// *declared* zoom ranges -- each
     /// input's header range widened by its own `vector_layers`
     /// minzoom/maxzoom -- not of the zooms that happened to hold tiles. An
     /// input with no usable `vector_layers` still contributes its header.
@@ -198,7 +203,7 @@ pub fn merge_shards(
     for idx in &indexes {
         let tiles = idx.tile_id_range().map_err(|e| at(idx, e))?.is_some();
         has_tiles.push(tiles);
-        if !tiles {
+        if !tiles && options.build_zooms.is_none() {
             log::warn!(
                 "{}: holds no tiles; it is excluded from the merged archive's zoom range and \
                  layer declarations (an empty archive's header reads as the writer's z0..z0 \
@@ -217,11 +222,18 @@ pub fn merge_shards(
     // checked again when the archive is assembled.)
     let InputMetadata {
         mut layers,
-        declared,
+        mut declared,
         publication,
         without_metadata: inputs_without_metadata,
         uncounted,
     } = read_input_metadata(&indexes, &has_tiles, &options.metadata)?;
+    if let Some((min, max)) = options.build_zooms {
+        for layer in &mut layers {
+            layer.minzoom = layer.minzoom.min(min);
+            layer.maxzoom = layer.maxzoom.max(max);
+        }
+        declared = declared.map(|(a, b)| (a.min(min), b.max(max)));
+    }
 
     let mut writer = match &options.work_dir {
         Some(dir) => StreamingPmtilesWriter::with_temp_dir(tile_compression, dir.clone()),
@@ -237,7 +249,7 @@ pub fn merge_shards(
 
     let mut inputs_without_bounds = Vec::new();
     let mut union: Option<TileBounds> = None;
-    for idx in &indexes {
+    for (idx, tiles) in indexes.iter().zip(&has_tiles) {
         match idx.bounds() {
             Some(b) => match union.as_mut() {
                 Some(u) => u.expand(&b),
@@ -248,10 +260,12 @@ pub fn merge_shards(
             // visibly wrong.
             None => {
                 let label = idx.path().display().to_string();
-                log::warn!(
-                    "{label}: header carries no usable bounds; it is excluded from the merged \
-                     archive's bounds"
-                );
+                if *tiles || options.build_zooms.is_none() {
+                    log::warn!(
+                        "{label}: header carries no usable bounds; it is excluded from the \
+                         merged archive's bounds"
+                    );
+                }
                 inputs_without_bounds.push(label);
             }
         }
@@ -1412,6 +1426,7 @@ mod tests {
             &MergeOptions {
                 work_dir: Some(work_dir.clone()),
                 metadata: TilesetMetadata::new().with_name("Parks"),
+                ..Default::default()
             },
         )
         .unwrap();

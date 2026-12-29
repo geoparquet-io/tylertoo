@@ -326,6 +326,15 @@ fn changed(then: &Fingerprint, now: &Fingerprint) -> Option<String> {
 }
 
 impl Build {
+    /// The zooms it was asked for, those of cells included.
+    fn zooms(&self) -> Option<(u8, u8)> {
+        let LevelPlan::ZoomRange { min_zoom, max_zoom } = self.options.convert.levels else {
+            return None;
+        };
+        let cells = self.cell_bands.iter().map(|band| band.min_zoom);
+        Some((cells.fold(min_zoom, u8::min), max_zoom))
+    }
+
     fn input(&self) -> TilesInput {
         match &self.manifest {
             Some(dir) => TilesInput::ManifestIn {
@@ -620,11 +629,9 @@ impl Prepared {
 
     /// Refuse now what a job of the build would refuse later.
     fn check_jobs(&self) -> Result<(), TilesError> {
-        let LevelPlan::ZoomRange { min_zoom, max_zoom } = self.build.options.convert.levels else {
+        let Some((min_zoom, max_zoom)) = self.build.zooms() else {
             return Ok(());
         };
-        let cells = self.build.cell_bands.iter().map(|band| band.min_zoom);
-        let min_zoom = cells.fold(min_zoom, u8::min);
         if self.cut.pivot_zoom <= min_zoom {
             return Err(ConfigError::PivotAtMinZoom {
                 pivot: self.cut.pivot_zoom,
@@ -910,6 +917,7 @@ impl Prepared {
             &MergeOptions {
                 work_dir: Some(work),
                 metadata: self.build.options.export.metadata.clone(),
+                build_zooms: self.build.zooms(),
             },
         )
         .map_err(|e| TilesError::MergeShards(Box::new(e)))?;

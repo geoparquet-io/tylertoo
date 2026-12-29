@@ -1,7 +1,7 @@
 use super::*;
 use crate::overview::cells::CellSystem;
 use crate::overview::layer_column::shard_tests::write_world;
-use crate::overview::once_shard_tests::tiles;
+use crate::overview::once_shard_tests::{assert_same_declared, assert_tilestats, tiles};
 use crate::overview::pass2_tests::zooms;
 use crate::overview::tiles::convert_to_pmtiles;
 use crate::MemoryProfile;
@@ -71,6 +71,8 @@ impl Run {
             differ.len(),
             whole.len()
         );
+        assert_same_declared(&self.at("whole"), &output);
+        assert_tilestats(&output);
         assert_eq!(merged.tiles_total, whole.len() as u64);
         assert!(!self.at("out.build").exists());
     }
@@ -100,6 +102,33 @@ fn the_jobs_build_the_unsharded_layered_archive() {
     let mut run = Run::new();
     run.options.layer_column = Some("crop".into());
     run.assert_parity();
+    // Joined tiles over the cap.
+    run.options.export.tile_size_limit = Some(300);
+    run.assert_parity();
+}
+
+/// The build declares the zooms it was asked for, though its coarse job, or a
+/// layer of it, draws nothing.
+#[test]
+fn a_coarse_job_without_tiles_leaves_the_declared_zooms() {
+    use crate::overview::testutil::write_input_with_column;
+    for layered in [false, true] {
+        let mut run = Run::new();
+        let squares: Vec<_> = (0..60_u32)
+            .map(|i| {
+                let half = if layered && i % 2 == 0 { 2.0 } else { 0.000_25 };
+                let x = f64::from(i) * 5.0 - 150.0;
+                Some(crate::overview::pass2_tests::square(x, 41.0, half).into())
+            })
+            .collect();
+        let crops = (0..60).map(|i| Some(["wide", "specks"][i % 2]));
+        let crops = std::sync::Arc::new(crops.collect::<arrow_array::StringArray>());
+        write_input_with_column(&run.at("in.parquet"), &squares, "crop", crops, Some(10));
+        run.options.convert = zooms(0, 12);
+        run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Drop;
+        run.options.layer_column = layered.then(|| "crop".into());
+        run.assert_parity();
+    }
 }
 
 #[test]
