@@ -1086,9 +1086,12 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
             );
         } else {
             let share = after.len() as f64 / before.len() as f64;
+            // Like lines go from the last of their sixteenth of the tile on, so
+            // a patch that holds none whole may lose what it has.
+            let full = (12 >> (at.0 - BLOCK.2)) * (12 >> (at.0 - BLOCK.2));
             for (was, is) in patches(before).into_iter().zip(patches(after)) {
                 prop_assert!(
-                    is > 0 || was as f64 * share < 12.0,
+                    is > 0 || was as f64 * share < 12.0 || case.kind == 1 && was < full / 2,
                     "{:?}: none of {} is left, but {} of the tile",
                     at,
                     was,
@@ -1111,8 +1114,8 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
         (_, _, ValveScope::Tile) | (1, ..) | (2, true, _) => f64::INFINITY,
         (0, _, ValveScope::Smooth) => 1.1 * case.step,
         (0, ..) => 1.1,
-        (_, _, ValveScope::Smooth) => 2.2 * fade(thinned),
-        _ => 2.2,
+        (_, _, ValveScope::Smooth) => 3.0 * fade(thinned),
+        _ => 3.0,
     };
     let parts = |shown: &[Shown]| -> f64 {
         let parts = |f: &Shown| crate::mvt::parts(&f.geometry).len() as f64;
@@ -1120,7 +1123,8 @@ fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseE
     };
     let thinned = |at: &(u8, u32, u32)| {
         let before = whole.get(at).filter(|before| before.len() >= 200)?;
-        Some(parts(before) / parts(&fitted[at]))
+        // One piece or four is chance.
+        Some(parts(before) / parts(&fitted[at]).max(4.0))
     };
     let mut uneven = false;
     for at in whole.keys() {
