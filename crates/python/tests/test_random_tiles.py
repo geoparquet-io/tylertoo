@@ -40,14 +40,7 @@ import verify_archive as va  # type: ignore[import-not-found]
 # Bugs the strategies and checks below step around. A fix deletes its line,
 # and nothing else: that turns the random cases on, and an example whose
 # line is left behind fails as XPASS.
-UNFIXED: frozenset[str] = frozenset(
-    [
-        "MultiPoint clipping",
-        "self-crossing polygons",
-        "repeated line points",
-        "tilestats",
-    ]
-)
+UNFIXED: frozenset[str] = frozenset()
 
 ROUNDING = 0.8  # tile units: a point moves at most sqrt(0.5)
 CROSSING = 1.2  # more, for a crossing: it moves with both lines, and is rounded
