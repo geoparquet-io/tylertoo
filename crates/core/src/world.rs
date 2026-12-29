@@ -275,6 +275,26 @@ impl Grid {
     }
 }
 
+impl Grid {
+    /// The cells each point of a multipoint and each member of a collection
+    /// spans, nested ones too, as [`Self::span`] has it for one geometry. A
+    /// geometry of another kind is its one member.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::unpack`].
+    pub(crate) fn member_spans(self, bytes: &[u8]) -> Result<Vec<[i64; 4]>, GridError> {
+        let mut u = Unpacker {
+            grid: self,
+            rest: bytes,
+            at: (0, 0),
+        };
+        let mut spans = Vec::new();
+        u.member_spans(0, &mut spans)?;
+        Ok(spans)
+    }
+}
+
 /// Whether [`Grid::pack`] wrote `bytes` for a point or multipoint.
 pub(crate) fn is_packed_point(bytes: &[u8]) -> bool {
     matches!(bytes.first(), Some(0 | 4))
@@ -526,6 +546,32 @@ impl Unpacker<'_> {
             7 => (0..self.varint()?).try_for_each(|_| self.walk(depth + 1, walked)),
             9 => run(self, 3, false),
             k => Err(GridError::Kind(k)),
+        }
+    }
+
+    /// [`Grid::member_spans`] of the next geometry.
+    fn member_spans(&mut self, depth: usize, out: &mut Vec<[i64; 4]>) -> Result<(), GridError> {
+        match self.rest.split_first() {
+            Some((4, rest)) => {
+                self.rest = rest;
+                for _ in 0..self.vertices()? {
+                    self.next()?;
+                    let (x, y) = self.at;
+                    out.push([x, y, x, y]);
+                }
+                Ok(())
+            }
+            Some((7, _)) if depth > MAX_NESTING_DEPTH => Err(GridError::TooDeep),
+            Some((7, rest)) => {
+                self.rest = rest;
+                (0..self.varint()?).try_for_each(|_| self.member_spans(depth + 1, out))
+            }
+            _ => {
+                let mut walked = (None, false);
+                self.walk(depth, &mut walked)?;
+                out.extend(walked.0);
+                Ok(())
+            }
         }
     }
 

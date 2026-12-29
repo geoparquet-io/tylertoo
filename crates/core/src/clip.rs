@@ -344,16 +344,19 @@ pub fn clip_geometry_simple(
         bounds.lat_max + buffer,
     );
 
-    match geom {
-        Geometry::Point(p) => clip_point(p, &buffered).map(Geometry::Point),
-        Geometry::LineString(ls) => clip_linestring(ls, &buffered, diagnostics),
-        Geometry::Polygon(poly) => clip_polygon(
+    let polygon = |poly: &Polygon<f64>| {
+        clip_polygon(
             poly,
             &buffered,
             assume_simple,
             skip_boundary_fallback,
             diagnostics,
-        ),
+        )
+    };
+    match geom {
+        Geometry::Point(p) => clip_point(p, &buffered).map(Geometry::Point),
+        Geometry::LineString(ls) => clip_linestring(ls, &buffered, diagnostics),
+        Geometry::Polygon(poly) => polygon(poly),
         Geometry::MultiPolygon(mp) => clip_multipolygon(
             mp,
             &buffered,
@@ -363,14 +366,29 @@ pub fn clip_geometry_simple(
         )
         .map(Geometry::MultiPolygon),
         Geometry::MultiLineString(mls) => clip_multilinestring(mls, &buffered, diagnostics),
-        other => {
-            // For other geometry types, use bounding box check
-            if let Some(rect) = other.bounding_rect() {
-                if intersects_bounds(&rect, &buffered) {
-                    return Some(other.clone());
-                }
-            }
-            None
+        Geometry::MultiPoint(points) => {
+            let points = points.0.iter().filter_map(|p| clip_point(p, &buffered));
+            let points: Vec<_> = points.collect();
+            (!points.is_empty()).then(|| Geometry::MultiPoint(points.into()))
+        }
+        Geometry::Line(l) => clip_linestring(&LineString::from(*l), &buffered, diagnostics),
+        Geometry::Rect(r) => polygon(&r.to_polygon()),
+        Geometry::Triangle(t) => polygon(&t.to_polygon()),
+        // By kind, as it is encoded: what its polygons fill, they fill together.
+        Geometry::GeometryCollection(gc) => {
+            let kinds = crate::mvt::flatten_geometry_collection(gc);
+            let clipped = kinds.iter().filter_map(|g| {
+                clip_geometry_simple(
+                    g,
+                    bounds,
+                    buffer,
+                    assume_simple,
+                    skip_boundary_fallback,
+                    diagnostics,
+                )
+            });
+            let clipped: Vec<_> = clipped.collect();
+            (!clipped.is_empty()).then(|| Geometry::GeometryCollection(clipped.into()))
         }
     }
 }

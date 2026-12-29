@@ -101,7 +101,7 @@ pub(super) fn scan_all_levels(
             // predictor's state follows the rows in order, so the scans are
             // identical however rows are grouped.
             // Reused, so that it is not zeroed and copied for every group.
-            let mut boxes: Vec<Option<TileBounds>> = Vec::new();
+            let mut boxes: Vec<Option<RowBox>> = Vec::new();
             let mut input: Vec<u64> = Vec::new();
             let mut size_group = |j: usize, group: Vec<RecordBatch>| {
                 let Some(first) = group.first() else {
@@ -111,7 +111,7 @@ pub(super) fn scan_all_levels(
                 let packed: Vec<&dyn arrow_array::Array> =
                     group.iter().map(|b| b.column(geometry).as_ref()).collect();
                 ExportTimers::time(&timers.scan_decode, || {
-                    file::packed_boxes(&packed, plane, &mut boxes)
+                    file::packed_boxes(&packed, (plane, zooms_ref[j]), &mut boxes)
                 })?;
                 if let Some(vd) = vd.as_deref_mut() {
                     let mut at = 0;
@@ -246,16 +246,114 @@ pub(crate) fn lnglat_bbox(
     }
 }
 
-/// Every tile key one feature with `bbox` is a member of at `zoom`, once each.
+/// What a row reaches: its box, and the boxes of its parts where only those
+/// are drawn. The points of a multipoint and the members of a collection may
+/// lie a world apart, with nothing in the tiles between them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RowBox {
+    pub(super) all: TileBounds,
+    /// `None` for a geometry of one part.
+    parts: Option<Arc<[TileBounds]>>,
+}
+
+impl From<TileBounds> for RowBox {
+    fn from(all: TileBounds) -> Self {
+        Self { all, parts: None }
+    }
+}
+
+impl RowBox {
+    /// Of a row whose `parts` have these boxes, to be sized at `zoom` or
+    /// coarser.
+    fn new(all: TileBounds, mut parts: Vec<TileBounds>, zoom: u8) -> Self {
+        // A buffer is whole 256ths of a tile, so boxes whose corners share
+        // those are in the same tiles.
+        let near = tile_width(zoom) / 256.0;
+        let corners = |b: &TileBounds| {
+            [b.lng_min, b.lat_min, b.lng_max, b.lat_max].map(|v| (v / near).floor() as i64)
+        };
+        parts.sort_by_cached_key(corners);
+        parts.dedup_by_key(|b| corners(b));
+        Self {
+            all,
+            parts: (parts.len() > 1).then(|| parts.into()),
+        }
+    }
+
+    /// Of the packed geometry `bytes`, which spans `all`.
+    pub(super) fn of_packed(
+        bytes: &[u8],
+        all: TileBounds,
+        (plane, zoom): (FilePlane, u8),
+    ) -> Result<Self, crate::world::GridError> {
+        if !matches!(bytes.first(), Some(4 | 7)) {
+            return Ok(all.into());
+        }
+        let parts = plane.grid.member_spans(bytes)?.into_iter();
+        Ok(Self::new(
+            all,
+            parts.map(|c| plane.cells_box(c)).collect(),
+            zoom,
+        ))
+    }
+
+    /// Of `geom`, on the plane.
+    pub(super) fn of(geom: &Geometry<f64>, zoom: u8) -> Option<Self> {
+        fn boxed(
+            g: &impl BoundingRect<f64, Output: Into<Option<geo::Rect<f64>>>>,
+        ) -> Option<TileBounds> {
+            let r = g.bounding_rect().into()?;
+            Some(TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y))
+        }
+        fn parts(g: &Geometry<f64>, out: &mut Vec<TileBounds>) {
+            match g {
+                Geometry::MultiPoint(m) => out.extend(m.0.iter().filter_map(boxed)),
+                Geometry::GeometryCollection(c) => c.0.iter().for_each(|g| parts(g, out)),
+                g => out.extend(boxed(g)),
+            }
+        }
+        let all = boxed(geom)?;
+        if !matches!(
+            geom,
+            Geometry::MultiPoint(_) | Geometry::GeometryCollection(_)
+        ) {
+            return Some(all.into());
+        }
+        let mut boxes = Vec::new();
+        parts(geom, &mut boxes);
+        Some(Self::new(all, boxes, zoom))
+    }
+
+    /// The boxes of the parts, if the row has several.
+    pub(super) fn parts(&self) -> &[TileBounds] {
+        self.parts.as_deref().unwrap_or_default()
+    }
+}
+
+/// Every tile key one feature with `row` is a member of at `zoom`, once each.
 /// Counts must match what `feature_tile_pieces` will emit, so both go
 /// through `wrap_shifts` and `member_ranges`.
 #[inline]
 pub(super) fn for_each_member_key(
-    bbox: &TileBounds,
+    row: &RowBox,
     zoom: u8,
     opts: &ExportOptions,
-    mut f: impl FnMut(u64),
+    f: impl FnMut(u64),
 ) {
+    let parts = row.parts();
+    if parts.is_empty() {
+        return for_each_box_key(&row.all, zoom, opts, f);
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for part in parts {
+        for_each_box_key(part, zoom, opts, |key| {
+            keys.insert(key);
+        });
+    }
+    keys.into_iter().for_each(f);
+}
+
+fn for_each_box_key(bbox: &TileBounds, zoom: u8, opts: &ExportOptions, mut f: impl FnMut(u64)) {
     let buffer = buffer_at_zoom(zoom, opts);
     if !near_world_edge(bbox, buffer) {
         let ranges = member_ranges(bbox, zoom, opts);
@@ -280,7 +378,14 @@ pub(super) fn for_each_member_key(
 
 /// Whether [`for_each_member_key`] would call back with `key`: one range
 /// test per copy, not one callback per tile the row reaches.
-pub(super) fn is_member_key(bbox: &TileBounds, zoom: u8, opts: &ExportOptions, key: u64) -> bool {
+pub(super) fn is_member_key(row: &RowBox, zoom: u8, opts: &ExportOptions, key: u64) -> bool {
+    match row.parts() {
+        [] => is_box_key(&row.all, zoom, opts, key),
+        parts => parts.iter().any(|b| is_box_key(b, zoom, opts, key)),
+    }
+}
+
+fn is_box_key(bbox: &TileBounds, zoom: u8, opts: &ExportOptions, key: u64) -> bool {
     let (x, y) = key_to_xy(key, zoom);
     let tc = TileCoord::new(x, y, zoom);
     let buffer = buffer_at_zoom(zoom, opts);
@@ -294,7 +399,20 @@ pub(super) fn is_member_key(bbox: &TileBounds, zoom: u8, opts: &ExportOptions, k
 /// At least as many tiles as [`for_each_member_key`] calls back for: the
 /// same copies, a tile two copies share counted twice. Cheap, so a caller
 /// can bound what it holds per member before it enumerates them.
-pub(super) fn member_tiles_bound(bbox: &TileBounds, zoom: u8, opts: &ExportOptions) -> u64 {
+pub(super) fn member_tiles_bound(row: &RowBox, zoom: u8, opts: &ExportOptions) -> u64 {
+    let all = box_bound(&row.all, zoom, opts);
+    match row.parts() {
+        [] => all,
+        parts => all.min(parts_bound(parts, zoom, opts)),
+    }
+}
+
+fn parts_bound(parts: &[TileBounds], zoom: u8, opts: &ExportOptions) -> u64 {
+    let bounds = parts.iter().map(|b| box_bound(b, zoom, opts));
+    bounds.fold(0, u64::saturating_add)
+}
+
+fn box_bound(bbox: &TileBounds, zoom: u8, opts: &ExportOptions) -> u64 {
     let tiles = |b: &TileBounds| {
         let r = member_ranges(b, zoom, opts);
         let width = |(lo, hi): (u32, u32)| u64::from(hi - lo) + 1;
@@ -329,7 +447,7 @@ thread_local! {
 /// regardless of thread scheduling or how features were grouped into batches.
 /// Without `count`, only the bounds.
 pub(super) fn size_bboxes(
-    bboxes: &[Option<TileBounds>],
+    bboxes: &[Option<RowBox>],
     zoom: u8,
     opts: &ExportOptions,
     count: bool,
@@ -345,7 +463,7 @@ pub(super) fn size_bboxes(
             },
             |(mut bounds, mut counts), bbox| {
                 if let Some(bbox) = bbox {
-                    advertise(&mut bounds, bbox);
+                    advertise(&mut bounds, &bbox.all);
                     // The accumulated `bounds` above stay the true (wrapped)
                     // extent, since they become the archive's advertised bbox.
                     // PERF (#768): the predictor counts the tiles itself.
@@ -439,14 +557,10 @@ pub(super) fn scan_level(
     let groups = reader.rows_of_groups(level_idx);
     reader.read_rows(level_idx, &groups, None, |batch, _| {
         let geometry = batch.column(batch_geometry_index(batch, Some(reader.geometry_name()))?);
-        let bboxes: Vec<Option<TileBounds>> =
+        let bboxes: Vec<Option<RowBox>> =
             file::unpack(geometry.as_ref(), 0..batch.num_rows(), plane)?
                 .iter()
-                .map(|g| {
-                    let b = g.bounding_rect()?;
-                    let (min, max) = (b.min(), b.max());
-                    Some(TileBounds::new(min.x, min.y, max.x, max.y))
-                })
+                .map(|g| RowBox::of(g, zoom))
                 .collect();
         scan.feature_count += bboxes.len();
         let (batch_bounds, batch_counts) = size_bboxes(&bboxes, zoom, opts, true);
@@ -995,7 +1109,7 @@ impl<'a> MemberRows<'a> {
     pub(super) fn take(
         &mut self,
         ids: &[u64],
-        mut box_of: impl FnMut(usize) -> Result<Option<TileBounds>, ExportError>,
+        mut box_of: impl FnMut(usize) -> Result<Option<RowBox>, ExportError>,
     ) -> Result<(), ExportError> {
         let (opts, zoom) = self.level;
         for (k, &id) in ids.iter().enumerate() {
@@ -1015,7 +1129,8 @@ impl<'a> MemberRows<'a> {
                 found[s].push(id);
                 found[s].len() < serve[s].1
             };
-            if member_tiles_bound(&bbox, zoom, opts) > self.open.len() as u64 {
+            let tests = (self.open.len() * bbox.parts().len().max(1)) as u64;
+            if member_tiles_bound(&bbox, zoom, opts) > tests {
                 self.open.retain(|&key, &mut s| {
                     count_sample_test();
                     !is_member_key(&bbox, zoom, opts, key) || push(s)
@@ -1101,7 +1216,9 @@ pub(super) fn member_rows(
         reader.read_rows(level, &groups, Some(&projection), |batch, ids| {
             let geometry = batch_geometry_index(batch, published.geometry.as_deref())?;
             let column = batch.column(geometry);
-            rows.take(ids, |k| file::packed_box_at(column.as_ref(), k, plane))?;
+            rows.take(ids, |k| {
+                file::packed_box_at(column.as_ref(), k, (plane, zooms[level]))
+            })?;
             Ok(if rows.wants_more() {
                 ReadFlow::Continue
             } else {
