@@ -132,7 +132,7 @@ fn merged_rows_stay_with_their_rows_in_a_shard() {
         let crops = std::sync::Arc::new(crops.collect::<arrow_array::StringArray>());
         let input = run.at("in.parquet");
         crate::overview::testutil::write_input_with_column(&input, &geoms, "crop", crops, Some(8));
-        run.options.convert.simplify.collapse = CollapseMode::Square;
+        run.options.convert.simplify.collapse = CollapseMode::Point;
         run.options.convert.cluster = points;
         run.assert_parity();
     }
@@ -170,6 +170,30 @@ fn jobs_without_tiles_declare_the_layer() {
     crate::overview::testutil::write_input_with_column(&input, &squares, "crop", crops, Some(10));
     run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Drop;
     run.assert_parity();
+}
+
+/// The last zoom it declares has a tile: past that, a viewer asks for tiles that
+/// are not there and draws nothing.
+#[test]
+fn a_last_zoom_without_tiles_is_not_declared() {
+    let mut run = Run::new();
+    // The coarse zooms draw them as points, the last as they are: not at all.
+    let specks: Vec<_> = (0..60_u32)
+        .map(|i| {
+            let x = f64::from(i) * 5.0 - 150.0;
+            Some(crate::overview::pass2_tests::square(x + 0.001, 41.0, 1e-7).into())
+        })
+        .collect();
+    crate::overview::testutil::write_input(&run.at("in.parquet"), &specks, false, None);
+    run.options.convert = zooms(0, 7);
+    run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Point;
+    run.options.convert.assign.polygon_visibility = 0.0;
+    run.assert_parity();
+    let archive = crate::archive_index::ArchiveIndex::open(&run.at("out")).unwrap();
+    assert_eq!(
+        archive.metadata_json().unwrap()["vector_layers"][0]["maxzoom"],
+        6
+    );
 }
 
 /// The build declares the zooms it was asked for, though its coarse job, or a
@@ -251,6 +275,7 @@ fn the_jobs_report_what_the_plan_found() {
             tiles: 0,
             duration_secs: 0.0,
             diagnostics: said,
+            last_zooms: Default::default(),
         };
         let said = found(&added_up(&[whole]));
         assert!(said.iter().any(|d| d.starts_with("Wrapped")), "{said:?}");
@@ -608,6 +633,7 @@ fn the_reports_add_up() {
         tiles: 0,
         duration_secs: 0.0,
         diagnostics,
+        last_zooms: Default::default(),
     };
     let fact = Diagnostic::NonFiniteGeometry { count: 2 };
     let shed = |count| Diagnostic::ValveDropped { count };
