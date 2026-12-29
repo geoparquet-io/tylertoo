@@ -105,6 +105,7 @@ impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::ArchiveError
 #[non_exhaustive] pub tylertoo_core::BakeError::AlreadyBaked
 pub tylertoo_core::BakeError::AlreadyBaked::path: std::path::PathBuf
 pub tylertoo_core::BakeError::Archive(tylertoo_core::Error)
+pub tylertoo_core::BakeError::Config(tylertoo_core::ConfigError)
 #[non_exhaustive] pub tylertoo_core::BakeError::Footer
 pub tylertoo_core::BakeError::Footer::path: std::path::PathBuf
 pub tylertoo_core::BakeError::Footer::reason: alloc::string::String
@@ -123,6 +124,8 @@ pub tylertoo_core::BakeError::StaleEntry::path: std::path::PathBuf
 pub tylertoo_core::BakeError::StaleEntry::reason: alloc::string::String
 impl core::convert::From<tylertoo_core::BakeError> for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::from(tylertoo_core::BakeError) -> Self
+impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::BakeError
+pub fn tylertoo_core::BakeError::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::Error> for tylertoo_core::BakeError
 pub fn tylertoo_core::BakeError::from(tylertoo_core::Error) -> Self
 impl core::convert::From<tylertoo_core::OutputNotWritable> for tylertoo_core::BakeError
@@ -320,9 +323,6 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::Compression
 #[non_exhaustive] pub enum tylertoo_core::ConfigError
 #[non_exhaustive] pub tylertoo_core::ConfigError::BakeNeedsLocalFile
 pub tylertoo_core::ConfigError::BakeNeedsLocalFile::input: std::path::PathBuf
-#[non_exhaustive] pub tylertoo_core::ConfigError::BakeOverwrites
-pub tylertoo_core::ConfigError::BakeOverwrites::other: std::path::PathBuf
-pub tylertoo_core::ConfigError::BakeOverwrites::path: std::path::PathBuf
 pub tylertoo_core::ConfigError::BakeSharded
 #[non_exhaustive] pub tylertoo_core::ConfigError::BandWithZoomOption
 pub tylertoo_core::ConfigError::BandWithZoomOption::option: &'static str
@@ -427,6 +427,8 @@ pub tylertoo_core::ConfigError::TileBufferTooWide::max: u32
 pub tylertoo_core::ConfigError::TileRangeWithShard
 #[non_exhaustive] pub tylertoo_core::ConfigError::VariableDepthConflict
 pub tylertoo_core::ConfigError::VariableDepthConflict::conflict: alloc::string::String
+impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::BakeError
+pub fn tylertoo_core::BakeError::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::ConvertError
 pub fn tylertoo_core::ConvertError::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::DecodeError

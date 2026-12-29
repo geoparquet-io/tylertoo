@@ -653,6 +653,13 @@ impl ConvertSource {
         (scheme.eq_ignore_ascii_case("file")).then(|| spelled[scheme.len() + 3..].into())
     }
 
+    /// Whether `input` spells one local file, which need not exist.
+    pub(crate) fn may_be_one_local_file(input: &Path) -> bool {
+        let spelled = input.to_string_lossy();
+        input.is_file()
+            || !(input.is_dir() || url_scheme(&spelled).is_some() || has_glob_meta(&spelled))
+    }
+
     /// The local files that [`Self::resolve_path`] would find for a directory
     /// or a glob. None if they cannot be listed, which the run itself reports.
     pub(crate) fn local_files(input: &Path) -> Vec<PathBuf> {

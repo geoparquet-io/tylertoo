@@ -324,7 +324,7 @@ struct BakeArgs {
     #[arg(value_name = "ARCHIVE", required_unless_present = "strip")]
     archive: Option<PathBuf>,
 
-    /// Output GeoParquet file.
+    /// Output GeoParquet file. With `--force` it may be the input itself.
     #[arg(short, long, value_name = "OUTPUT")]
     output: PathBuf,
 
@@ -332,7 +332,7 @@ struct BakeArgs {
     #[arg(long, conflicts_with = "archive")]
     strip: bool,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never ARCHIVE.
     #[arg(short, long)]
     force: bool,
 }
@@ -2067,6 +2067,10 @@ fn run_merge(args: MergeArgs) -> Result<()> {
 
 /// Run `tylertoo bake`, and `bake --strip`.
 fn run_bake(args: &BakeArgs) -> Result<()> {
+    let roles = PathRoles::default()
+        .reads("ARCHIVE", &args.archive)
+        .writes("--output", [&args.output]);
+    check_paths(roles, None)?;
     config::check_output(&args.output, OutputKind::GeoParquet, args.force)?;
     require_single_local_file(&args.input, "bake")?;
     let report = match &args.archive {
@@ -3269,6 +3273,7 @@ mod tests {
             ),
             (&["--report", "r.json"][..], "--report"),
             (&["--keep-overview", "o.parquet"][..], "--keep-overview"),
+            (&["--bake", "b.parquet"][..], "--bake"),
             (&["--tile-range", "21..40"][..], "--tile-range"),
             (&["--force"][..], "--force"),
         ] {

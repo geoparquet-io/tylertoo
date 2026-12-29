@@ -38,7 +38,6 @@ use super::convert::{
 use super::export::{write_empty_archive, ExportError, ExportOptions, ExportReport, FeatureOrder};
 use super::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use super::writer::{OverviewCodec, WriterError};
-use crate::atomic_output::canonical_key;
 use crate::error::Classify;
 use crate::input_set::ConvertSource;
 use crate::path_roles::PathRoles;
@@ -553,7 +552,8 @@ impl TilesOptions {
         }
         if let Some(output) = output {
             roles = (roles.archive("OUTPUT", output))
-                .writes("--keep-overview", self.keep_overview.as_ref());
+                .writes("--keep-overview", self.keep_overview.as_ref())
+                .writes("--bake", self.bake.as_ref());
         }
         roles
     }
@@ -1544,15 +1544,7 @@ pub fn convert_to_pmtiles_observed(
     options: &TilesOptions,
     observer: &mut dyn TilesObserver,
 ) -> Result<TilesOutcome, TilesError> {
-    let bake = options
-        .bake
-        .as_deref()
-        .map(|target| bake_source(input, output, target, options).map(|source| (source, target)))
-        .transpose()?;
     let outcome = convert_to_pmtiles_unsummed(input, output, options, observer)?;
-    if let Some((source, target)) = bake {
-        crate::baked::bake(source, output, target)?;
-    }
     let (layers, own) = match &outcome {
         TilesOutcome::Converted(report) => (&[][..], &report.export.diagnostics),
         TilesOutcome::EmptyShard(info) | TilesOutcome::EmptyCoarse(info) => {
@@ -1567,41 +1559,14 @@ pub fn convert_to_pmtiles_observed(
 
 /// The GeoParquet file a [`TilesOptions::bake`] copy is made from. Whatever
 /// would fail the bake is refused here, before the tiling.
-fn bake_source<'a>(
-    input: &'a TilesInput,
-    output: &Path,
-    target: &Path,
-    options: &TilesOptions,
-) -> Result<&'a Path, TilesError> {
-    let refuse = |input: &Path| ConfigError::BakeNeedsLocalFile {
-        input: input.to_path_buf(),
+fn bake_source<'a>(input: &'a TilesInput, target: &Path) -> Result<&'a Path, TilesError> {
+    let (path, one) = match input {
+        TilesInput::Path(p) => (p, ConvertSource::may_be_one_local_file(p)),
+        TilesInput::Manifest(p) | TilesInput::ManifestIn { manifest: p, .. } => (p, false),
     };
-    let path = match input {
-        TilesInput::Path(p)
-            if p.is_file() && crate::input::url_scheme(&p.to_string_lossy()).is_none() =>
-        {
-            p.as_path()
-        }
-        TilesInput::Path(p)
-        | TilesInput::Manifest(p)
-        | TilesInput::ManifestIn { manifest: p, .. } => return Err(refuse(p).into()),
-    };
-    let key = canonical_key(target);
-    let mask = match &options.convert.mask {
-        Some(super::mask::MaskSource::Path(mask)) => Some(mask.as_path()),
-        _ => None,
-    };
-    let other = [path, output]
-        .into_iter()
-        .chain(options.keep_overview.as_deref())
-        .chain(options.convert.save_plan.as_deref())
-        .chain(options.convert.plan.as_deref())
-        .chain(mask)
-        .find(|other| canonical_key(other) == key);
-    if let Some(other) = other {
-        return Err(ConfigError::BakeOverwrites {
-            path: target.to_path_buf(),
-            other: other.to_path_buf(),
+    if !one {
+        return Err(ConfigError::BakeNeedsLocalFile {
+            input: path.clone(),
         }
         .into());
     }
@@ -1621,6 +1586,9 @@ fn convert_to_pmtiles_unsummed(
     let options = &*options.settled();
     let config = options.validate()?;
     options.path_roles(input, Some(output)).check()?;
+    let bake = (options.bake.as_deref())
+        .map(|target| Ok::<_, TilesError>((bake_source(input, target)?, target)))
+        .transpose()?;
     let policy = options.convert.row_group_size_policy;
     if options.keep_overview.is_none() && policy != super::writer::RowGroupSizePolicy::default() {
         log::info!(
@@ -1628,14 +1596,18 @@ fn convert_to_pmtiles_unsummed(
             policy.as_str()
         );
     }
-    if options.layer_column.is_some() {
+    let outcome = if options.layer_column.is_some() {
         super::layer_column::convert_by_layer(input, output, options)
     } else if !options.cell_bands.is_empty() {
         convert_with_cells(input, || input.source(), output, options, observer)
     } else {
         let run = crate::diagnostics::Diagnostics::default();
         convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
+    }?;
+    if let Some((source, target)) = bake {
+        crate::baked::bake(source, output, target)?;
     }
+    Ok(outcome)
 }
 
 /// The facade over `open`'s source (the test seam: [`TilesInput::source`]

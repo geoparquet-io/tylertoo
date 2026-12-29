@@ -4,6 +4,7 @@ Writes the bytes before the archive, then the footer without its
 `geo:pmtiles` entry. For a file `bake()` wrote, this restores the original
 file byte for byte when its key-value list header uses the shortest Thrift
 encoding, as Parquet writers do. The output is overwritten if it exists.
+It may be `baked` itself.
 
 Args:
     baked: GeoParquet file that holds a baked archive.

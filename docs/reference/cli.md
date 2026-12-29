@@ -297,9 +297,9 @@ tylertoo bake [OPTIONS] --output <OUTPUT> <GEOPARQUET> [ARCHIVE]
 
 | Option | Description |
 | --- | --- |
-| <a id="option-output"></a>`-o`, `--output <OUTPUT>` | Output GeoParquet file. |
+| <a id="option-output"></a>`-o`, `--output <OUTPUT>` | Output GeoParquet file. With `--force` it may be the input itself. |
 | <a id="option-strip"></a>`--strip` | Give back the original file by removing the baked archive. |
-| `-f`, `--force` | Overwrite the output if it exists. |
+| `-f`, `--force` | Overwrite the output if it exists, but never ARCHIVE. |
 
 ## `tylertoo stats`
 

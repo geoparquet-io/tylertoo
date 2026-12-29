@@ -106,6 +106,7 @@ const OPTIONS: &[&str] = &[
     "--temp-compression zstd",
     "--spill-dir spill",
     "--keep-overview kept",
+    "--bake baked",
     "--save-plan saved",
     "--save-plan saved --plan-only",
     "--tile-range 1..4",
@@ -301,6 +302,7 @@ fn fault(real: &Path, gone: &Path, shape: &str, pair: &[&str]) -> Option<String>
         if !(given.contains("--plan-only") || given.contains("--shard-prepare")) {
             due.extend(["out", "report"]);
             due.extend(given.contains("--keep-overview").then_some("kept"));
+            due.extend(given.contains("--bake").then_some("baked"));
         }
         due.extend(given.contains("--save-plan").then_some("saved"));
         return match due.into_iter().find(|file| !left.contains(*file)) {

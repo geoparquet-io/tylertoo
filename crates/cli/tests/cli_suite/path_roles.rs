@@ -113,6 +113,42 @@ fn a_write_never_lands_on_another_path_of_the_run() {
         ),
         (
             "in.parquet",
+            "--bake",
+            "INPUT",
+            "tiles in.parquet o.pmtiles --bake @",
+        ),
+        (
+            "in.parquet",
+            "--bake",
+            "--mask",
+            "tiles parts/a.parquet o.pmtiles --mask in.parquet --bake @",
+        ),
+        (
+            "levels.plan",
+            "--bake",
+            "--plan",
+            "tiles in.parquet o.pmtiles --plan levels.plan --bake @",
+        ),
+        (
+            "o.baked",
+            "--report",
+            "--bake",
+            "tiles in.parquet o.pmtiles --bake o.baked --report @",
+        ),
+        (
+            "o.baked",
+            "--bake",
+            "--keep-overview",
+            "tiles in.parquet o.pmtiles --keep-overview o.baked --bake @",
+        ),
+        (
+            "a.pmtiles",
+            "--output",
+            "ARCHIVE",
+            "bake in.parquet a.pmtiles -o @",
+        ),
+        (
+            "in.parquet",
             "--save-plan",
             "INPUT",
             "tiles in.parquet --plan-only --save-plan @",
@@ -316,7 +352,11 @@ fn a_write_never_lands_on_another_path_of_the_run() {
             for (i, spelling) in spellings(dir.path(), file).into_iter().enumerate() {
                 let mut args = words(&args.replace('@', &spelling));
                 args.push("--force".into());
-                if args.contains(&"--plan-only".to_string()) && i % 2 == 0 {
+                if ["--plan-only", "bake"]
+                    .iter()
+                    .any(|a| args.iter().any(|b| a == b))
+                    && i % 2 == 0
+                {
                     args.pop();
                 }
                 let dir = dir.path();
@@ -464,5 +504,23 @@ fn links_are_followed_as_far_as_they_can_be_opened() {
             "{args}\n{:.300}",
             stderr(&out)
         );
+    }
+}
+
+/// Baking into the input is allowed, since stripping gives it back.
+#[test]
+fn a_file_can_be_baked_and_stripped_in_place() {
+    let dir = workspace();
+    let source = std::fs::read(dir.path().join("in.parquet")).unwrap();
+    for spelling in spellings(dir.path(), "in.parquet") {
+        for args in [
+            format!("bake in.parquet a.pmtiles -o {spelling} --force"),
+            format!("stats {spelling}"),
+            format!("bake --strip {spelling} -o in.parquet --force"),
+        ] {
+            let out = run(dir.path(), &words(&args));
+            assert!(out.status.success(), "{args}\n{}", stderr(&out));
+        }
+        assert!(std::fs::read(dir.path().join("in.parquet")).unwrap() == source);
     }
 }

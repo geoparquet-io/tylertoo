@@ -70,6 +70,9 @@ pub enum BakeError {
     /// The output cannot be written (checked before any input is read).
     #[error(transparent)]
     Output(#[from] crate::atomic_output::OutputNotWritable),
+    /// The output is the archive to bake.
+    #[error(transparent)]
+    Config(#[from] crate::overview::config::ConfigError),
     /// The file is not Parquet: it lacks the `PAR1` magic at either end.
     #[error("{} is not a Parquet file", redact_path(path))]
     #[non_exhaustive]
@@ -145,6 +148,7 @@ impl crate::error::Classify for BakeError {
         match self {
             BakeError::Io { .. } | BakeError::Output(_) => ErrorKind::Runtime,
             BakeError::Archive(e) => e.kind(),
+            BakeError::Config(e) => e.kind(),
             _ => ErrorKind::Input,
         }
     }
@@ -419,11 +423,12 @@ pub(crate) fn check_input(path: &Path) -> Result<(), BakeError> {
 /// then the archive, then the input's footer with a `geo:pmtiles` entry
 /// appended. A stale `geo:pmtiles` entry (one that points at no archive) is
 /// replaced. `archive` may be a baked file: only the archive in it is copied.
+/// `output` may be `geoparquet` itself, which [`strip`] gives back.
 ///
 /// # Errors
 ///
-/// Returns an error if `output` cannot be written, if `geoparquet` is not
-/// GeoParquet or already holds a baked archive, or if `archive` is not a
+/// Returns an error if `output` cannot be written or is `archive`, if
+/// `geoparquet` is not GeoParquet or already holds a baked archive, or if `archive` is not a
 /// readable PMTiles v3 archive.
 ///
 /// # Example
@@ -439,6 +444,11 @@ pub fn bake(
     output: impl AsRef<Path>,
 ) -> Result<BakeReport, BakeError> {
     let (geoparquet, archive, output) = (geoparquet.as_ref(), archive.as_ref(), output.as_ref());
+    // `geoparquet` is not here: a bake into its own input loses nothing.
+    crate::path_roles::PathRoles::default()
+        .reads("ARCHIVE", [archive])
+        .writes("--output", [output])
+        .check()?;
     crate::atomic_output::check_writable(output)?;
     let index = crate::archive_index::ArchiveIndex::open(archive)?;
     bake_index(geoparquet, &index, output)
