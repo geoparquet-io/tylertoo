@@ -1221,14 +1221,22 @@ pub const WORKER_THREADS_MAX: usize = 40;
 /// (`available_parallelism`, which honours affinity and a cgroup CPU
 /// quota). The CLI, the Python module and the core entry points size the
 /// pool with it ([`init_worker_pool`]). A count the caller chose also caps
-/// the widths sized from the core count (`run_cores`).
+/// the widths sized from the core count (`run_cores`), and is itself capped
+/// at four times the cores, or 256 if that is more.
 pub fn resolve_worker_threads(profile: MemoryProfile, workers: Option<usize>) -> usize {
-    chosen_worker_threads(workers).unwrap_or_else(|| {
-        default_worker_threads(
-            profile,
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-        )
-    })
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    chosen_worker_threads(workers).map_or_else(
+        || default_worker_threads(profile, cores),
+        |chosen| chosen.min(worker_threads_ceiling(cores)),
+    )
+}
+
+/// The most workers a caller gets on `cores` cores.
+///
+/// An idle Rayon worker looks for work in every other's queue, so a pool costs
+/// the square of its width.
+pub(super) fn worker_threads_ceiling(cores: usize) -> usize {
+    cores.saturating_mul(4).max(256)
 }
 
 /// The worker count the caller chose: `workers`, else a positive
@@ -1279,10 +1287,14 @@ pub fn init_worker_pool(
     profile: MemoryProfile,
     workers: Option<usize>,
 ) -> Result<(), rayon::ThreadPoolBuildError> {
+    let threads = resolve_worker_threads(profile, workers);
     rayon::ThreadPoolBuilder::new()
-        .num_threads(resolve_worker_threads(profile, workers))
+        .num_threads(threads)
         .build_global()?;
     if let Some(chosen) = chosen_worker_threads(workers) {
+        if chosen > threads {
+            log::warn!("{chosen} workers is far more than this machine's cores; using {threads}");
+        }
         let _ = EXPLICIT_WORKERS.set(chosen);
     }
     Ok(())
@@ -13534,6 +13546,9 @@ mod tests {
         // #876: the `workers` option wins over everything.
         assert_eq!(resolve_worker_threads(Bounded, Some(3)), 3);
         assert_eq!(resolve_worker_threads(Speed, Some(200)), 200);
+        for (cores, most) in [(1, 256), (64, 256), (100, 400)] {
+            assert_eq!(worker_threads_ceiling(cores), most);
+        }
     }
 
     /// #876: a chosen worker count caps the cores every core-derived width
