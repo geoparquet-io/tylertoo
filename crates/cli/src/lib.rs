@@ -3140,6 +3140,11 @@ mod tests {
                 &["--no-simple-clip-fastpath"][..],
                 "--no-simple-clip-fastpath",
             ),
+            (
+                &["--max-zoom-simplify-factor", "2"][..],
+                "--max-zoom-simplify-factor",
+            ),
+            (&["--temp-compression", "zstd"][..], "--temp-compression"),
             (&["--tile-buffer", "4"][..], "--tile-buffer"),
             (&["--partition-wave", "4"][..], "--partition-wave"),
             (&["--feature-order", "pop:desc"][..], "--feature-order"),

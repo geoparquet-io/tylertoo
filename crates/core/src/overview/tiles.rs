@@ -580,49 +580,96 @@ impl TilesOptions {
     /// allowlist of convert options, so a plan-only run writes the plan the
     /// full coarse job writes with them.
     pub fn ignored_by_plan_only(&self, defaults: &ExportOptions) -> Vec<&'static str> {
-        let e = &self.export;
-        let m = &e.metadata;
+        // Every field is named, so that a new option has to be placed.
+        let TilesOptions {
+            convert: _,
+            layer_name,
+            layer_column: _,
+            keep_overview,
+            temp_compression,
+            shard: _,
+            cell_bands: _,
+            export:
+                ExportOptions {
+                    tile_buffer,
+                    extent,
+                    tile_size_limit,
+                    compressed_tile_size_limit,
+                    size_valve,
+                    valve_scope,
+                    valve_max_step,
+                    tile_format,
+                    mlt_profile,
+                    variable_depth,
+                    simple_clip_fastpath,
+                    max_zoom_simplify_factor,
+                    partition_wave,
+                    feature_order,
+                    tile_range,
+                    feature_id,
+                    string_properties,
+                    property_min_zooms,
+                    metadata:
+                        crate::TilesetMetadata {
+                            name,
+                            description,
+                            attribution,
+                        },
+                    // A convert option too, which a plan does hold.
+                    shared_nodes: _,
+                    // The facade's own ([`FACADE_OWNED_EXPORT_FIELDS`]).
+                    layer_name: _,
+                    min_zoom: _,
+                    properties: _,
+                    zoom_ceiling: _,
+                    spill_dir: _,
+                    profile: _,
+                    workers: _,
+                    memory_limit: _,
+                    top_zoom: _,
+                },
+        } = self;
+        let d = defaults;
         [
-            ("--layer-name", self.layer_name.is_some()),
-            ("--name", m.name.is_some()),
-            ("--description", m.description.is_some()),
-            ("--attribution", m.attribution.is_some()),
-            (
-                "--max-tile-size",
-                e.tile_size_limit != defaults.tile_size_limit,
-            ),
+            ("--layer-name", layer_name.is_some()),
+            ("--name", name.is_some()),
+            ("--description", description.is_some()),
+            ("--attribution", attribution.is_some()),
+            ("--max-tile-size", *tile_size_limit != d.tile_size_limit),
             (
                 "--max-compressed-tile-size",
-                e.compressed_tile_size_limit != defaults.compressed_tile_size_limit,
+                *compressed_tile_size_limit != d.compressed_tile_size_limit,
             ),
-            ("--size-valve", e.size_valve != defaults.size_valve),
-            ("--valve-scope", e.valve_scope != defaults.valve_scope),
-            (
-                "--valve-max-step",
-                e.valve_max_step != defaults.valve_max_step,
-            ),
-            ("--tile-format", e.tile_format != defaults.tile_format),
-            ("--mlt-profile", e.mlt_profile != defaults.mlt_profile),
+            ("--size-valve", *size_valve != d.size_valve),
+            ("--valve-scope", *valve_scope != d.valve_scope),
+            ("--valve-max-step", *valve_max_step != d.valve_max_step),
+            ("--tile-format", *tile_format != d.tile_format),
+            ("--mlt-profile", *mlt_profile != d.mlt_profile),
             (
                 "--generate-variable-depth-tile-pyramid",
-                e.variable_depth != defaults.variable_depth,
+                *variable_depth != d.variable_depth,
             ),
             (
                 "--no-simple-clip-fastpath",
-                e.simple_clip_fastpath != defaults.simple_clip_fastpath,
+                *simple_clip_fastpath != d.simple_clip_fastpath,
             ),
-            ("--tile-buffer", e.tile_buffer != defaults.tile_buffer),
-            ("--extent", e.extent != defaults.extent),
             (
-                "--partition-wave",
-                e.partition_wave != defaults.partition_wave,
+                "--max-zoom-simplify-factor",
+                *max_zoom_simplify_factor != d.max_zoom_simplify_factor,
             ),
-            ("--feature-order", e.feature_order != defaults.feature_order),
-            ("--feature-id", e.feature_id.is_some()),
-            ("--string-property", !e.string_properties.is_empty()),
-            ("--property-min-zoom", !e.property_min_zooms.is_empty()),
-            ("--keep-overview", self.keep_overview.is_some()),
-            ("--tile-range", e.tile_range.is_some()),
+            ("--tile-buffer", *tile_buffer != d.tile_buffer),
+            ("--extent", *extent != d.extent),
+            ("--partition-wave", *partition_wave != d.partition_wave),
+            ("--feature-order", *feature_order != d.feature_order),
+            ("--feature-id", feature_id.is_some()),
+            ("--string-property", !string_properties.is_empty()),
+            ("--property-min-zoom", !property_min_zooms.is_empty()),
+            (
+                "--temp-compression",
+                *temp_compression != TilesOptions::default().temp_compression,
+            ),
+            ("--keep-overview", keep_overview.is_some()),
+            ("--tile-range", tile_range.is_some()),
         ]
         .into_iter()
         .filter_map(|(flag, set)| set.then_some(flag))
