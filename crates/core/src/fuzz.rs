@@ -48,7 +48,9 @@ pub fn fuzz_archive_index(bytes: &[u8]) -> crate::Result<u64> {
     let _ = index.tile_id_range()?;
     let _ = index.actual_zoom_range()?;
     let mut tiles = 0u64;
-    for tile in index.tiles() {
+    // A run length addresses millions of tiles in one byte; past a few
+    // thousand they reach no new code.
+    for tile in index.tiles().take(10_000) {
         index.read_range(tile?.range)?;
         tiles += 1;
     }
