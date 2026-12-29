@@ -16,6 +16,7 @@ use geo::{
 };
 use proptest::prelude::*;
 
+use super::assign_stream::{last_path_streamed, with_stream_assign};
 use super::cluster::{AccumulateOp, AccumulateSpec};
 use super::convert::{convert_to_overviews_shape, ConvertOptions, LevelPlan, RepresentationBand};
 use super::level::Crs;
@@ -1328,32 +1329,123 @@ pub(super) fn cases(cases: u32) -> ProptestConfig {
     }
 }
 
-/// A geometry on a coarse lattice, so that lines share ends and polygons
-/// share cells, or at an edge of the world, alone or in collections; one with
-/// no vertex, or with one that is nowhere.
-pub(super) fn shape() -> impl Strategy<Value = Option<Geometry<f64>>> {
+/// A place on a coarse lattice, so that lines share ends and polygons share
+/// cells, or at an edge of the world.
+fn place() -> impl Strategy<Value = (f64, f64)> + Clone {
     let lattice = (-18i32..=18, -8i32..=8).prop_map(|(x, y)| (f64::from(x), f64::from(y)));
     let edge = (
         prop::sample::select(vec![-190.0, -180.0, -179.99, 0.0, 179.99, 180.0, 186.0]),
         prop::sample::select(vec![-90.0, -89.95, -85.06, 0.0, 85.06, 89.95, 90.0]),
     );
-    let at = prop_oneof![12 => lattice, 1 => edge].boxed();
-    let half = (-3.0f64..1.2).prop_map(|e| 10f64.powf(e));
+    prop_oneof![12 => lattice, 1 => edge]
+}
+
+/// The cell of the lattice whose south-west corner is `(x, y)`. Its borders
+/// are crooked, and those two cells share have the same vertices.
+fn cell(x: f64, y: f64) -> Polygon<f64> {
+    // The places between two corners, the lower first.
+    let border = |a: (f64, f64), b: (f64, f64)| -> Vec<(f64, f64)> {
+        let bend = |i: u32| {
+            let seed = a.0 * 12.9898 + a.1 * 78.233 + b.0 * 3.7 + f64::from(i) * 37.719;
+            0.2 * libm::sin(seed)
+        };
+        let at = |i: u32| {
+            let t = f64::from(i) / 8.0;
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let off = if i % 8 == 0 { 0.0 } else { bend(i) };
+            (a.0 + t * dx - off * dy, a.1 + t * dy + off * dx)
+        };
+        (0..=8).map(at).collect()
+    };
+    let (e, n) = (x + 1.0, y + 1.0);
+    let back = |line: Vec<_>| line.into_iter().rev();
+    let ring = (border((x, y), (e, y)).into_iter())
+        .chain(border((e, y), (e, n)))
+        .chain(back(border((x, n), (e, n))))
+        .chain(back(border((x, y), (x, n))));
+    let mut ring: Vec<_> = ring.collect();
+    ring.dedup();
+    Polygon::new(ring.into(), vec![])
+}
+
+/// A polygon of any outline: a square, a cell of a mosaic, a star of up to 60
+/// points, with a hole or not and wound either way, a sliver, one that touches
+/// itself in a point or along its hole, or one that crosses itself.
+fn polygon() -> impl Strategy<Value = Polygon<f64>> {
+    let half = (-3.0f64..1.2).prop_map(|e| 10f64.powf(e)).boxed();
+    let around = |(x, y): (f64, f64), half: f64, ring: &[(f64, f64)]| -> LineString<f64> {
+        let place = |&(dx, dy): &(f64, f64)| (x + dx * half, y + dy * half);
+        ring.iter().map(place).collect::<Vec<_>>().into()
+    };
+    let star = |reach: &[f64], scale: f64| -> Vec<(f64, f64)> {
+        let n = reach.len() as f64;
+        let place = |(ray, i): (&f64, u32)| {
+            let turn = std::f64::consts::TAU * f64::from(i) / n;
+            (ray * scale * libm::cos(turn), ray * scale * libm::sin(turn))
+        };
+        reach.iter().zip(0..).map(place).collect()
+    };
+    prop_oneof![
+        4 => (place(), half.clone()).prop_map(|((x, y), half)| square(x, y, half)),
+        3 => (-18i32..18, -8i32..8).prop_map(|(x, y)| cell(x.into(), y.into())),
+        3 => (
+            place(),
+            half.clone(),
+            proptest::collection::vec(0.3f64..1.0, 5..30),
+            any::<(bool, bool)>(),
+        )
+            .prop_map(move |(at, half, reach, (holed, back))| {
+                let mut shell = star(&reach, 1.0);
+                if back {
+                    shell.reverse();
+                }
+                let hole = holed.then(|| around(at, half, &star(&reach, 0.5)));
+                Polygon::new(around(at, half, &shell), hole.into_iter().collect())
+            }),
+        1 => (place(), half.clone(), -5.0f64..-1.0).prop_map(move |(at, half, thin)| {
+            let sliver = [(-1.0, 0.0), (1.0, 0.3), (1.0, 0.3 + 10f64.powf(thin))];
+            Polygon::new(around(at, half, &sliver), vec![])
+        }),
+        1 => (place(), half, 0u8..3).prop_map(move |(at, half, how)| {
+            let (shell, hole): (&[_], &[_]) = match how {
+                // Two squares that share a corner, in one ring.
+                0 => (
+                    &[(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 0.), (-1., 0.), (-1., -1.), (0., -1.)],
+                    &[],
+                ),
+                1 => (
+                    &[(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)],
+                    &[(-1., 0.), (0., 0.5), (0.5, 0.), (0., -0.5)],
+                ),
+                _ => (&[(-1., -1.), (1., 1.), (1., -1.), (-1., 0.4)], &[]),
+            };
+            let hole = (!hole.is_empty()).then(|| around(at, half, hole));
+            Polygon::new(around(at, half, shell), hole.into_iter().collect())
+        }),
+    ]
+}
+
+/// A line, a polygon, or several.
+fn outline() -> impl Strategy<Value = Geometry<f64>> {
+    let line = || proptest::collection::vec(place(), 2..5).prop_map(LineString::from);
+    prop_oneof![
+        8 => line().prop_map(Geometry::LineString),
+        10 => polygon().prop_map(Geometry::Polygon),
+        1 => proptest::collection::vec(line(), 0..4)
+            .prop_map(|all| Geometry::MultiLineString(geo::MultiLineString(all))),
+        2 => proptest::collection::vec(polygon(), 0..4)
+            .prop_map(|all| Geometry::MultiPolygon(MultiPolygon(all))),
+    ]
+}
+
+/// Any geometry, alone or in collections; one with no vertex, or with one that
+/// is nowhere.
+pub(super) fn shape() -> impl Strategy<Value = Option<Geometry<f64>>> {
     let one = prop_oneof![
-        8 => at.clone().prop_map(|(x, y)| Geometry::Point(Point::new(x, y))),
-        8 => proptest::collection::vec(at.clone(), 2..5)
-            .prop_map(|line| Geometry::LineString(LineString::from(line))),
-        8 => (at.clone(), half).prop_map(|((x, y), half)| square(x, y, half).into()),
-        1 => proptest::collection::vec(at.clone(), 0..4)
+        8 => place().prop_map(|(x, y)| Geometry::Point(Point::new(x, y))),
+        2 => proptest::collection::vec(place(), 0..4)
             .prop_map(|all| Geometry::MultiPoint(all.into())),
-        1 => proptest::collection::vec(at.clone(), 0..4).prop_map(|all| {
-            let all = all.into_iter().map(|(x, y)| square(x, y, 0.4)).collect();
-            Geometry::MultiPolygon(MultiPolygon(all))
-        }),
-        1 => at.prop_map(|(x, y)| {
-            let hole = square(x, y, 0.3).exterior().clone();
-            Polygon::new(square(x, y, 1.0).exterior().clone(), vec![hole]).into()
-        }),
+        18 => outline(),
     ];
     let one = one.prop_recursive(2, 8, 4, |inner| {
         proptest::collection::vec(inner, 0..4)
@@ -1479,6 +1571,8 @@ pub(super) struct Input {
     /// Lon/lat when `None`.
     pub(super) crs: Option<&'static str>,
     pub(super) others: Vec<(&'static str, Column)>,
+    /// Whether the `geo` key lists the kinds of `geoms`, or none.
+    typed: bool,
     /// What the last part says of its second geometries, unless as the others.
     odd: Option<Declared>,
     rows_a_group: usize,
@@ -1520,22 +1614,38 @@ pub(super) fn input(rows: std::ops::Range<usize>) -> impl Strategy<Value = Input
         1 => Just(Some("EPSG:3857")),
         1 => Just(Some("EPSG:32633")),
     ];
+    // Outlines alone, once declared, are assigned as they stream: polygons by
+    // default, lines too where no line is joined.
+    let some = |all: BoxedStrategy<Geometry<f64>>| {
+        proptest::collection::vec(
+            prop_oneof![1 => Just(None), 20 => all.prop_map(Some)],
+            rows.clone(),
+        )
+    };
+    let geoms = prop_oneof![
+        proptest::collection::vec(shape(), rows.clone()),
+        some(outline().boxed()),
+        some(polygon().prop_map(Geometry::Polygon).boxed()),
+    ];
     (
-        proptest::collection::vec(shape(), rows),
+        (geoms, any::<bool>()),
         crs,
         others.prop_map(|(names, columns)| names.into_iter().zip(columns).collect()),
         proptest::option::weighted(0.4, declared()),
         prop_oneof![Just(1000), 1usize..20],
         prop_oneof![Just(1), 2usize..4],
     )
-        .prop_map(|(geoms, crs, others, odd, rows_a_group, parts)| Input {
-            geoms,
-            crs,
-            others,
-            odd,
-            rows_a_group,
-            parts,
-        })
+        .prop_map(
+            |((geoms, typed), crs, others, odd, rows_a_group, parts)| Input {
+                geoms,
+                crs,
+                others,
+                typed,
+                odd,
+                rows_a_group,
+                parts,
+            },
+        )
 }
 
 impl Input {
@@ -1556,6 +1666,9 @@ impl Input {
             }
         }
         let mut primary = Declared::Plain.entry();
+        if self.typed {
+            primary["geometry_types"] = self.kinds().into_iter().collect();
+        }
         if let Some(crs) = self.crs {
             primary["crs"] = crs.into();
         }
@@ -1577,6 +1690,20 @@ impl Input {
                 Some(_) => None,
             },
         }
+    }
+
+    /// The kinds of geometry the rows hold, as GeoParquet names them.
+    fn kinds(&self) -> std::collections::BTreeSet<&'static str> {
+        let kind = |g: &Geometry<f64>| match g {
+            Geometry::Point(_) => "Point",
+            Geometry::MultiPoint(_) => "MultiPoint",
+            Geometry::Line(_) | Geometry::LineString(_) => "LineString",
+            Geometry::MultiLineString(_) => "MultiLineString",
+            Geometry::Polygon(_) | Geometry::Rect(_) | Geometry::Triangle(_) => "Polygon",
+            Geometry::MultiPolygon(_) => "MultiPolygon",
+            Geometry::GeometryCollection(_) => "GeometryCollection",
+        };
+        self.geoms.iter().flatten().map(kind).collect()
     }
 
     /// The rows of `whole` in the parts and row groups of this input.
@@ -1730,7 +1857,7 @@ pub(super) fn data(path: &Path, exact: bool) -> BTreeMap<i64, BTreeMap<String, S
 }
 
 proptest! {
-    // Six converts a case.
+    // Seven converts a case.
     #![proptest_config(cases(12))]
     #[test]
     fn any_input_and_options_give_one_set_of_levels(
@@ -1805,6 +1932,18 @@ proptest! {
             let says = says.entry();
             prop_assert_eq!(got.get("edges"), says.get("edges"), "{}: {}", name, geo);
         }
+        let streams = |kind: &&str| !kind.contains("Point") && *kind != "GeometryCollection";
+        let kinds = input.kinds();
+        let lines = kinds.iter().any(|kind| kind.contains("Line"));
+        let streamed = input.typed
+            && !kinds.is_empty()
+            && kinds.iter().all(streams)
+            && !cluster
+            && !(coalesce_lines && lines);
+        prop_assert_eq!(last_path_streamed(), Some(streamed));
+        let table = with_stream_assign(false, || product(&source.path, "table")).unwrap();
+        prop_assert_eq!(last_path_streamed(), Some(false));
+        prop_assert!(std::fs::read(&out).unwrap() == std::fs::read(table).unwrap(), "each path");
         let twice = product(&source.path, "two").unwrap();
         prop_assert!(std::fs::read(&out).unwrap() == std::fs::read(twice).unwrap(), "each time");
         check_written(&source, &options, &mut Seen::default());
@@ -1820,4 +1959,24 @@ proptest! {
             }
         }
     }
+}
+
+/// The generated inputs reach both assigners, or the properties say nothing
+/// of one of them.
+#[test]
+fn generated_inputs_take_both_assignment_paths() {
+    use proptest::strategy::ValueTree;
+
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let mut paths = [0; 2];
+    for _ in 0..40 {
+        let input = input(1..20).new_tree(&mut runner).unwrap().current();
+        let dir = tempfile::tempdir().unwrap();
+        let source = input.write(dir.path()).path;
+        let to = dir.path().join("out");
+        if convert_to_overviews_shape(source, to, &zooms(0, 4), once(Layout::Product)).is_ok() {
+            paths[usize::from(last_path_streamed().unwrap())] += 1;
+        }
+    }
+    assert!(paths.iter().all(|&n| n >= 5), "table, streamed: {paths:?}");
 }
