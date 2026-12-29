@@ -109,6 +109,26 @@ fn the_jobs_build_the_unsharded_layered_archive() {
     run.assert_parity();
 }
 
+/// The bounds hold a layer's rows in the shards that draw none of them.
+#[test]
+fn a_layer_undrawn_in_a_shard_leaves_the_bounds() {
+    use crate::overview::pass2_tests::square;
+    let mut run = Run::new();
+    let squares: Vec<_> = (0..40_u32)
+        .map(|i| {
+            let half = if i == 0 { 0.001 } else { 1e-6 };
+            Some(square(f64::from(i) * 8.0 - 156.0, -30.0, half).into())
+        })
+        .collect();
+    let crops = std::sync::Arc::new(arrow_array::StringArray::from(vec!["corn"; 40]));
+    let input = run.at("in.parquet");
+    crate::overview::testutil::write_input_with_column(&input, &squares, "crop", crops, Some(10));
+    run.options.convert = zooms(5, 8);
+    run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Drop;
+    run.options.layer_column = Some("crop".into());
+    run.assert_parity();
+}
+
 /// A build that draws nothing at all declares its layer and columns.
 #[test]
 fn jobs_without_tiles_declare_the_layer() {

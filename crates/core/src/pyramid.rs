@@ -2490,6 +2490,7 @@ fn build_pyramid_validated(
         &opts.export,
         &joint_sources,
         &shared_zooms,
+        None,
     )?;
     drop(scratch);
     diagnostics.extend(report.diagnostics);
@@ -3423,10 +3424,11 @@ pub fn merge_bands_with_options(
     let diagnostics = &crate::diagnostics::Diagnostics::default();
     validate_bands_with_diagnostics(bands, diagnostics)?;
     crate::atomic_output::check_writable(output)?;
-    merge_prepared_bands(bands, output, options, diagnostics, None, &[])
+    merge_prepared_bands(bands, output, options, diagnostics, None, &[], None)
 }
 
-/// Shared owner for joined-tile caps, used by both layered facades.
+/// Shared owner for joined-tile caps, used by both layered facades. `undrawn`
+/// is the extent of the rows in layers left out for want of a tile.
 pub(crate) fn merge_bands_with_sources(
     bands: &[Band],
     output: &Path,
@@ -3434,6 +3436,7 @@ pub(crate) fn merge_bands_with_sources(
     export: &ExportOptions,
     sources: &[Vec<JointSource>],
     report_zooms: &[u8],
+    undrawn: Option<TileBounds>,
 ) -> Result<PyramidReport, PyramidError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default();
     validate_bands_with_diagnostics(bands, diagnostics)?;
@@ -3445,6 +3448,7 @@ pub(crate) fn merge_bands_with_sources(
         diagnostics,
         Some((export, sources)),
         report_zooms,
+        undrawn,
     )
 }
 
@@ -4104,6 +4108,7 @@ fn merge_prepared_bands(
     diagnostics: &crate::diagnostics::Diagnostics,
     joint: Option<(&ExportOptions, &[Vec<JointSource>])>,
     report_zooms: &[u8],
+    undrawn: Option<TileBounds>,
 ) -> Result<PyramidReport, PyramidError> {
     let allow_missing_zooms = options.allow_missing_zooms;
     // The single call site for this warning: a direct library caller of this
@@ -4156,7 +4161,7 @@ fn merge_prepared_bands(
     let mut layers: Vec<LayerMeta> = Vec::new();
     let mut per_band = Vec::new();
     let mut skipped_total = 0usize;
-    let mut union: Option<TileBounds> = None;
+    let mut union = undrawn;
     let mut bands_without_bounds: Vec<String> = Vec::new();
     let mut tile_type = None;
 
@@ -6876,6 +6881,7 @@ mod tests {
             &export,
             &sources,
             &[0],
+            None,
         )
         .unwrap_err();
         assert!(matches!(error, PyramidError::TileDecompress { .. }));
@@ -7072,6 +7078,7 @@ mod tests {
             &export,
             &sources,
             &[0],
+            None,
         )
         .unwrap();
         assert_eq!(

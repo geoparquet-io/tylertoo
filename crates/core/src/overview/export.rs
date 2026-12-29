@@ -1917,8 +1917,31 @@ pub fn write_empty_archive(
     metadata: &TilesetMetadata,
     tile_format: TileFormat,
 ) -> Result<(), ExportError> {
+    write_undrawn_archive(
+        output,
+        layer_name,
+        (min_zoom, max_zoom),
+        metadata,
+        tile_format,
+        None,
+    )
+}
+
+/// [`write_empty_archive`] for a job that had rows, whose extent is `bounds`,
+/// but drew none of them.
+pub(crate) fn write_undrawn_archive(
+    output: &Path,
+    layer_name: &str,
+    (min_zoom, max_zoom): (u8, u8),
+    metadata: &TilesetMetadata,
+    tile_format: TileFormat,
+    bounds: Option<&TileBounds>,
+) -> Result<(), ExportError> {
     check_metadata_size(metadata)?;
     let mut writer = open_writer(output, layer_name, metadata, min_zoom, tile_format)?;
+    if let Some(bounds) = bounds {
+        writer.set_bounds(bounds);
+    }
     writer.set_declared_max_zoom(max_zoom);
     writer.finalize(output)?;
     Ok(())

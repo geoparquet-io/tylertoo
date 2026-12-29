@@ -37,6 +37,7 @@ use crate::atomic_output::{PendingOutput, Reserved};
 use crate::input::InputError;
 use crate::input_set::{ConvertSource, ReadPlan};
 use crate::pyramid::{Band, BandMergeOptions};
+use crate::tile::TileBounds;
 
 mod plan_dir;
 pub(super) use plan_dir::remove;
@@ -996,7 +997,7 @@ pub(super) fn convert_by_layer(
         // A shard that no layer reaches is as legal as one that no row does.
         let job = options.shard.as_ref();
         let job = job.ok_or(TilesError::Convert(ConvertError::NoData))?;
-        return empty_job(job, tiled.input_rows, &layers, output, options);
+        return empty_job(job, &tiled, &layers, output, options);
     }
     let bands: Vec<Band> = (tiled.archives.iter())
         .map(|(band, _)| band.clone())
@@ -1017,6 +1018,7 @@ pub(super) fn convert_by_layer(
         },
         &tiled.joint_sources,
         tiled.shared_zooms,
+        tiled.undrawn,
     )
     .map_err(TilesError::Merge)?;
     drop(tiled.overviews);
@@ -1037,7 +1039,7 @@ pub(super) fn convert_by_layer(
 /// The archive and outcome of a shard job in which every layer came out empty.
 fn empty_job(
     job: &super::tiles::TilesShard,
-    input_rows: u64,
+    tiled: &Tiled,
     layers: &Layers,
     output: &Path,
     options: &TilesOptions,
@@ -1050,7 +1052,7 @@ fn empty_job(
     let empty = super::tiles::EmptyArchive {
         total_tiles: 0,
         total_tile_features: 0,
-        input_rows,
+        input_rows: tiled.input_rows,
         // Each layer numbers its own rows.
         source_row_ranges: Vec::new(),
         diagnostics: layers.diagnostics.clone(),
@@ -1065,13 +1067,13 @@ fn empty_job(
         },
         why: "no layer draws a tile here".into(),
     };
-    super::export::write_empty_archive(
+    super::export::write_undrawn_archive(
         output,
         &layers.staged[0].name,
-        empty.min_zoom,
-        empty.max_zoom,
+        (empty.min_zoom, empty.max_zoom),
         &options.export.metadata,
         options.export.tile_format,
+        tiled.undrawn.as_ref(),
     )
     .map_err(if coarse {
         TilesError::EmptyCoarseArchive
@@ -1090,6 +1092,8 @@ struct Tiled {
     archives: Vec<(Band, Reserved)>,
     reports: Vec<LayerReport>,
     empty_layers: Vec<String>,
+    /// The extent of the rows in the empty layers that had some.
+    undrawn: Option<TileBounds>,
     /// Rows the layers read.
     input_rows: u64,
     joint_sources: Vec<Vec<super::export::JointSource>>,
@@ -1114,6 +1118,7 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
         archives: Vec::new(),
         reports: Vec::new(),
         empty_layers: Vec::new(),
+        undrawn: None,
         input_rows: 0,
         joint_sources: Vec::new(),
         overviews: Vec::new(),
@@ -1184,6 +1189,12 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
                 log::warn!("[tiles] layer {:?} wrote no tiles; left out", layer.name);
             }
             tiled.empty_layers.push(layer.name.clone());
+            let extent = crate::archive_index::ArchiveIndex::open(&archive)
+                .map_err(|e| in_layer(TilesError::Merge(crate::pyramid::PyramidError::from(e))))?
+                .bounds();
+            if let Some(extent) = extent {
+                tiled.undrawn.get_or_insert(extent).expand(&extent);
+            }
             unreported.extend(report.convert.diagnostics);
             unreported.extend(report.export.diagnostics);
             continue;
@@ -2592,6 +2603,7 @@ mod tests {
             &opts.export,
             &sources,
             &[],
+            None,
         )
         .unwrap();
         assert!(!report
