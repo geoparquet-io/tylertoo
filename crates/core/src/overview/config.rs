@@ -505,7 +505,7 @@ pub enum ConfigError {
     #[error("{option} has no effect on {command}: {reason}")]
     #[non_exhaustive]
     OptionIgnored {
-        /// The option, as a Rust field path.
+        /// The option.
         option: &'static str,
         /// The command or entry point that ignores it.
         command: &'static str,

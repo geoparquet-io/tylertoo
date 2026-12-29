@@ -2698,7 +2698,7 @@ pub enum InvalidOption {
     AutoMaxZoomNeedsZoomRange,
     /// Representation bands with an explicit GSD ladder.
     #[error(
-        "representation bands require a zoom-range level plan \
+        "--representation requires a zoom-range level plan \
          (--min-zoom/--max-zoom); an explicit --gsd plan carries no \
          per-level zooms to band on"
     )]
@@ -2720,7 +2720,7 @@ pub enum InvalidOption {
     /// A representation band outside the level plan.
     #[error(
         "representation band {} lies outside the level plan \
-         ({plan_min}-{plan_max})",
+         ({plan_min}-{plan_max}, from --min-zoom and --max-zoom)",
         band_spec(band)
     )]
     #[non_exhaustive]

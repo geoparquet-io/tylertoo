@@ -1002,14 +1002,15 @@ impl ExportOptions {
             && self.valve_max_step != Self::default().valve_max_step
         {
             return Err(ConfigError::OptionIgnored {
-                option: "valve_max_step",
+                option: "--valve-max-step / valve_max_step",
                 command: "a --valve-scope tile or zoom export",
-                reason: "it sets how far --valve-scope smooth fades; pass --valve-scope smooth",
+                reason: "it sets how far --valve-scope smooth fades; pass --valve-scope smooth \
+                         (--preset tippecanoe sets zoom)",
             });
         }
         if self.tile_format == TileFormat::Mvt && self.mlt_profile != MltProfile::default() {
             return Err(ConfigError::OptionIgnored {
-                option: "mlt_profile",
+                option: "--mlt-profile / mlt_profile",
                 command: "an MVT export",
                 reason: "it sets how MLT tiles are encoded; pass --tile-format mlt",
             });
